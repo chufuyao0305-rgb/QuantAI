@@ -1,0 +1,37 @@
+{
+  "name": "quantai-prototype",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "QuantAI 前端 Mock 原型（独立原型阶段，不代表 M0/M1 实施）",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "test:e2e": "playwright test",
+    "test:e2e:report": "playwright test --reporter=list"
+  },
+  "dependencies": {
+    "@ant-design/icons": "5.4.0",
+    "antd": "5.21.6",
+    "dayjs": "1.11.13",
+    "echarts": "5.5.1",
+    "i18next": "23.15.1",
+    "lightweight-charts": "4.2.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-i18next": "15.0.2",
+    "react-router-dom": "6.26.2",
+    "zustand": "4.5.5"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.48.2",
+    "@types/node": "^22.7.5",
+    "@types/react": "18.3.11",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "4.3.2",
+    "typescript": "5.6.3",
+    "vite": "5.4.8"
+  }
+}
