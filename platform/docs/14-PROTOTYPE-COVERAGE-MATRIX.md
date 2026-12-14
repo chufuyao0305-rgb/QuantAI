@@ -7,7 +7,7 @@
 ## 1. 统计口径
 
 - 实现状态：`已实现` = 任务书要求的菜单与交互均可在原型中操作；`部分实现` = 界面与状态机齐备但缺少后端能力，或仅覆盖主路径；`未实现` = 尚未做。
-- 测试状态：`已测试` = 有 Playwright 用例并通过（2026-12-13 全量运行 71 passed / 0 failed）；`未测试` = 已实现但未写自动化用例；`不适用` = 该能力在原型阶段被有意排除。
+- 测试状态：`已测试` = 有 Playwright 用例并通过（2026-12-13 全量运行 73 passed / 0 failed）；`未测试` = 已实现但未写自动化用例；`不适用` = 该能力在原型阶段被有意排除。
 - 所有页面均带 `.demo` 徽标与全局演示数据声明条，下表中不再逐行重复。
 
 ## 2. 汇总
@@ -20,7 +20,7 @@
 | Mock 领域实体 | 41 个集合（行情、财务、资讯、选股、AI、量化、策略、回测、组合、模拟盘、预警、数据、任务、模型、用量、成员、审计、备份、健康） |
 | Mock API 导出函数 | 60 个（55 个业务命令/查询 + query/command/assertCanRun + 2 个预览函数） |
 | 设计 token | 26 个 CSS 变量 + AntD token 对齐，深浅两套调色 + 两套涨跌口径 |
-| Playwright 用例 | 71 条，覆盖 8 个测试文件 |
+| Playwright 用例 | 73 条，覆盖 9 个测试文件 |
 
 ## 3. 一级菜单覆盖
 
@@ -86,8 +86,9 @@
 | `e2e/06-preferences.spec.ts` | 5 | 语言切换、主题切换、涨跌口径切换、只读角色、偏好持久化 |
 | `e2e/07-error-state.spec.ts` | 3 | 失败注入→错误态→重试恢复、重置演示数据、演示声明条 |
 | `e2e/08-tables.spec.ts` | 4 | 行情筛选与重置、空态、任务状态筛选、跨页价格一致 |
+| `e2e/09-regression.spec.ts` | 2 | AI 完成→报告→刷新保留→Markdown 下载；四类任务取消同步、指定预测源与候选数量（浏览器内模块回归） |
 
-最近一次全量运行：`71 passed (2.2m)`，0 failed（Playwright 1.48.2 / Chromium，视口 1500×940，时区 Asia/Shanghai）。
+最近一次全量运行：`73 passed (2.3m)`，0 failed（Playwright 1.48.2 / Chromium，视口 1500×940，时区 Asia/Shanghai）。
 
 复现命令：
 
@@ -98,7 +99,7 @@ npx playwright install chromium
 npm run dev                 # 或由 Playwright 自动拉起
 npm run typecheck           # tsc --noEmit，0 error
 npm run build               # vite build
-npm run test:e2e            # 71 条用例
+npm run test:e2e            # 73 条用例
 ```
 
 ## 7. 已实现但未自动化测试（后续补齐）
@@ -141,3 +142,33 @@ npm run test:e2e            # 71 条用例
 2. K 线复权切换只影响展示口径文案与指标数值联动，未实现逐笔复权因子表。
 3. 任务并发取消时的事件序号在前端定时器推进下可能重复触发如手动重试（低概率），M0 接入真实 Worker 后由 fencing 机制兜底。
 4. 部分页面（资讯主题、预警测试、报告导出）为单态实现，缺少连续操作的历史留痕。
+
+## 2026-12-13 整改复核
+
+- 修复训练、预测、因子评价及同步任务取消后业务对象未同步终态。
+- 联合选股冻结所选预测 ID 与候选数量，执行时按冻结配置取数。
+- AI 财务证据复用股票详情的 fundamentalsFor；新增任务冻结工作流版本，报告和详情读取冻结版本。旧任务无版本时显示 legacy，不冒认当前版本。
+- 股票详情营收、净利润、毛利率、负债率标签改为双语词条。
+- Playwright 使用独立 5187 端口，支持 PLAYWRIGHT_CHANNEL=msedge；新增 09-regression.spec.ts，覆盖 AI 完成→报告→刷新→导出以及取消状态、指定预测源回归。
+- 本次类型检查及业务代码生产构建通过。新增浏览器测试未通过验证：默认 Chromium 未安装，下载 DNS 失败；本机 Edge 启动即退出。原 71 passed 是上次交付记录，不代表本次整改回归通过。
+- 尚未完成全量视觉验收和其余未测试业务分支，暂不宣称最终验收通过。
+
+
+## 2026-12-13 再次复跑结果（最新）
+
+本节覆盖前一节中的环境阻塞结论。指定用户浏览器缓存路径后成功运行 Chromium；在沙箱外执行本地测试，未安装或升级依赖。
+
+- 首轮全量 72 passed / 1 failed，发现 StrictMode 重复挂载时，已卸载页面的查询会消耗一次性失败注入。
+- 修复：useAsync 清理时中止读取；query 在消耗失败标记前检查 AbortSignal。保留 StrictMode 和原错误态断言。
+- 修复后完整复跑：**73 passed (2.3m)，0 failed**，Playwright 1.48.2 / Chromium。类型检查与生产构建通过。
+- AI 完成、生成报告、刷新后报告保留及 Markdown 下载已获端到端验证；取消同步、指定预测源及候选数量为浏览器内调用真实模块的逻辑回归，不冒充 UI 全流程测试。
+- 其余上文列明的未测试分支与视觉验收仍待补齐，本次结果不代表全部产品验收要求已满足。
+
+本机 PowerShell 复跑（platform 目录，测试端口 5187）：
+
+```powershell
+$env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:USERPROFILE 'AppData/Local/ms-playwright'
+npx playwright test
+```
+
+其他机器首次运行仍需安装与 Playwright 匹配的 Chromium。HTML 报告由默认命令生成于 playwright-report；本次使用 list reporter，结果以上述实际退出码 0 与终端输出为准。

@@ -182,15 +182,16 @@ export interface AsyncState<T> {
   reload: () => void
 }
 
-export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): AsyncState<T> {
+export function useAsync<T>(fn: (signal: AbortSignal) => Promise<T>, deps: unknown[]): AsyncState<T> {
   const [state, setState] = useState<{ loading: boolean; data?: T; error?: ApiError }>({ loading: true })
   const [nonce, setNonce] = useState(0)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const run = useCallback(fn, deps)
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
     setState((prev) => ({ ...prev, loading: true, error: undefined }))
-    run()
+    run(controller.signal)
       .then((data) => {
         if (!cancelled) setState({ loading: false, data })
       })
@@ -201,6 +202,7 @@ export function useAsync<T>(fn: () => Promise<T>, deps: unknown[]): AsyncState<T
       })
     return () => {
       cancelled = true
+      controller.abort()
     }
   }, [run, nonce])
   return { ...state, reload: () => setNonce((n) => n + 1) }
@@ -265,7 +267,7 @@ export function AsyncBoundary<T>({
 
 /** 页面级加载门：模拟一次读请求，用于统一 loading/error/retry；业务数据仍从 store 实时读取 */
 export function usePageLoad(deps: unknown[] = []): AsyncState<true> {
-  return useAsync(() => query(() => true as const), deps)
+  return useAsync((signal) => query(() => true as const, signal), deps)
 }
 
 export function usePermission() {

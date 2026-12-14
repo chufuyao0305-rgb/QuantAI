@@ -1,8 +1,60 @@
 # 数据模型与存储设计
 
+## M1 个人自选（2026-12-13）
+
+006_watchlists 为 watchlists 保存工作区、所有者、组名与创建时间。同工作区同用户的组名唯一。watchlist_items 以分组和证券 UUID 为联合主键，通过两条工作区联合外键防止跨空间关联。每条成员记录保存备注、加入时间和 UUID 版本标记。修改备注会轮换标记，未变更的重复写入保留标记。
+
+自选成员只引用证券身份。价格与来源按读取时已授权的当前快照计算，详情链接使用该次返回的快照 UUID。移除成员不会删除证券、行情或历史研究。降级至 005 会移除自选分组与备注，操作前需备份。
+
+## M1 历史日线读取（2026-12-13）
+
+沿用 004_snapshots 与 005_reference，不增加重复行情表。用 workspace_id、instrument_id 和 snapshot_id 定位 snapshot_reference，取固定的 instrument_aliases、calendar_versions、artifacts，并复核清单与 Parquet 散列。省略快照时限当前引用。读取按市场交易日期过滤，原价取 raw_*，等比后复权取 br_*，两者共享 volume_shares 和 amount_cny。昨收使用对应列，不能用上一行替代。API 用十进制字符串传递原文件中的数值，不补造上游精度。available_at 保持未知，采集和入库时间各自独立。
+
+## M1 证券标识与会话版本（2026-12-13）
+
+005_reference 使用 PostgreSQL 的 btree_gist。instruments 以 UUID 标识工作区内一次证券身份，instrument_aliases 保存供应商代码与有效期。两表分别对同工作区的交易所加本地代码、供应商加外部代码建立排斥约束，日期区间两端均包含。当前 valid_from 和 valid_to 仅表示样本可映射范围，实际上市退市日未知。真实样本的 status 为 unknown。
+
+calendar_versions 以市场、来源、时区和有序会话的规范化 SHA-256 在工作区内去重。calendar_sessions 以版本和市场日期为主键，segments 保存 UTC 半开区间。snapshot_reference 用联合外键约束快照、别名和日历的来源及工作区，发布时在同一事务写入。旧快照复用同一版本重新导入时可补建引用，不修改已有清单。降级会移除这些关系及版本记录，保留快照和可能共享的扩展。
+
+## M1 本地样本发布（2026-12-13）
+
+004_snapshots 扩展 tasks.operation 与 source_id，统计和同步各有输入约束。artifacts 由 UUID 标识，复合外键指向所属工作区任务及具体执行。snapshots 的 workspace_id、source_id、version 唯一，version 为规范化 manifest.json 的 SHA-256，清单内含 bars.parquet 摘要、大小、来源、覆盖、单位和使用限制。snapshot_heads 按工作区和来源保存当前引用，联合外键校验归属。相同版本复用首次产物，后续任务结果引用同一快照。
+
+写入工作区和产物 UUID 组成的独占目录，先 Parquet 后清单。复读校验、当前引用更新与任务终态在一次数据库事务中完成。回滚可能遗留未登记目录，读取仅以数据库索引定位。存在数据同步任务时阻止直接降级，以免丢失来源和历史关联。
+
+## M1 取消、批次与事件游标（2026-12-13）
+
+迁移 003_task_control 为 tasks 增加 cancel_requested、cancelled 状态、受限原因码 cancel_reason、batch_id 和 event_seq。task_attempts 增加 cancelled。升级时按已有事件最大序号回填游标。此后任务行上的 event_seq 与事件写入同一事务，历史事件删除后序号仍单调。取消请求、结果提交与超时回收锁定同一任务行。排队时直接取消，执行中先停止接受结果，待 Worker 确认或租约失效再结束。不会为取消任务另开执行。
+
+task_batches 按工作区、提交人和幂等键唯一，子任务通过三列联合外键绑定归属，batch_id 与 days 联合唯一。每个周期有独立任务、执行、事件和结果，父批次按子任务当前状态聚合。降级丢失批次关系、游标和取消原因，将取消中及已取消映射为 failed / CANCELLED。升级前备份并暂停旧 Worker。
+
+## M1 任务持久化（2026-12-13）
+
+迁移 002_tasks 在身份库上增加 tasks、task_attempts、task_events、outbox、task_results，并给 admin 增加 audit.summary。小型统计任务与运行一一对应，run_id 放在 tasks。唯一约束覆盖工作区、发起人、操作和幂等键，规范化输入为统计类型、版本和天数。创建时间冻结统计窗口终点。
+
+每次执行有独立递增令牌和租约，任务行锁串行化认领、续租、回收与提交。task_events 在同一事务按任务递增编号。outbox 每次执行仅一条投递记录，只有当前排队中的执行可重投。task_results 以 task_id 为主键，保存 JSONB 统计及规范化 JSON 的 SHA-256，引用对应执行。该表仅用于小型结构化结果，文件型 artifact、结果通知 outbox 和消费回执仍待实施。
+
+## M1 身份基础（2026-12-13）
+
+Alembic 001_identity 已实现 users、workspaces、memberships、roles、role_permissions、sessions、login_limits 和 audit_events。具体 DDL 以 backend/migrations/versions/001_identity.py 为准，下文其他表仍为规划。用户和工作区用 active 表示可用状态，角色以稳定 code 为键。会话用联合外键关联成员关系，删除当前成员关系时级联失效。密码使用 Argon2id，随机会话令牌和 CSRF 值仅保存 SHA-256 摘要。登录限流使用散列分桶，审计仅写 actor、workspace、action、request_id、时间和主键。生产留存及清理策略待补齐。
+
+## M0 实验落地说明（2026-12-13）
+
+CN 个人评估报告保存在 `.tmp/m0-cn-workflow/runs/<id>/verification.json`。真实异步取消后，上游执行状态可停在 `running`，未来任务表应以平台接收到的取消、当前 attempt 和提交校验为准。评估保存上游状态作为诊断字段。正式数据库、任务租约和持久化还待实施。见 D-015。
+
+模型回测实验的 `predictions.parquet` 以会话日和证券为索引，带分数、模型散列、特征版本、快照版本与 `available_at`。`evaluation.parquet` 单独保留事后测试标签，模型文本和标准化参数独立落盘。每次完整实验保存两次独立运行的 MLflow recorder、订单、持仓、曲线与产物散列。正式表设计见下文，实验编排与边界见 D-014。
+
+TradingAgents 实验将引擎事件写入独立的本地 `events.json`，`verification.json` 记录事件数、最终状态、退出码、引擎提交和文件哈希。原始 `seq` 的范围是引擎 session，与未来任务 attempt、平台任务事件 seq 分开。因触顶可发 `turn.completed`，正式任务终态应依据验证后的 outcome 记录。持久化、幂等、防止重复投递与 SSE 重放仍为设计。见 D-013。
+
+真实样本快照位于 `.tmp/zhitu-history/snapshots/<version>/`。`bars.parquet` 保留交易日、证券映射、不复权和等比后复权各自 OHLC/昨收、供应商 `v`、精确股数及成交额。`manifest.json` 引用两个原始响应及各自抓取时间，记录版本、字段、哈希和真实行情限制。历史 `available_at` 未提供。原生 Qlib 特征可能经 float32 舍入，精确股数回查 Parquet。见 D-012。
+
+正式数据库仍为下述设计，未建立表或 migration。离线量化实验在 `.tmp/m0-qlib-pipeline/snapshots/<version>/` 保存 bars.parquet、CSV、Qlib provider 和 manifest.json；包含输入/转换器 SHA-256、config、pyqlib 版本、每个文件 hash。证券仅 SYNTH_*，价格 raw CNY、volume 股、factor=1，日期为无时区会话日，解释时区 Asia/Shanghai。未知单位、重复日期、非有限值、坏 OHLC、跨证券缺会话拒绝转换。
+
+快照独占版本目录、manifest 最后写入，缺失/不完整/hash 不符拒读，已有版本不覆盖。非正式并发发布服务。runs 下合成曲线、订单、逐日持仓、verification 单独记录限制和适配器/依赖锁/产物 hash；重跑可覆盖实验报告，不覆盖数据。此格式不是生产 published snapshot schema；PIT/历史成分/规则等仍待验证。详见 D-011、PROGRESS。
+
 ## 公共约定
 
-以下是逻辑/约束设计，本轮不生成 migration。业务表主键 UUID；多 workspace 资源带 workspace_id，外键和唯一约束同时保护归属；服务层鉴权不可省略。时间戳 timestamptz/UTC，trade_date 和 report_period 为市场语义 date；金融金额/数量用 Decimal，币种/单位显式，特征可用浮点并记录 NaN 策略。所有时间范围采用明确边界，API 区间约定见 08。
+以下是逻辑和约束设计，已实施范围见首节。业务表主键 UUID；多 workspace 资源带 workspace_id，外键和唯一约束同时保护归属；服务层鉴权不可省略。时间戳 timestamptz/UTC，trade_date 和 report_period 为市场语义 date；金融金额/数量用 Decimal，币种/单位显式，特征可用浮点并记录 NaN 策略。所有时间范围采用明确边界，API 区间约定见 08。
 
 版本表 version_id 不可变，owner 表保留名称/归档状态；被 run 引用版本不级联删除。表的 created_at/updated_at 不替代金融数据可得时间。敏感字段采用 secret_ref 或加密 blob，读取 API 不返回明文。
 
@@ -78,3 +130,11 @@ PIT 查询必须指定 availability_policy：historical_reconstruction 按有证
 优先索引 workspace+created_at、task status+lease、instrument+available_at/report_period、来源/快照引用和外键。时序实体按真实查询用 Parquet 分区裁剪；不先分库。物理索引与分区需按数据量实验。
 
 删除/归档规则：已引用版本保留；用户删除请求、授权撤回和到期数据按策略处理，记录失效原因和不可复现状态。备份清单与恢复校验见 06/12。
+
+## DATA-02 发布前质量保护子项
+
+D-024 复用 tasks 失败终态与错误字段，未新增表或迁移。校验失败不执行快照发布事务，snapshot_heads 保持上一有效版本。独立质量检查记录尚未实现。
+
+## 007_quality（D-025）
+
+sync_quality(task_id,attempt) 主键及外键关联 task_attempts；outcome 仅 succeeded/failed，code 为失败类别，snapshot_id 可空关联 snapshots，created_at 为服务器时间。记录与任务终态同事务，拒绝过期 Worker 的提交，不回填旧任务。通过 tasks 关联账号、工作区及数据源做读取授权。

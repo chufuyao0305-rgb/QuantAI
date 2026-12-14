@@ -1,3 +1,4 @@
+import { fundamentalsFor } from '@/mock/derive'
 /**
  * 原型任务引擎：用前端定时器模拟 Worker 推进，落库到同一持久化存储。
  * 仅用于演示任务状态机与副作用，不代表真实调度实现（正式实现见 docs/07、docs/09）。
@@ -125,6 +126,11 @@ function settleCancelled(db: Db, task: Task): void {
   if (run) run.status = 'cancelled'
   const bt = db.backtests.find((r) => r.id === task.relatedId)
   if (bt) bt.status = 'cancelled'
+  for (const collection of [db.factorEvaluations, db.experiments, db.predictions, db.dataSyncs]) {
+    const entity = collection.find((r) => r.id === task.relatedId)
+    if (entity) entity.status = 'cancelled'
+  }
+  task.cancellable = false
 }
 
 function settleFailed(db: Db, task: Task): void {
@@ -222,8 +228,8 @@ function settleSucceeded(db: Db, task: Task): void {
 }
 
 function buildEvidence(db: Db, instrumentId: string): Evidence[] {
-  const ins = db.instruments.find((i) => i.id === instrumentId)
   const q = db.quotes.find((x) => x.instrumentId === instrumentId)
+  const financial = fundamentalsFor(db, instrumentId).at(-1)
   const bot = db.predictions[0]?.signals.find((s) => s.instrumentId === instrumentId)
   return [
     {
@@ -242,7 +248,7 @@ function buildEvidence(db: Db, instrumentId: string): Evidence[] {
       ref: `GET /api/v1/instruments/${instrumentId}/fundamentals`,
       labelZh: '最近披露财报指标',
       labelEn: 'Latest disclosed fundamentals',
-      value: `${ins?.nameZh ?? instrumentId} 2026Q3：营收同比 +12.8%，净利率 18.6%`,
+      value: `${financial?.period ?? "—"}: revenue=${financial?.revenue ?? "—"} CNY; netProfit=${financial?.netProfit ?? "—"} CNY`,
       asOf: now(),
       source: '演示财务快照',
     },
@@ -312,7 +318,7 @@ function buildReport(db: Db, ana: AiAnalysis): Report {
     asOf: ana.asOf,
     createdAt: now(),
     runId: ana.id,
-    workflowVersion: `${ana.workflowId} v?`,
+    workflowVersion: `${ana.workflowId} v${ana.workflowVersion ?? "legacy"}`,
     modelVersion: ana.modelConfigId,
     status: 'draft',
     facts,
@@ -340,7 +346,8 @@ function settleScreenRun(db: Db, task: Task): void {
   run.status = 'succeeded'
   run.finishedAt = now()
   if (run.mode === 'joint') {
-    const top = [...db.predictions[0]?.signals ?? []].sort((a, b) => b.score - a.score).slice(0, 5)
+    const prediction = db.predictions.find((p) => p.id === run.quantSignal)
+    const top = [...(prediction?.signals ?? [])].sort((a, b) => b.score - a.score).slice(0, run.candidateLimit ?? 5)
     run.candidates = top.map((s, i) => {
       const ins = db.instruments.find((x) => x.id === s.instrumentId)
       return {

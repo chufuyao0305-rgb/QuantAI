@@ -1,0 +1,10 @@
+# M0 Windows/Python 3.12 experiment, not the final production runtime.
+# Published wheel baseline; this is NOT the read-only reference repository HEAD.
+pyqlib==0.9.7
+numpy>=1.26,<2
+pandas>=2.2,<3
+scikit-learn
+lightgbm
+# Tracking/locking compatibility constraints noted in the Qlib reference baseline.
+mlflow<3.13
+filelock>=3.16,<3.30

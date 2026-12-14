@@ -48,8 +48,10 @@ function failIfRequested(): void {
 }
 
 /** 只读查询：不写库 */
-export async function query<T>(fn: (db: Db) => T): Promise<T> {
+export async function query<T>(fn: (db: Db) => T, signal?: AbortSignal): Promise<T> {
   await simulateLatency()
+  // Discard unmounted reads before consuming the one-shot demo failure.
+  if (signal?.aborted) throw new DOMException('Query aborted', 'AbortError')
   failIfRequested()
   return fn(getState().db)
 }
@@ -170,6 +172,7 @@ export async function createScreen(input: ScreenInput): Promise<string> {
       createdAt: new Date().toISOString(),
       quantSignal: input.quantSignal,
       workflowId: input.workflowId,
+
       candidateLimit: input.candidateLimit,
     })
     return id
@@ -204,6 +207,8 @@ export async function runScreen(screenId: string): Promise<{ runId: string; task
       screenId: screen.id,
       screenName: screen.name,
       screenVersion: screen.version,
+      quantSignal: screen.quantSignal,
+      candidateLimit: screen.candidateLimit,
       mode: screen.mode,
       status: 'queued',
       asOf: screen.asOf,
@@ -314,6 +319,7 @@ export async function createAnalysis(input: AnalysisInput): Promise<{ analysisId
       id: analysisId,
       instrumentIds: input.instrumentIds,
       workflowId: input.workflowId,
+      workflowVersion: workflow?.version,
       modelConfigId: input.modelConfigId,
       asOf: input.asOf,
       language: input.language,

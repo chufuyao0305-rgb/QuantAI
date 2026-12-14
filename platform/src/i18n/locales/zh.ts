@@ -1,4 +1,10 @@
 export const zh = {
+  financial: {
+    revenue: '营收',
+    netProfit: '净利润',
+    grossMargin: '毛利率',
+    debtRatio: '资产负债率',
+  },
   common: {
     appName: 'QuantAI',
     appTagline: 'AI + 量化投研平台',

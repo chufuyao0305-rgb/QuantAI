@@ -1,0 +1,13 @@
+.daily-history { font-variant-numeric: tabular-nums; color: var(--qa-text); }
+.daily-controls, .daily-price { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 16px 0; }
+.daily-controls input { margin-left: 6px; border: 1px solid var(--qa-border); border-radius: 6px; padding: 5px; font: inherit; }
+.daily-price b { font-size: 24px; }
+.daily-chart { width: 100%; height: 310px; }
+.daily-grid { overflow-x: auto; margin: 20px 0; }
+.daily-grid table { width: 100%; border-collapse: collapse; white-space: nowrap; }
+.daily-grid th, .daily-grid td { padding: 8px; text-align: right; border-bottom: 1px solid var(--qa-border); }
+.daily-grid th { background: var(--qa-bg); }
+.daily-grid tr:hover { background: var(--qa-hover); }
+.daily-history summary { cursor: pointer; color: var(--qa-accent); }
+.daily-history dt, .daily-history small { color: var(--qa-text-2); }
+.daily-history dd { margin: 0 0 10px; overflow-wrap: anywhere; }

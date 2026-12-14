@@ -143,7 +143,7 @@ export default function AiRunDetail() {
               <FieldGrid
                 items={[
                   { label: t('common.status'), value: <StatusTag status={analysis.status} text={t(`taskStatus.${analysis.status}` as never)} /> },
-                  { label: t('ai.workflow'), value: `${locale === 'zh-CN' ? workflow?.nameZh : workflow?.nameEn} v${workflow?.version ?? '?'}` },
+                  { label: t('ai.workflow'), value: `${locale === 'zh-CN' ? workflow?.nameZh : workflow?.nameEn} v${analysis.workflowVersion ?? 'legacy'}` },
                   { label: t('ai.model'), value: <span className="qa-mono">{analysis.modelConfigId}</span> },
                   { label: t('ai.asOf'), value: <span className="qa-mono">{analysis.asOf}</span> },
                   { label: t('ai.budget'), value: <span className="qa-mono">{fmtUsd(analysis.budgetUsd)}</span> },

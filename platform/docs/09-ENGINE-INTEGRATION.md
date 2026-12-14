@@ -1,5 +1,15 @@
 # AI 与量化引擎集成
 
+## M0 量化实验实测状态（2026-12-13）
+
+模型预测闭环已用实际 `DatasetH`、`DataHandlerLP`、`LGBModel` 和 `TopkDropoutStrategy` 跑通。预处理仅拟合训练段，验证用于早停，测试预测用独立的纯特征数据集。前一会话收盘可得的 Parquet 分数驱动次会话开盘的演示成交。两次独立训练与回放均通过，结果、散列和限制见 D-014 与 PROGRESS。
+
+真实智兔日线样本已复用同一 dump 工具完成转换，pyqlib 0.9.7 实际回读 8 行 11 字段。两套价格以前缀区分，只导出数据研究字段。样本的观测日期、历史可得时间和供应商复权锚点分别看待。外部公司行动、撮合规则与实盘数据回测留后续验证。见 D-012。
+
+`experiments/m0/verify_qlib_pipeline.py` 只读运行参考 dump_bin.py，再调用已安装 pyqlib 0.9.7 的 D/TopkDropoutStrategy/SimulatorExecutor/backtest；不是参考 HEAD 全仓集成。合成 OHLCV → Parquet/版本化 manifest → Qlib 原生数据 → 回测/订单/持仓 → 独立现金权益核对与复现已跑通。复用成熟引擎，未另写撮合或回测循环。
+
+原生数据为 float32，逐字段按该表示精确比较；计算重跑容差 1e-8。信号仅用当前及过去收盘价，在下一会话开盘价执行，未接先前非金融合成模型。strict 直接拒绝，限制及版本 hash 跟随结果。完整真实市场规则、AI 事件/取消/预算契约仍未验证，M0 整体未通过，正式 Adapter 以下文设计为准。实际数据与测试统计见 PROGRESS/D-011。
+
 ## 共用运行契约
 
 平台自有 EngineAdapter 契约是隔离边界，既不复制开源引擎执行器，也不把其内部对象泄漏给页面。请求 EngineRequest：schema_version、run_id/task_id/attempt/fencing_token、engine/version、operation、workspace/user_context、as_of、dataset/manifest refs、parameters、limits、secret_refs、trace_id。Worker 仅取得获授权的短期凭据，返回数据不包含密钥。
@@ -12,6 +22,8 @@ EngineResult：status、output_schema_version、artifact manifests、metrics/cla
 
 ## TradingAgents Adapter（候选）
 
+已在 M0 实际运行固定版本的 `createEngine`、`Engine.ask` 和进程内 `runHeadless`。模型传输使用离线固定响应。引擎实际产生连续 `seq`、流式输出、真实算术工具事件、用量及终态，验证了 AbortSignal、重复取消和输出故障。上游 `turn.completed` 可对应 `completed` 或 `capped`，按最终结果映射。JSONL 映射码分别为 0 成功、3 触顶、130 取消、1 失败或输出故障。输出失败时内部引擎可已取消。详细证据见 PROGRESS 与 D-013。
+
 依据 01 R-004，使用固定源码版本构建 Node >=22 隔离环境，候选入口 createEngine+Engine.ask，备用为 runHeadless JSONL 封装。不是在 Python 内 import TypeScript，也不把 Node 当 Celery Worker。
 
 平台 Python bridge 取得任务后把 EngineRequest 交内部 Node 服务/子进程；Node 输出事件及 outcome，经 bridge 映射后交统一结果校验。内部服务协议需认证、请求大小/并发/超时上限；JSONL 方案要区分 stdout 协议与 stderr 日志、处理背压/破管和进程树退出。选择须通过最小实验，当前不冻结。
@@ -20,9 +32,11 @@ EngineResult：status、output_schema_version、artifact manifests、metrics/cla
 
 ask cancel/AbortSignal 接平台取消；会话与历史按 run 隔离，跨用户不共享 memory。session 恢复只接受可信归属和完整 commit；跨 run 使用记忆需明确启用且按历史可得时间过滤，默认历史回测不加入未来记忆。
 
-待验证：公开导出与构建可用性、A 股 Provider 注入、结构化报告映射、总预算执行、事件顺序、崩溃恢复。源码支持接口不等于已完成集成。
+待验证：稳定公共 SDK 发布、A 股 Provider、结构化报告映射、总预算执行、真实子进程控制、崩溃恢复。事件和取消证据限于上述 M0 实测范围。
 
 ## TradingAgents-CN Adapter（有条件候选）
+
+M0 已按用户确认的本机个人评估范围运行实际 WorkflowEngine 和 LangGraph 控制图。依赖、无网报告与流式事件已验证到最小路径。进度回调抛普通取消异常时，上游吞掉异常并继续完成。外层 `asyncio.Task.cancel()` 会停止本次异步等待节点且不给成功产物，但 `last_execution.state` 停在 `running`。适配器需独立记录取消终态，并用任务当前 attempt/fencing 校验迟到结果。同步线程、数据库、生产图和服务层状态尚待验证。见 D-015。
 
 保留 app/frontend/core 全目录研究。新适配路径以 UnifiedAnalysisService/WorkflowEngine 为目标，不能新接已 raise 的旧 TradingAgentsGraph。输入映射：instrument_id→经核实的 provider stock_code，as_of→显式 analysis_date 与证据过滤；日期字段精度不足时适配层保留原 as_of 并执行证据时点约束。
 

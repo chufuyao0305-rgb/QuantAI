@@ -6,6 +6,12 @@ type DeepString<T> = { [K in keyof T]: T[K] extends string ? string : DeepString
 type Dict = DeepString<typeof zh>
 
 export const en: Dict = {
+  financial: {
+    revenue: 'Revenue',
+    netProfit: 'Net profit',
+    grossMargin: 'Gross margin',
+    debtRatio: 'Debt ratio',
+  },
   common: {
     appName: 'QuantAI',
     appTagline: 'AI + quant research platform',

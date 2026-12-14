@@ -1,8 +1,67 @@
 # API 设计契约
 
+## M1 个人自选接口（2026-12-13）
+
+沿用当前样本的 snapshots.manage 权限，按会话工作区和账号隔离。写入均验证 Origin 和会话 CSRF。权限不足返回 403，不可见的分组或证券返回 404。组名和备注按纯文本处理，审计不记录其内容。
+
+- GET /api/v1/watchlists 返回 workspace_id 与个人分组 items。每组有 id、name 和成员 items。每个成员含 instrument_id、local_symbol、market、note、etag、quote。quote 复用最近日线的原价字段、日期、来源、币种和快照 ID。无有效报价时为 null，已失去来源授权的证券不返回。
+- POST /api/v1/watchlists 接收 name（去除两端空白后非空，原输入最多 64 字符）和可选 workspace_id 校验，创建成功 201，同名 409 GROUP_EXISTS。
+- PUT /api/v1/watchlists/{id}/items/{instrument_id} 接收 note（最多 500 字符，默认空）。首次加入无需版本，成功返回 200 和 ETag。相同内容重发不重复插入。修改现有备注或 DELETE 同路径移除现有成员须携带 If-Match，值为带双引号的成员 etag。版本冲突返回 409 VERSION_CONFLICT，移除成功或已不存在返回 204。
+
+## M1 历史日线（2026-12-13）
+
+GET /api/v1/instruments/{instrument_id}/bars 支持 snapshot_id、start、end、frequency=1d、price_basis=raw 或 br。日期范围含两端，默认完整快照、不复权。未传 snapshot_id 时取唯一可见当前版本，多个候选返回 409 SNAPSHOT_REQUIRED。倒序日期、不支持的频率、价格口径或单独指定 adjustment_version_id 返回 422。沿用快照权限，未授权角色 403，不可见或不匹配的证券和快照 404，完整性失败 409 ARTIFACT_INVALID。
+
+响应含证券及供应商代码、来源、快照 UUID 和版本、日历版本、文件与原响应摘要、采集时间、入库时间、覆盖区间、币种、成交量单位与限制。items 按日期升序，字段为 trade_date、open、high、low、close、previous_close、volume_shares、turnover_amount。区间无记录返回空数组，不填补缺口。仅供本机样本查看。
+
+## M1 证券与日历查询（2026-12-13）
+
+沿用 snapshots.manage 权限及智兔工作区绑定。无权限返回 403，未知、跨工作区或已撤销绑定的详情返回 404。快照列表和详情新增 instrument_id、alias_id、calendar_version_id。旧快照缺少关联时三者为空。
+
+- GET /api/v1/instruments 支持 query 模糊查本地代码或供应商代码，market 精确过滤交易所，asset_type 当前支持 stock，include_delisted 默认 false，trade_date 可过滤当日有效映射。当前最多查询 50 条映射，按证券 UUID 归组。GET /api/v1/instruments/{id} 返回证券身份、状态及可见映射的别名 ID、供应商、代码和覆盖区间。
+- GET /api/v1/calendars/{version_id} 返回 market、timezone、source、hash、sessions。start_date 与 end_date 含两端，倒序返回 422。可独立传带时区的 as_of，instant 返回市场当地 trade_date、kind 与 in_session。无时区返回 422。已知休市为 false，缺失日期或仅有行情观测为 null。区间左闭右开。
+
+## M1 本地日线样本接口（2026-12-13）
+
+需要当前工作区管理员的 snapshots.manage 权限。智兔还需 API 进程绑定对应工作区。继承会话、Origin、CSRF 与统一响应约定。
+
+- POST /api/v1/data-syncs 接收 workspace_id、source_id（fixture 或 zhitu）和 UUID 请求头 Idempotency-Key。仅导入白名单固定输入。新建返回 202，重发返回 200，同键不同来源返回 409。通过任务接口查看状态、取消或订阅事件，成功结果含 snapshot_id、version、rows。
+- GET /api/v1/snapshots 返回 workspace_id、zhitu 可用标记和最新 50 个版本。GET /api/v1/snapshots/{id} 返回来源、首次提交任务、版本、清单、产物 ID 与当前标记。校验异常时列表显示 manifest=null、current=false，详情返回 409 ARTIFACT_INVALID。
+- GET /api/v1/artifacts/{id}/download 校验后返回 Parquet 二进制附件。无权限 403，跨工作区或未绑定来源 404，文件缺失或不一致 409。客户端不能指定文件路径。
+
+## M1 任务接口（2026-12-13）
+
+当前支持登录统计，沿用下节的会话、Origin 和 CSRF。所有接口均需 audit.summary，当前仅管理员可用，列表及详情同时限制当前工作区和提交人。
+
+- POST /api/v1/tasks/login-summary 需要 UUID 格式 Idempotency-Key，JSON 为 workspace_id 和 days（1、7 或 30）。按任务创建前连续 N×24 小时的 login 审计事件汇总次数及不同账号数。工作区不匹配返回 404。首次 202，同键同参数返回 200 和当前状态，参数不同返回 409 IDEMPOTENCY_CONFLICT。
+- GET /api/v1/tasks 返回 workspace_id 和最新 20 条 items。GET /api/v1/tasks/{id} 附带按 seq 排序的 events，越界 404。无权限返回 403。任务含 task_id、run_id、input_hash、links.task、created_at、days、attempt、status、error_code、result、sha256、can_cancel、last_event_id、batch_id 和 batch_counts。成功时 result 含 logins 和 accounts。查询失败为 SUMMARY_FAILED，第三次租约耗尽为 LEASE_EXHAUSTED。
+- POST /api/v1/tasks/login-summary-batch 使用 workspace_id 和 UUID 格式 Idempotency-Key，一次提交 1、7、30 天三项，共用统计截止时间。首次 202，重发 200，返回 batch_id、items。各项的 batch_counts 含 total、succeeded、failed、cancelled。
+- POST /api/v1/tasks/{id}/cancel 接收 reason（user_request 或 duplicate）。queued 转 cancelled 返回 200，running 转 cancel_requested 返回 202，重复请求等待期间返回 202。终态返回 409 TASK_TERMINAL。取消只作用于指定子任务。
+- GET /api/v1/tasks/{id}/events 返回 text/event-stream。首次可携带 ?after=快照的 last_event_id，断线重连优先用 Last-Event-ID。默认从 0 开始，仅发送游标之后的事件。id 为 seq，data 含 schema_version、task_id、seq、attempt、type、payload 和 occurred_at。注释心跳不占序号，终态后关闭。游标越界或所需事件缺失返回 409 EVENT_HISTORY_EXPIRED 和 error.details.snapshot，负数及非法游标返回 422。流内权限失效或事件缺失发 reset 并关闭，客户端重新读取授权快照。
+
+## M1 已运行接口（2026-12-13）
+
+同源 /api/v1。GET /auth/csrf 返回 data.csrf 并设置安全 Cookie。所有 POST 校验 Origin 与 X-CSRF-Token，已登录操作再比对会话摘要。POST /auth/login 接收 login、password，GET /auth/me 恢复会话，POST /auth/workspace 接收 workspace_id，三者返回 user、workspaces、workspace_id、permissions。POST /auth/logout 撤销会话并清 Cookie。GET /members 仅允许当前工作区拥有 members.read 的管理员，返回 workspace_id、items，首版按 login 排序最多 50 人。其余接口仍属设计。
+
+登录每分钟每账号 5 次、每直连地址 40 次，超限 429。无效登录和失效会话 401，CSRF 或权限不足 403，非成员工作区 404，输入错误 422。页面入口和环境配置见 [运行说明](../backend/README.md)。
+
+## M0 本地实验契约（2026-12-13）
+
+CN 个人评估运行 `python -I -B experiments/m0/verify_cn_workflow.py`。本地报告分别记录 `cancel_enforced`、外层任务观察结果、上游状态和是否有输出。`status=observations_verified` 表示复现了报告中的现象，`native_cancel_contract_ready=false` 表示原生终态仍有缺口。未来平台 API 不应将上游进度回调异常当作已取消的确认。见 D-015。
+
+模型闭环通过 `verify_qlib_model_backtest.py --mode exploratory` 本地执行。成功报告返回模型参数、快照与特征版本、分段与剔除行数、回测结果引用、运行记录及限制。重叠分段、特征覆盖不足、预测版本或可得时间错配分别阻断相应阶段。`--mode strict` 在读取快照前拒绝。HTTP 服务仍按下文设计。
+
+AI 实验通过 CLI `node experiments/m0/verify_tradingagents.mjs` 执行。产物含原始事件及验证结果。适配层接收 `v/seq/ts/session/turn/event`，`seq` 是引擎会话内游标。终态以最终 `TurnOutcome.status` 为准。JSONL 备选需要联合退出码、事件和传输错误判断。`turn.completed` 可以对应 `capped`，输出故障可能对应引擎已取消。正式任务 API 与 SSE 持久重放仍按下述契约设计。见 D-013。
+
+真实历史实验分两条 CLI。`zhitu_history_capture.py` 固定日线证券和日期窗口，最多两个 GET，成功返回 `capture_id`、范围、抓取时间和响应散列。`verify_zhitu_history.py <capture_id>` 离线校验原始响应、字段和样本单位，验证实际 Qlib 回读后返回快照版本、行数和 `strict_backtest_ready=false`。缺失或坏数据、范围错配、哈希不一致会导致非零退出。数据路径为本地实验路径。见 D-012。
+
+本轮没有新增 HTTP API 或正式服务。`verify_qlib_pipeline.py` 的 CLI 默认为 `--mode exploratory`；strict 在引擎读取前以 STRICT_UNAVAILABLE 拒绝。成功退出码 0，输出 status/mode/data_kind/snapshot_version/checks/restrictions 及 hash；失败非零，不写成功 verification。快照与产物路径为本地实验实现，不可直接返回浏览器。
+
+本实验错误包括 SCHEMA_INVALID、DUPLICATE_BAR、VOLUME_UNIT_UNKNOWN、NON_FINITE、OHLC_INVALID、CALENDAR_COVERAGE_INVALID、SNAPSHOT_INTEGRITY_FAILED、SNAPSHOT_IDENTITY_FAILED、QLIB_DUMP_FAILED/INCOMPLETE；数据不足不能变空成功。模式/限制保留于导出 verification。下述正式接口尚未实现，M1 再按服务 schema 映射错误。
+
 ## 公共协议
 
-基路径 `/api/v1`，JSON UTF-8。本文为设计，不是已运行的 OpenAPI 服务。ID 为 UUID；证券显示码与外部 provider_symbol 不代替 instrument_id。认证/CSRF 见 06；所有资源按当前会话的 workspace membership 鉴权，workspace 切换必须由服务端核实。
+基路径 `/api/v1`，JSON UTF-8。已运行接口见首节。ID 为 UUID；证券显示码与外部 provider_symbol 不代替 instrument_id。认证/CSRF 见 06；所有资源按当前会话的 workspace membership 鉴权，workspace 切换必须由服务端核实。
 
 响应：成功 `{data,meta:{request_id,schema_version,next_cursor?}}`；错误 `{error:{code,message_key,params,details,retryable},meta:{request_id}}`。稳定 code 用于本地化，details 不泄露堆栈/密钥。列表 `{data:{items:[...]},meta:{next_cursor,...}}`，默认 limit=50、上限200，排序白名单，使用稳定游标。金额/精确数量用字符串+currency/unit；缺失值 null+missing_reason，不返回 NaN。
 
@@ -112,3 +171,49 @@ POST `/screens`：name、mode、universe_version_id、conditions、missing_polic
 ## 演进与验证
 
 契约带 schema_version，兼容字段只追加；语义破坏走新版本。实施时由 FastAPI 生成 OpenAPI，前端生成类型，增加核心请求/结果/事件的契约验证和分页/权限/幂等测试。本文不冒充已经生成或验证的 OpenAPI。
+
+## D-024 同步质量拒绝
+
+既有同步任务查询返回失败终态，新增 EMPTY_BARS、MISSING_BAR_FIELDS、INVALID_BAR_SCHEMA；INVALID_BARS 与 INVALID_VOLUME 覆盖非法类型及非有限值。不回显原始数据，不新增 API。字段级诊断与独立报告查询待实现。
+
+## GET /api/v1/data-quality（D-025）
+
+需登录及 snapshots.manage 权限。返回 data.items，字段 task_id、attempt、outcome、code、source_id、snapshot_id、created_at。仅当前账号工作区的最近 50 条已提交同步结果；授权撤销后不返回智兔记录。旧任务无追补，取消与租约丢失无质量完成记录。code 仅错误类别，不含原始值、路径或凭据。
+
+## 质量历史查询增量（D-026、D-027）
+
+GET /api/v1/data-quality 增加 rule_version 与 diagnostic（row/fields），旧记录可空。新增查询参数 limit（默认 20，1—50）、outcome（succeeded/failed）、source（fixture/zhitu）、cursor（上一页返回值，URL 编码后传回，最长 200 字符）。返回 next_cursor，可空。按 created_at、task_id、attempt 全部倒序进行严格小于的游标翻页；非法参数 422，格式错误的游标为 INVALID_CURSOR。每页重新检查工作区、账号、角色和样本授权。游标仅代表排序位置，不能授予读取权限。更换筛选条件须清空游标。刷新回到第一页以查看新增记录；没有固定数据库快照保证，撤销授权会使后续可见条目减少。不返回总数。
+
+## 质量报告详情与下载（D-028）
+
+GET /api/v1/data-quality/{task_id}/{attempt} 返回 data 中的 schema_version=1、task_id、attempt、source_id、outcome、code、rule_version、diagnostic、snapshot_id、created_at、coverage=first_failure_only。GET 同路径 /download 返回相同报告本体的 application/json 附件，不包含请求信封；Cache-Control: no-store、X-Content-Type-Options: nosniff。每次重新检查会话、snapshots.manage、当前账号/工作区和现行样本权限；未登录 401、角色不足 403、记录不存在或不在可见范围 404。成功下载写 quality_report_download 审计。不读取或导出样本内容，不声明完整质量证明。
+
+## 工作区审计查询（D-029）
+
+GET /api/v1/audit-events，需 audit.read（仅 admin）。参数 limit 默认 20、1—50，action 可选、1—80 字符精确匹配，cursor 可选、最长 150 字符。data.items 包含 id、actor_id（可空）、action、request_id、created_at；next_cursor 可空。按时间和 UUID 倒序游标分页，每页重新验证当前工作区与角色，未知操作返回空集合，非法参数 422。未登录 401，无权限 403。不提供密码、密钥、请求正文或登录名；未关联 workspace 的审计不在查询范围。查询本身不新增审计，避免读取产生递归噪声。
+
+## 全部会话撤销
+
+POST /api/v1/auth/logout-all，需有效会话及 Origin/CSRF；撤销当前账号现有全部会话并清除当前 Cookie，返回 revoked=true，写 logout_all 审计。不取消后台任务，不影响其他账号。其他客户端下一次请求返回 401，无主动广播。
+
+## 成员角色调整
+
+PUT /api/v1/members/{id}/role，body 为 role 和 expected_role（admin/researcher/viewer）。需 members.manage（011 中仅 admin）、Origin、CSRF。仅当前工作区已有成员；404 不可见成员，409 VERSION_CONFLICT 或 LAST_ADMIN。按工作区锁串行变更，权限在处理时重新读取，不能降级最后有效管理员。成功返回 id/role，变化写 member_role_changed 审计；不创建账户或发送邀请。
+
+## 成员加入/移除与本地源配置
+
+POST /members：login（已有有效账号）、role（默认 viewer）。当前工作区管理员权限，重复成员 409 MEMBER_EXISTS，未知账号 404；不创建身份或发送消息。DELETE /members/{id}：停用关系，保护最后有效管理员；重新加入前撤销旧会话。两者需 Origin/CSRF，写审计。
+
+GET /data-sources：仅管理员，返回两种已批准本地源的 source_id、enabled、version、authorized、mode=local_sample。PUT /data-sources/{source_id}：enabled、expected_version，409 VERSION_CONFLICT，未授权智兔 404。更改和新同步提交按工作区串行；停用源的新同步返回 409 SOURCE_DISABLED。配置状态不能替代智兔实际授权；不影响已有任务和历史读取。
+
+## POST /data-syncs/online
+
+管理员+CSRF/Origin+已绑定个人工作区，body仅end_date（不接受其他字段）；截止日在上海时区今日之前、最近14自然日内。Idempotency-Key必填，同key不同日期409，相同日期返回原task。保留source_id=zhitu，额外online_syncs冻结窗口及requests_used。单任务最多2请求；恢复attempt不再抓取。源停用409、未绑定404。返回202 task_id，沿用任务/SSE/质量与快照查询。观察日最多8行，不能据此证明交易所日历或回测可用。
+
+## 运维健康接口
+
+GET /health/live公开最小存活结果。GET /health/ready仅audit.read，返回ready及database/schema/broker/artifacts布尔项；数据库异常或任一依赖检查失败503。Cache-Control:no-store；不输出版本字符串、路径、主机或凭据。就绪不包括Worker消费能力、容量和外部数据源状态。
+
+## 就绪进程检查增量（D-035）
+
+/health/ready 的checks追加worker/coordinator，需30秒内至少一个同角色进程心跳，缺失503；只返回布尔，不返回实例或主机。角色权限不变。心跳允许短暂陈旧，不等于任务成功。

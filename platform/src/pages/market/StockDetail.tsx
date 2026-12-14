@@ -228,12 +228,12 @@ export default function StockDetail() {
           <div className="qa-small qa-muted">2026Q3</div>
           <FieldGrid
             items={[
-              { label: 'Revenue', value: <span className="qa-mono">{fmtCompact(fundamentals.at(-1)?.revenue)}</span> },
-              { label: 'Net profit', value: <span className="qa-mono">{fmtCompact(fundamentals.at(-1)?.netProfit)}</span> },
+              { label: t('financial.revenue'), value: <span className="qa-mono">{fmtCompact(fundamentals.at(-1)?.revenue)}</span> },
+              { label: t('financial.netProfit'), value: <span className="qa-mono">{fmtCompact(fundamentals.at(-1)?.netProfit)}</span> },
               { label: 'ROE', value: <span className="qa-mono">{fmtPct(fundamentals.at(-1)?.roe, 2, false)}</span> },
-              { label: 'Gross margin', value: <span className="qa-mono">{fmtPct(fundamentals.at(-1)?.grossMargin, 2, false)}</span> },
+              { label: t('financial.grossMargin'), value: <span className="qa-mono">{fmtPct(fundamentals.at(-1)?.grossMargin, 2, false)}</span> },
               { label: 'EPS', value: <span className="qa-mono">{fmtNum(fundamentals.at(-1)?.eps, 2)}</span> },
-              { label: 'Debt ratio', value: <span className="qa-mono">{fmtPct(fundamentals.at(-1)?.debtRatio, 2, false)}</span> },
+              { label: t('financial.debtRatio'), value: <span className="qa-mono">{fmtPct(fundamentals.at(-1)?.debtRatio, 2, false)}</span> },
             ]}
           />
         </Panel>
@@ -253,12 +253,12 @@ export default function StockDetail() {
           { title: t('stock.disclosedAt'), dataIndex: 'disclosedAt', width: 120, render: (v: string) => <span className="qa-mono qa-small">{v}</span> },
           { title: t('stock.availableAt'), dataIndex: 'availableAt', width: 120, render: (v: string) => <span className="qa-mono qa-small">{v}</span> },
           {
-            title: 'Revenue',
+            title: t('financial.revenue'),
             align: 'right',
             render: (_v, row) => (row.revenue ? <span className="qa-num">{fmtCompact(row.revenue)}</span> : <span className="qa-dim">{t('stock.missing')}</span>),
           },
           {
-            title: 'Net profit',
+            title: t('financial.netProfit'),
             align: 'right',
             render: (_v, row) => (row.netProfit ? <span className="qa-num">{fmtCompact(row.netProfit)}</span> : <span className="qa-dim">{t('stock.missing')}</span>),
           },
@@ -268,7 +268,7 @@ export default function StockDetail() {
             render: (_v, row) => (row.roe ? <span className="qa-num">{fmtPct(row.roe, 2, false)}</span> : <span className="qa-dim">{t('stock.missing')}</span>),
           },
           {
-            title: 'Gross margin',
+            title: t('financial.grossMargin'),
             align: 'right',
             render: (_v, row) => (row.grossMargin ? <span className="qa-num">{fmtPct(row.grossMargin, 2, false)}</span> : <span className="qa-dim">{t('stock.missing')}</span>),
           },

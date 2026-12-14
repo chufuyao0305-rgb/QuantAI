@@ -125,6 +125,8 @@ export interface ScreenCandidate {
 }
 
 export interface ScreenRun {
+  quantSignal?: string
+  candidateLimit?: number
   id: string
   screenId: string
   screenName: string
@@ -167,6 +169,7 @@ export interface Evidence {
 }
 
 export interface AiAnalysis {
+  workflowVersion?: number
   id: string
   instrumentIds: string[]
   workflowId: string

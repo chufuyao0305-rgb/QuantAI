@@ -1,0 +1,27 @@
+name: quantai-local
+services:
+  postgres:
+    image: postgres:16
+    container_name: quantai-postgres
+    restart: unless-stopped
+    env_file:
+      - services.env.local
+    environment:
+      POSTGRES_DB: quantai
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    container_name: quantai-redis
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - redis-data:/data
+      - ./redis.conf.local:/usr/local/etc/redis/redis.conf:ro
+volumes:
+  postgres-data:
+  redis-data:
