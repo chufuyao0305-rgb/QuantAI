@@ -32,3 +32,9 @@ references/
 
 # 临时导出
 platform/.tmp/
+__pycache__/
+*.pyc
+.venv-m0-qlib/
+
+# 智能体会话数据与工作记忆，不纳入版本管理
+.workbuddy/
