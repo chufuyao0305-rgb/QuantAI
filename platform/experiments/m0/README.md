@@ -104,7 +104,13 @@ python -B experiments/m0/zhitu_history_capture.py
 
 本轮环境为 Windows x64 / Python 3.12.10，目录 `.venv-m0-qlib/`（不入 Git）。采用 PyPI `pyqlib==0.9.7` 发布版 wheel，不修改或安装 references 中的源码，因此不宣称已验证参考仓库 HEAD。
 
-安装输入为 `requirements-qlib.in`，解析后的精确版本保存在 `requirements-qlib-win-py312.lock.txt`。NumPy/Pandas 选择 1.x/2.x 兼容系列，MLflow/filelock 按参考基线已识别约束限制；后续升级须复验。
+安装输入为 `requirements-qlib.in`，解析后的精确版本保存在 `requirements-qlib-win-py312.lock.txt` 与备选 `requirements-qlib-win-py311.lock.txt`。两锁均含 `baostock==0.9.4`（估值/退市日子进程，D-049）。NumPy/Pandas 选择 1.x/2.x 兼容系列，MLflow/filelock 按参考基线已识别约束限制；后续升级须复验。
+
+本机发布用的 Qlib 离线 wheelhouse（Git 忽略）刷新 baostock 时只下包本体，勿连带解析新版 pandas：
+
+```powershell
+.tmp/m1/Scripts/python.exe -m pip download baostock==0.9.4 --no-deps -d .tmp/m5a-wheelhouse/qlib
+```
 
 在 platform 目录运行：
 

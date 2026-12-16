@@ -684,3 +684,4 @@ Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取
 2026-12-16 工作流页面对齐原型（D-052）：`/ai-admin/workflows` 与 `/ai-research/workflows` 改为侧栏+详情；管理端强化提示词编辑与从版本新建；不改后端。前端 typecheck 通过。
 2026-12-16 备份页可用化（D-053）：备份页始终展示应用/演练能力状态与操作入口；列表回传 configured/operator_ok；修正「仅 CLI」文案；不默认接常驻库。前端 typecheck 与未配置列表断言通过。
 2026-12-16 完整隔离回归（D-051–053 后）：`check.ps1 -SyntheticOnly` 后端 280 passed/2 skipped/2 deselected、迁移/备份恢复/Redis 重放通过；浏览器初跑因沙箱 Playwright 路径与两处 UI 回归失败。修复：① 切换回测引擎时仅在策略不兼容时清空选择（M2 Qlib）；② 工作流发布后用 setData 合并版本且列表重载不卸载编辑器。针对性 BrowserOnly 2 passed；前端 typecheck 通过。
+2026-12-16 工程收尾（D-049 遗留）：`requirements-qlib-win-py311.lock.txt` 补 `baostock==0.9.4`；本机 `.tmp/m5a-wheelhouse/qlib` 下载 baostock wheel（`--no-deps`）；py311 备选 venv `pip check` 与 `import baostock` 通过。
