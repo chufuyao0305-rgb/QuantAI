@@ -1,6 +1,18 @@
 # QuantAI 当前进度
 
-更新时间：2026-12-14（Asia/Shanghai）。
+更新时间：2026-12-15（Asia/Shanghai）。
+
+**M5-A 本机发布工程验收通过。** 最终 032 快照通过 API/Qlib 独立离线安装、doctor、回环 HTTPS、14 项浏览器回归、重启和进程故障清理。合成后端 271 项通过，隔离数据库的 031→032 升级、失败回滚和新库恢复已验证。详见 [M5-A 清单](M5-A-REMAINING.md)。
+
+上一里程碑：**M4-C合成资讯、规则预警和站内通知已在本机范围实现并验收通过**。全量后端268 passed/1 skipped/2 deselected，收口后的完整专项26 passed，正式浏览器14 passed；类型检查/构建、031迁移/历史保护、75表恢复及Redis故障通过，测试资源已清理。证据见[M4-C结算](M4-C-CLOSEOUT.md)和[清单](M4-C-REMAINING.md)。仅合成资讯/虚拟账户/手动评估和独立站内投递，不改常驻库，不接外部资讯/通知。下文旧条目为历史记录。
+
+2026-12-14：核对11路线图，M2-LOCAL完成仅为本机单股AI离线子阶段，完整M2仍缺规则选股、策略模板、Qlib基线回测与关联页面；已整理M2-REMAINING执行顺序，待确认量化子阶段范围，不进入M3。
+
+2026-12-14：M2本机离线合成清单1—6结算完成；完整check.ps1 -SyntheticOnly后端126 passed/1 skipped/2 deselected、正式浏览器7 passed，迁移/恢复/Redis重放/Worker启停及前端构建通过。真实模型费用、真实研究数据与生产部署不在本次完成范围，详见M2-LOCAL末尾阶段结算。
+
+2026-12-14：M2报告分页补验通过，23份持久化合成报告覆盖同时间戳游标、账号隔离、20/3条翻页、刷新返回及末页导出；后端126 passed、浏览器专项3 passed，完整正式页面阶段回归继续。
+
+2026-12-14：M2研究员浏览器权限闭环补齐，管理员/研究员离线研究到报告导出2 passed；越权入口隐藏及接口403通过，后端125 passed/1 skipped/2 deselected，迁移/恢复/Redis重放及前端类型检查通过；其余阶段清单继续核对，未启用真实模型。
 
 ## 最新批次：恢复演练规模与耗时（2026-12-14）
 
@@ -422,3 +434,244 @@ check_https_capacity.py已接入隔离验收。临时回环HTTPS API、独立协
 103 passed、2 deselected，真实短时队列300项回归通过。未访问供应商或常驻库。生产长期负载、资源饱和、备份保管与留存执行仍未验收，M1未完整收口。
 
 本轮ApiOnly/SyntheticOnly最终退出0：迁移升降级、恢复29表4652行与4文件后的应用读取、Redis中断及重放通过。HTTPS API/协调器/Worker与临时容器已清理，临时证书文件删除，无系统证书库更改。无UI变更，未重复浏览器验收。
+
+## 当前推进方式（2026-12-14 用户调整，优先于历史下一步）
+
+先完成M1剩余必需功能开发，再统一阶段验收。停止将容量、长期负载和恢复测量逐项作为开发主线；保留已有证据。开发期间只执行与本批改动直接相关的必要检查，完整回归/浏览器/故障恢复/容量集中在功能完成后。容量脚本从check.ps1默认路径移至-Capacity显式选项，本轮不启动服务或重跑全量测试。
+
+后续工作顺序：对照06—08梳理M1功能缺口并开发；功能完成后统一执行M1-CLOSEOUT验收并列明实际部署/授权限制。生产留存、加密离机保管、长期容量等未验收项保留在阶段清单，不以继续增加测量工具替代功能开发。不自动进入M2。
+
+## 2026-12-14 任务中心详情开发
+
+按用户调整回到功能开发：正式工作区任务列表新增双语详情弹窗，复用GET /tasks/{id}，展示状态、运行标识、输入/结果摘要、执行事件顺序及结果。具备加载、错误、手动刷新和关闭；失效会话交回登录处理，异步旧请求在关闭/切换后不再更新状态，校验返回任务及工作区匹配。未新增API、迁移、依赖或性能工具。浏览器交互集中留待阶段验收，不把本批类型检查当作浏览器通过。
+
+本批npm run typecheck退出0。未启动服务、未调用供应商、未运行全量或容量验收；详情浏览器交互尚未验证。
+
+## 2026-12-14 失败统计任务重试开发
+
+补齐任务中心既有设计的手动重试：新增retries接口与双语确认入口，服务端can_retry控制；原输入/任务标识/统计截止点不变，增加attempt，最多3次。行锁及expected_attempt阻止并发重复重试，旧attempt不能写入新结果；按当前工作区和提交人鉴权，写入审计。仅统计任务，来源同步不开放手动重试，受限在线请求边界不变，无迁移。
+
+仅执行新增链路专项：临时PostgreSQL测试1 passed、8 deselected，覆盖失败到新attempt、输入摘要不变、重复提交冲突、旧attempt拒绝写入、新attempt成功及不可见404。临时容器已清理。未运行容量、全量和浏览器验收，后者留阶段末。
+
+本批TypeScript检查退出0。接口及页面已实现；最大次数和同步来源拒绝由服务端门禁约束，本批专项未单独覆盖全部门禁分支，不声称浏览器或完整验收通过。
+
+## 2026-12-14 任务中心状态与类型筛选
+
+按既有任务列表设计补齐服务端与正式页面的status/operation筛选，先筛选再取最新20条；支持组合与清空，未知/空参数422，沿用工作区/提交人隔离。双语页面切换时清除旧列表，SSE状态离开筛选时重新读取。无迁移、依赖或容量工具新增。
+
+临时PostgreSQL针对筛选及相邻重试2 passed、8 deselected，覆盖状态/类型/组合/空结果、非法参数及无筛选兼容；临时容器已清理。前端类型检查通过；未运行浏览器、全量和容量验收，交互留阶段末验证。
+
+## 2026-12-14 任务历史访问
+
+补齐超过20条后旧任务无法访问的功能缺口。任务列表新增稳定时间/UUID游标与next_cursor；正式双语页面支持前后翻页，筛选改变回首页，翻页清除旧列表和旧下一页游标。保持既有工作区、提交人和筛选条件，无迁移或依赖变更。任务详情、取消和重试沿用既有入口。
+
+临时PostgreSQL针对性测试3 passed、8 deselected：包含25条同时间记录跨页无重复、末页、非法/无时区游标，以及相邻筛选和重试。临时容器已清理。TypeScript检查通过；不运行全量、容量或浏览器测试，浏览器交互留阶段末统一验证。
+- M1-REMAINING #1 完成：任务详情结果改为双语统计/快照业务字段，保留空结果与未知类型反馈。
+- M1-REMAINING #2 完成：重试次数上限、同步拒绝和身份隔离门禁专项2 passed，临时容器已清理。
+
+## 2026-12-14 在线增量合并（F-01）
+
+按 D-037 把固定 14 天窗口扩为可指定小区间：`POST /data-syncs/online` 新增可选 `start_date`（默认 end−13，窗口 ≤14 自然日）。存在既有快照时按日期并集增量合并，重叠日期沿用既有行，不重建 instrument_id/alias（复用 `market_reference` 窗口扩展）；清单标记 `merged` 与 `base_sha256`，`rows` 上限从 8 放宽到 `MAX_ONLINE_ROWS=250`，新旧单位不一致拒绝（`ONLINE_UNIT_MISMATCH`）。失败或校验不过仍保留上一有效快照与哈希。未扩证券/供应商、未新增定时抓取、未用于回测；单位仍来自该样本推断。
+
+无网络单元测试 30 passed（新增并集、重叠去重、单位不一致 3 条）；隔离 PostgreSQL/Redis 下合成后端全量 112 passed、2 deselected（新增合并失败保留 head、start_date 校验 2 条），临时容器已清理。不运行浏览器/容量，交互留阶段末统一验收。
+
+## 2026-12-14 网络 HTTP 容量（O-01）
+
+新增 check_http_capacity.py（已接入 check.ps1 -Capacity）：真实回环 HTTPS uvicorn 按 06:57 画像（元数据 10 并发、提交 2 并发、轻量数据 5 并发）压测，冷/热缓存分别报告，每操作每阶段 300 样本、共 1800 样本，证书校验且不含 broker/worker。冷缓存元数据 p95 92.6ms、提交 43.5ms、轻量 35.1ms；热缓存 95.1ms、45.3ms、39.2ms。均远低于目标（元数据 p95 ≤1s、提交 ≤2s），报告存 -http-capacity.json。
+
+限制：本机回环 HTTPS、不含 TLS 之外的跨机网络；提交只计 HTTP 202 往返，不含队列与 Worker 执行；供应商延迟未计入。冷/热几乎一致说明瓶颈在每请求固定开销而非库缓存，热读因任务表已填充略慢于冷读（数据量差异）。仍不代表生产多机、长期或资源饱和容量。
+
+## 2026-12-14 事件传播时延（O-02）
+
+新增 check_sse_latency.py（已接入 check.ps1 -Capacity）：真实回环 HTTPS uvicorn + solo Worker + 协调器 + Redis/PostgreSQL，测量「提交 202 → SSE 收到终态业务事件」的端到端时延。30 样本 p50 1.087s、p95 2.115s，低于目标 ≤3s；实测断开重连按 Last-Event-ID 重放无跳号（replay_verified=true）。完整重放/去重/过期游标转 GET 快照重建由既有 test_cancel_queued_and_replay（TASK-04）覆盖。
+
+限制：延迟主要由协调器与 SSE 各自 1 秒轮询构成，不代表事件实时推送；本机回环，不含跨机网络与供应商；30 样本为基线而非长期稳定性。
+
+## 2026-12-14 RPO/RTO 演练口径（O-03）
+
+recovery_report.py 增补建议验证目标（RPO 24h、RTO 4h，06:55）与差距说明字段，测试 6 passed。既有停写→备份→隔离恢复→引用/hash 对账的演练证据保留：静止检查点年龄 0.337s、数据库导入 0.782s + 内容与应用验证 1.105s，观察恢复总耗时 1.887s（29 表、1194 行、2 个 artifact 文件）。演练 RPO/RTO 远低于目标，但 production_rpo/rto_seconds 仍为 null：本机合成小样本、无调度自动化（RPO 24h 未验证）、无生产数据规模/网络/切流（RTO 4h 未验证）。差距原因：备份为手动静止检查点、留存无执行、加密离机与生产部署（O-05/O-06）未完成。改进计划：先做留存执行（O-04）、加密离机备份（O-05）与部署（O-06），再按生产数据规模重测。不宣布生产 RPO/RTO 达标。
+
+## 2026-12-14 留存执行机制（O-04 机制部分）
+
+retention.py 由只读 preview 扩为 execute：按 preview 的 cleanup_candidates 删除并重新校验（预览与实际清理一致），损坏/未完成/链接目录排除不删，产出清理记录（retained/deleted/excluded/数据库 dump 哈希/删除时间）与受影响运行标记字段（M1 无运行↔离线备份关联，诚实记为空并注明）。CLI 增加 --execute/--ledger。test_retention 6 passed（新增执行删唯一候选、写台账、链接排除），隔离 PostgreSQL/Redis 全量合成后端 113 passed、1 skipped、2 deselected。
+
+期限已定：保留最近 3 份（keep=3，用户 2026-12-14 确认，D-038，依据 06:55）。CLI 默认 --keep 3。
+
+## 2026-12-14 加密离机备份（O-05 本地部分）
+
+backup.py 新增 keygen/encrypt/decrypt（GPG 对称 AES256 + 外部口令文件，D-038）。本地端到端验证通过：create → encrypt（14882 字节）→ decrypt → 独立 verify → pg_restore → 应用读取，恢复报告 checks 全 true（29 表、36 行、2 文件）。密钥不落包内/不入库/不入日志/不进前端，test_backup 4 passed。加密与解密恢复本地可做；「离机」仍需外部介质/对象存储（外部依赖，未完成）。
+
+- M1-REMAINING #3 本机统一验收完成：后端115 passed/1 skipped/2 deselected，浏览器3流程通过，迁移/恢复/Redis/进程检查通过，容量独立批次通过；修复状态断言歧义与筛选框无障碍名称。生产第4项未完成，M1不标完整通过。
+
+## 2026-12-14 M2 本机开发启动
+
+用户已确认暂缓服务器部署，进入本机M2单股研究闭环。新增不可变离线模型配置版本及双语页面，管理员写入、研究者读取、工作区隔离、摘要去重与审计；严格拒绝真实provider/密钥/额外字段，保存不会联网。新增016迁移升降级通过，配置去重/参数新版本/角色门禁/跨工作区/CSRF专项1 passed，TypeScript检查通过。真实模型、预算、分析任务和报告仍待开发；不是AI引擎分析已上线。M1生产部署待办不变。
+
+- M2-01验证：生产构建通过；隔离合成后端116 passed、1 skipped、2 deselected；新增浏览器配置专项1 passed（48.2秒），覆盖保存/重复去重/参数新版本/刷新/中英文。恢复30表及应用读取、Redis中断重放通过。未运行容量、未调用外部模型或供应商、未升级常驻库。
+
+## 2026-12-14 M2 预算账本与合成分析预检
+
+新增017/018迁移，工作区CNY月预算/并发策略、Decimal账本、原子预留/结算/释放及防重复终态；预检绑定快照SHA/证券/模型配置摘要/as_of/语言/固定工作流，令牌哈希存储、10分钟过期、消费重验及预算版本门禁。仅fixture合成模式，available_at未证明明确标记，不开放个人查看行情或历史PIT分析。双语预算与预检页面已接入；任务提交和Worker结算仍待接，不将内部钩子描述为完整分析闭环。
+
+用户提供DeepSeek凭据后明确选择先不调用，仅开发；本轮未保存该凭据至源码或配置，也未发外部模型请求。真实费用与价格验证未完成。
+
+验证：迁移升级018、降至016、再升018通过；针对性4 passed（含既有模型配置），覆盖并发超预算、幂等、降额不抹责任、跨月在途、非法金额、预检输入绑定/过期/不可重复消费、角色与工作区隔离。TypeScript和生产构建通过，临时数据库已清理。未运行全量/容量/浏览器，本批页面交互留阶段验收，保留httpx弃用警告。
+
+## 2026-12-14 M2 离线任务与报告骨架
+
+用户允许保存DeepSeek Key，已保存到Git忽略的backend/deepseek.env.local并设置QUANTAI_LIVE_MODELS_ENABLED=0；不输出凭据，不提交文件，不自动加载或联网。保存授权不等于真实调用授权，继续沿用本轮不调用要求。
+
+019_analysis_runs关联固定输入、任务和预算预留。POST analyses在同一事务消费预检/预留/任务/outbox，幂等返回同任务；Worker重验文件与输入并生成明确标识deterministic-contract-scaffold的离线报告，包含证据引用、风险与不确定性，无推断或投资建议、无模型调用。成功零费用结算；排队取消、执行中取消、失败、耗尽租约释放离线预留。分析不开放手动重试（避免未经新预算准入重跑）；租约恢复仍沿用同逻辑任务。页面新增提交入口、任务类型筛选及详情报告展示。
+
+当前是确定性契约骨架，尚未接TradingAgents真实引擎，不能标第4项完成。报告保存在既有带摘要task_results，独立报告索引/导出、完整业务报告展示待开发；目前沿用管理员任务中心权限，研究者端到端页面未开放。
+
+验证：017—019迁移升降级及模型/预算/预检/分析专项5 passed，类型检查与生产构建通过。新增运行取消测试最初误期望200，按既有202契约修正后通过。含幂等、成功结算、排队取消、运行取消拒绝发布、文件损坏失败与释放。浏览器与真实模型均未运行；常驻库未升级。
+
+- M2离线任务相邻回归最终17 passed：含既有任务取消/事件/租约/重试/阻塞查询/队列故障恢复和新分析专项。首轮临时脚本未启动Redis导致2项broker投递失败，补齐独立Redis后全通过；测试容器已清理，无外部请求。
+
+## 2026-12-14 前后端独立工程与入口调整
+
+按用户确认迁移前端到frontend/：src、package及锁文件、Vite/TS配置、两套Playwright配置与用例均随工程移动。正式index.html为默认首页；prototype.html独立Mock入口，原型HashRouter使用/prototype.html#/路径，避免刷新落入正式首页；workspace.html保留旧地址兼容。Vite构建输出frontend/dist，原根dist已移入.tmp归档。后端仍在backend，Python环境/临时数据/凭据保留原位置，不搬入前端。
+
+同步check.ps1、Playwright API启动相对路径、原型路由用例及TS覆盖范围。后端artifact配置门禁禁止frontend目录，避免新前端根目录承载服务端文件。新增platform/README与frontend/README说明独立启动。内部业务目录和后端路由尚未整体重构，不把目录迁移称为业务分层完成。
+
+验证：前端类型检查与生产构建通过，产物含index/prototype/workspace；原型菜单和路由39 passed（58.9秒）；隔离合成后端120 passed、1 skipped、2 deselected；正式首页4条浏览器流程通过（49.7秒）；迁移/恢复34表后应用读取、Redis中断重放通过。初次非提权原型浏览器启动失败，提权后独立端口复验通过；失败批次已停止。未测容量、未访问外部供应商或模型、未改常驻库。
+
+## 2026-12-14 M2 独立报告中心
+
+新增reports.py与GET /reports、/reports/{id}、/reports/{id}/download。复用成功analysis任务的不可变结果，按当前工作区与提交人隔离，models.read权限，历史稳定游标分页（每页20）。读取时重新计算结果SHA，篡改则409 REPORT_INTEGRITY_FAILED；导出JSON含报告/输入/摘要/运行引用，不导出密钥，no-store、nosniff，下载写审计。独立报告ID暂复用任务UUID，不新增表或迁移，不在报告查询时重新调用引擎或依赖当前快照head。
+
+正式前端新增双语“研究报告”区域，提供历史前后翻页、详情、证据快照/模型版本/日期/摘要、事实/推断/风险/不确定性与JSON导出；空/加载/失败状态及关闭后旧详情请求保护。当前报告仍是合成离线契约结果，明确非投资分析，没有真实模型或TradingAgents输出。
+
+针对性模型/预算/预检/分析及报告专项5 passed：扩展覆盖报告历史、内容一致、导出及响应头、非法游标、缺失404、内容篡改详情/下载/列表409及另一账号工作区不可见。TypeScript及构建通过；临时数据库清理。未运行全量/容量或浏览器，报告翻页交互留阶段验收；无模型/供应商请求、无常驻库修改。保留httpx弃用警告。下一步仍为固定TradingAgents引擎适配与研究者端到端权限补齐，不把报告中心完成当M2完成。
+
+## 2026-12-14 TradingAgents离线Worker适配
+
+新增backend/engines/tradingagents.py与离线Node入口，复用M0 locked-14413379实际createEngine/ask/事件契约。新增offline-evidence-v2为默认工作流，输入绑定固定提交1441337941cfca71085719daa1997cb3a4335694及模型输出上限；v1兼容既有确定性骨架。源码按只读references固定提交逐文件Git blob核对（归档Windows CRLF归一为LF）；执行仍用已有M0构建，未修改references、未重新安装引擎。源码核对不等于可复现构建/依赖供应链认证，正式部署仍需锁定构建产物。
+
+Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取消并续期，超过25秒或失效杀死子进程，发布仍经现有fencing检查；进程环境仅继承运行所需系统路径，不继承模型Key或应用数据库连接串。Node禁用全局fetch及providers，内存注入固定SSE响应；实际引擎编排，不是真实模型分析。内部事件/用量随不可变报告保存，平台SSE继续发送任务生命周期事件，并非逐token转发。
+
+报告新增引擎、提交号、Token用量及事件序列双语展示；推断仍为空，不生成投资建议。独立实际引擎离线运行通过，模型/预算/准入/Worker/报告专项5 passed，TS检查通过。首次把归档目录当git checkout核对HEAD导致错误，改为固定提交源码blob核对并处理Windows换行后通过。浏览器/实时取消中断/租约超时子进程专项仍待补验，不把已有任务取消专项当作子进程实时取消已证实。无外网模型调用、无常驻库修改；临时数据库清理。
+
+- M2 子进程中断专项：实际 Node 子进程取消、超时、失效租约不启动及租约检查异常清理共4 passed（3.26秒）；新增租约存储异常时子进程退出验证。仅离线传输，无外部模型调用；未运行阶段全量验收。初次误用Qlib环境缺少pytest，改用既有.tmp/m1环境通过。
+
+- M2研究任务页面补齐3秒串行自动刷新，卸载清理定时器并忽略旧请求，过期会话停止刷新；提交成功提示改为研究者可访问的我的研究任务/研究报告，双语及浏览器断言同步。TypeScript通过，浏览器交互仍待阶段验收；无外部请求。
+
+- M2任务到报告闭环：提取共用ReportViewer，成功研究任务可直接打开证据详情及导出，报告中心继续共用完整性校验接口。类型检查/生产构建通过；隔离研究专项10 passed，浏览器离线提交→自动状态更新→任务直接查看→报告中心→导出→刷新历史1 passed（16.9秒）；迁移、隔离恢复34表、Redis中断重放通过。首轮全量122 passed/3 failed/1 skipped/2 deselected，失败为队列测试全局dispatch受遗留queued任务干扰两项及环境缺GPG一项，未宣称全量通过；专项复验未修改常驻库、无外部模型调用。
+
+- M2验收回归修复：两项真实Worker队列测试新增isolated_dispatch夹具，在独立事务锁定测试前已有outbox行，利用生产SKIP LOCKED隔离其他测试遗留任务，退出回滚释放；不修改生产调度、不删除或改写其他任务。check.ps1 -SyntheticOnly -ApiOnly完整通过：125 passed、1 skipped、2 deselected（35.80秒），包括GPG加解密；迁移升降级、隔离恢复34表及应用读取、Redis中断重放通过。容器已清理，常驻库未改，无外部模型调用；此前3项失败已在本批消除。保留httpx弃用警告，浏览器本批未重复运行。
+# 2026-12-14 构建复现补验
+
+固定TradingAgents提交两份干净源码离线重建通过：341个dist产物与当前运行目录逐文件SHA-256一致；新增experiments/m0/verify_engine_build.py及本机证据清单，限现有依赖环境，M2其余验收待办未据此完成。
+
+
+## 2026-12-14 规则策略模板与基线回测（M2 量化侧）
+
+按路线图 M2 量化侧推进：新增 020_strategies_backtests（strategies + backtests 表、tasks 增 backtest 操作）、backend/strategies.py（不可变 close_momentum 策略，管理员写/研究员读）、backend/backtests.py（确定性合成回测，4 证券×48 日，动量信号下一会话开盘成交，产出订单/净值/费用）、worker backtest 分支及 app.py 策略/回测路由；前端新增双语策略模板与回测页。合成后端全量 125 passed、1 skipped、2 deselected（新增 test_backtests 3 条），前端 typecheck 与生产构建通过。本批为确定性基线，非 Qlib 引擎接入、非真实数据、非 strict 回测；全量浏览器与容量未重复，留阶段末统一验收。
+
+## 2026-12-14 基础规则选股（M2 量化侧继续）
+
+021_screens 新增 screen 操作与 screens 表，backend/screens.py 在共享合成宇宙（synthetic_universe.py，从 backtests 抽出复用）上按最低动量/最低成交量筛选候选，产出 instrument/收盘/动量/成交量；worker 增 screen 分支，前端新增双语选股页（运行 + 候选结果）。合成后端全量 127 passed、1 skipped、2 deselected（新增 test_screens 2 条），前端 typecheck 与生产构建通过。仍为合成宇宙规则筛选，非真实行情/非 AC-JOINT 联合 AI 选股；跳转与工作台摘要未做，留后续。
+
+## 2026-12-14 工作台研究摘要（M2 量化侧收尾）
+
+前端新增 ResearchSummary：工作区页顶部按研究报告/回测/选股/分析任务四项计数展示研究活动（admin/researcher 可见）。「股票详情↔报告/回测跳转」在现有单页工作区下由各研究区块同页呈现 + 报告详情已展示证据快照/模型版本引用覆盖，未另建独立详情路由。M2 量化侧（策略模板、基线回测、基础规则选股、研究摘要）至此收口；前端 typecheck 与生产构建通过。仍为合成宇宙确定性闭环，非 Qlib 引擎、非真实行情、非 strict 回测；全量浏览器与容量留阶段末统一验收。
+
+2026-12-14：修复合成基线回测首个信号负索引前视、现金误作收益及输入行被撮合状态污染；净值现包含持仓收盘市值，保留final_cash并新增final_equity。独立账本核对、信号时序、输入不变及确定性重跑2项离线测试通过。Qlib正式适配及阶段集中验收仍未完成。
+
+2026-12-14：新增backend/engines/qlib_local.py本机Qlib桥接入口，复用M0版本快照与实际撮合，支持1—30会话动量窗口，strict在引擎运行前拒绝。实际window=2离线运行exit 0，44会话/22订单，两次重跑及独立现金持仓权益核对通过，结果记录快照/锁文件/适配器摘要。产物.tmp/m2-qlib-bridge-window2/result.json。尚未接入正式Worker/API或页面，不视为Qlib正式集成完成；保留Qlib日历/空切片和Gym警告。
+
+2026-12-14：Qlib正式回测任务接入可选engine、冻结配置/幂等冲突校验、Worker隔离进程及租约取消/超时、统一订单/净值指标和双语页面引擎选择。临时PostgreSQL/Redis迁移至021及API→Worker→持久化结果专项共10 passed，前端类型检查通过；实际Qlib window=2为44会话/22订单并通过双跑核对。阶段入口补纳入回测/选股及边界测试。临时容器清理完成，无外部模型或行情请求；完整浏览器及M2跳转验收未执行。
+
+2026-12-14：策略版本→回测表单关联、工作区隔离选择、选股/回测活动任务3秒刷新、回测逐日权益及版本摘要展示、JSON导出已实现，前端类型检查通过。候选SYNTH_*与研究证券UUID/证据快照尚未统一，完整候选→研究→回测关联仍未完成；未将同页区块或导航表述为完整数据链验收。浏览器专项待阶段执行。
+
+2026-12-14：选股新增已发布fixture证据快照路径，冻结摘要并在执行时重新校验；候选保留证券UUID、快照ID/摘要及截止日。正式页面可选择证据快照并将候选带入AI预检，保留模型/预算及服务端准入。临时PostgreSQL/Redis专项9 passed（含候选摘要一致和跨空间拒绝），容器清理，前端类型检查通过。Qlib快照与候选统一及报告→策略/回测关联、浏览器验收仍待完成。
+
+2026-12-14：022_strategy_provenance及报告→策略→回测来源引用实现，服务端验证本人/工作区报告及摘要，冻结证据引用参与策略版本。正式页面可从报告带入策略来源并跳转回测，结果保留provenance。临时PostgreSQL/Redis迁移至022及专项8 passed（含真实Qlib路径、来源持久化与跨空间拒绝），容器清理，前端类型检查通过。来源仅为研究引用，回测行情仍未统一，浏览器集中验收未执行。
+
+2026-12-14：来源报告策略的规则回测改为读取原fixture快照，验证摘要/证券/as_of并返回input_evidence；不再切换无关合成行情。证据不足窗口及来源策略Qlib输入明确409拒绝，双语错误和实际证据展示补齐。临时数据库/Redis专项8 passed，涵盖3会话原快照输入和Qlib拒绝，容器清理；前端类型检查通过。Qlib同证据适配和浏览器验收仍待完成。
+
+2026-12-14：fixture-v2提供48会话合成研究证据，023_fixture_inputs持久化同步版本并纳入幂等；原v1保持兼容，v2日历为observed。Qlib来源策略接收报告原始raw OHLC/股数，结果回映证券UUID并保留原证据和转换快照摘要。临时PostgreSQL/Redis迁移至023及报告→策略→同证据Qlib/旧短样本拒绝专项9 passed，实际引擎双跑与账本核对通过，容器清理；前端类型检查通过。集中浏览器/完整M2验收尚未执行，仍限合成探索。
+
+2026-12-14：M2固定收口清单1—5结算完成；补齐股票证据双向入口、准确摘要及成交时点/费用限制，集中验收修复提交幂等键、抽屉无障碍名称、长短样本映射和浏览器单独入口目录初始化。后端141 passed/1 skipped/2 deselected，最终完整浏览器8 passed（1.6分钟），兼容专项9 passed，类型检查/构建通过；迁移023、38表恢复、Redis重放及真实Worker启停通过，脚本exit 0并清理。范围限本机合成探索，见M2-CLOSEOUT。
+
+## 2026-12-14 M3-A 本机量化训练与预测闭环
+
+按 CLAUDE-M3-A-HANDOFF 打通「版本化数据集/因子→训练/验证/测试→模型登记→预测→Qlib回测」：024_m3a_training 建 datasets/trainings/models/predictions 表与 train 操作；backend/datasets.py（不可变合成多证券数据集）、trainings.py（冻结段准入+登记）；engines/train_local.py（Qlib 环境复用 M0 LightGBM 路径，两次重跑一致）+ train_process.py（租约/超时子进程）；worker 增 train 分支；前端新增数据集/训练/模型登记/预测双语页。针对性 test_trainings 3 passed（真实 Qlib 子进程训练 29s），全量隔离后端 134 passed/1 skipped/2 deselected，迁移 024 升降级通过，前端 typecheck/构建通过。未完成：滚动窗口、独立预测回测 run、平台级现金/权益核对、train 取消/租约/artifact 损坏专项、引擎级泄漏注入，见 M3-A-REMAINING。仍为合成确定性闭环，非真实行情/模型/投资有效性证据；不进入 M3-B/M3-C。
+
+## 2026-12-14 M3-A 第二轮修复（回应 Codex 首轮不通过）
+
+修复 P1/P2：训练参数传入引擎并按实际 num_iterations 校验；训练页稳定生成 Idempotency-Key；新增 POST /trainings/{id}/cancel（研究员可取消）；分段校验类型检查先于顺序比较；check.ps1 纳入 test_trainings。补齐原定剩余项：滚动窗口（rolling 多窗口各注册模型/预测）、独立预测回测（025_prediction_backtests + predict_backtest + Qlib 引擎复用冻结预测）、读取完整性（模型/预测按窗口重算摘要，篡改 409）、lineage 冻结依赖锁/适配器/包版本/Python。test_trainings 3→9，全量隔离后端 150 passed/1 skipped/2 deselected，迁移 025↔024 通过，前端 typecheck/构建通过。遗留测试 API（PID 44540）核对后停止。仍未闭环：平台级现金/权益核对断言、train 运行中取消/过期租约、引擎级泄漏注入、完整浏览器，见 M3-A-REMAINING。
+
+## 2026-12-14 M3-A Codex第二轮独立复验：仍不通过
+
+独立运行check.ps1 -SyntheticOnly：后端150 passed/1 skipped/2 deselected（131.89s），迁移head→base→head、43表隔离恢复/应用读取、Redis中断重放通过；前端typecheck/build通过。正式浏览器既有8条通过，新增M3-A场景完成页面提交/真实训练/刷新登记，但因预测区缺独立回测入口失败（总计8 passed/1 failed），验收入口退出1并执行finally清理。新增实际引擎专项证实参数num_iterations=1/seed=123生效；发现两项P1：篡改预测在列表409后仍可成功回测并携旧摘要；available_at=2099的预测仍参与2024年回测。原定现金权益对账、train取消/失效租约、泄漏注入及滚动/预测关联页面仍未齐。详见M3-A-CODEX-REVIEW与M3-A-REMAINING；未修改产品实现，不进入M3-B/C。
+
+## 2026-12-14 M3-A Codex修复批次（用户授权）
+
+已修复预测消费摘要/模型/预处理/冻结行情与逐行时点校验、Windows模型CRLF摘要漂移；训练结果持久化输入快照、分段/尝试/测试用途，独立回测读取同一冻结行情。新增026_factor_manifest冻结因子定义并入lineage，区分模型seed与数据seed。正式页面补分段编辑/滚动配置、预测排名策略→独立回测→报告/导出及中英文。专项覆盖现金持仓权益独立核对、篡改/缺失/错误来源/未来可得时间、实际train子进程取消/超时/过期租约及迟到结果拒绝发布；泄漏专项注入splitter跨段与错误标签日期，真实sklearn/Qlib证明仅fit训练段。预测回测专项通过；typecheck/build通过。首轮全量157 passed/1 failed（新增预处理样本使模型常数预测），已保留fit断言并调整为单特征偏移，量化环境3项专项通过；最终隔离后端与浏览器复验进行中，未据此宣布阶段通过。
+
+最终验收：`check.ps1 -SyntheticOnly -ApiOnly`退出0，158 passed/1 skipped/2 deselected（217.88s）；`-BrowserOnly`退出0，正式浏览器9 passed（2.1m），含实际训练/预测回测/报告导出、双语及滚动两窗口刷新登记。head→base→head迁移026、43表2534行恢复/应用读取、Redis中断重放通过；前端typecheck/build通过。本机合成探索范围M3-A清单全部闭环，详见M3-A-CLOSEOUT与M3-A-REMAINING；常驻库未升级，不进入M3-B/C。
+
+## 2026-12-14 M3-B正式开发交接书完成（仅文档）
+
+用户确认按策略版本、多回测比较、可复现报告及双语页面范围冻结下一批任务。新增CLAUDE-M3-B-HANDOFF和M3-B-REMAINING，定义B-01—07、M3B-01—13、版本/旧数据兼容、指标公式与null/reason、2—8成功run可比性、接口权限、故障及集中验收要求。路线图/验收索引/README同步，决策D-041记录范围。当前未启动M3-B实现，清单全部未验收；本轮仅核对文档一致性与链接，不运行产品测试、不修改业务代码或常驻库，不进入M3-C。
+
+## 2026-12-14 M3-B用户授权实现与验收
+
+027新增不可变策略版本/幂等映射/冻结run/比较报告，保留旧ID与旧POST摘要；规则窗口与排名topk/n_drop实际传入Qlib。版本回测冻结来源与环境，复现新建run，比较保存指标/曲线/可比性并在读取/导出重验来源。正式双语页面与图表/来源/导出/失败重试已接线。开发专项24项通过，旧指纹与实际文件缺失/恢复补充2项通过；新增完整M3-B浏览器场景已通过。check.ps1纳入专项，恢复脚本增加版本/比较应用读取；当前执行完整阶段验收，不预记通过、不操作常驻库、不进入M3-C。
+
+最终验收：完整后端184 passed/1 skipped/2 deselected（370.15s），包含26项M3-B专项；正式浏览器10 passed（4.0m，保留原9条）；typecheck/build、027 head→base→head、47表3011行恢复及版本/比较/导出应用读取、Redis中断重放通过。首次3个浏览器工作进程批次旧自选弹窗超时，保留原断言/超时后改为串行，全部通过；详细失败记录/回滚/证据见M3-B-CLOSEOUT。M3-B本机合成范围清单全部闭环，常驻库未升级，不进入M3-C/M4。
+
+## 2026-12-15 正式前端按原型对齐（壳层与路由）
+
+按用户要求将正式入口 `index.html`/`workspace.html` 切到 `src/formal/main.tsx`：复用原型侧边栏 16 菜单与路由路径（`src/formal/shell.tsx`、`routes.tsx`），原型设计 token + 深浅主题/中英/涨跌口径偏好，工作区切换与退出；`src/identity/` 真实组件按模块挂载到对应原型路由（自选与日线、条件/联合选股、AI 预检与任务、数据集/训练/模型预测、策略、回测与对比、组合、模拟账户、资讯预警、报告、模型与预算、数据源、任务中心、成员/偏好/审计）。无后端能力的页面保留路由并标「未接入」，不展示 Mock 数据。TypeScript 与生产构建通过；未运行后端浏览器回归（既有 identity-tests 按单页控制台编写，需改为路由导航后在阶段验收复验），未改常驻库。逐页状态与待办见 `FRONTEND-PROTOTYPE-REMAINING.md`，决策 D-046。
+
+## 2026-12-15 正式前端按原型推进（F-01～F-04 第一批）
+
+按清单推进：F-04 顶栏接入真实证券搜索（`instruments`，跳转 `/stocks/:instrumentId`）；F-02/F-03 接入全部有后端支撑的未接入页面与详情路由：证券目录 `/market/quotes`、个股详情 `/stocks/:instrumentId`（基本信息/映射/日线表与走势）、选股运行 `/screening/runs/:runId`、AI 运行 `/ai-research/runs/:analysisId`、策略详情 `/strategies/:strategyId`、新建回测 `/backtests/new`、回测详情 `/backtests/:backtestId`、组合详情与再平衡 `/portfolios/:portfolioId(/rebalance)`、模拟委托/账本 `/paper/orders`、`/paper/ledger`、报告详情 `/reports/:reportId`、数据同步/快照 `/data/syncs`、`/data/snapshots`、任务详情 `/tasks/:taskId`、因子版本 `/quant/factors`。F-01 将工作台、策略中心、报告中心、数据集改为原型 KPI/表格/面板布局。剩余 5 个路由（AI 工作流、资讯主题、AI 管理流程、任务调度、备份恢复）后端无接口，保留「未接入」。`npm run typecheck`、`npm run build` 通过；未跑后端浏览器回归（F-05/F-06 待办）。清单见 `FRONTEND-PROTOTYPE-REMAINING.md`。
+
+## 2026-12-15 正式前端按原型推进（F-01 第二批）
+
+新增 `frontend/src/formal/pages2.tsx`，把 11 个原本挂载 `identity` 纵向区块的页面改为原型布局（KPI/面板/表格/筛选/创建表单），并保留原有真实接口与操作：条件选股（运行表单+运行记录表）、AI 预检与提交、AI 运行记录（取消/报告/详情）、训练实验（固定分段/滚动窗口、结果面板）、模型与预测登记（预测回测与报告面板）、回测中心（运行表+新建/对比入口）、AI 管理模型配置与研究预算、数据源配置（启停/合成样本/在线同步）、成员与角色、审计与服务状态。`pages.tsx` 移除对应旧页面与无用导入，`extra.tsx` 导出 `HealthPanel` 复用。`npm run typecheck`、`npm run build` 通过；未运行后端与浏览器回归。剩余 6 个 `identity` 复合组件页（联合选股、回测对比、组合、模拟账户、资讯预警、任务中心）仍待重排，F-05/F-06 未开始。
+
+## 2026-12-15 正式前端按原型推进（F-01 收尾：6 个复合页）
+
+新增 `frontend/src/formal/pages3.tsx`（AI＋量化联合选股、策略版本与回测比较、组合与再平衡）与 `pages4.tsx`（模拟交易账户列表与详情页、合成资讯/预警/站内通知、任务中心），将最后 6 个沿用 `identity` 纵向区块的页面改为原型布局（页头、KPI、面板、筛选工具栏、AntD 表格、弹窗详情/图表），保留原真实接口、幂等键（含 sessionStorage 续用）、SSE 任务事件订阅、多步确认与导出语义；`pages.tsx` 仅保留自选、偏好与未接入占位，`routes.tsx` 改为挂载新页面。任务中心原先内嵌的本地日线/快照与同步质量区块分别由 `/data/snapshots`、`/data/syncs` 页面承载，`/tasks` 聚焦登录统计与任务记录并附相关入口。模拟账户支持 `/paper/accounts/:accountId` 直接进入账户详情（原为弹窗，现与路由对齐），`quantai-paper-open` 事件改为路由跳转。`npm run typecheck`、`npm run build` 通过；仍未运行后端与浏览器回归（F-05/F-06 待办）。
+
+## 2026-12-15 正式前端按原型推进（F-05 完成、F-06 部分验收）
+
+- F-05：`frontend/identity-tests` 7 个 spec 共 14 条测试全部改为正式版 HashRouter 路由导航；新增 `helpers.ts`（登录、`open(route)`、语言切换、面板/行、AntD Select 选择与取值）；逐条对齐新页面 testid、面板与双语文案，覆盖分页导出、任务取消与 SSE 重放、质量与快照参考（映射+交易日历）、审计/自选、跨标签退出全部设备、模型配置版本、研究闭环（管理员/研究员）、M2 候选→研究→策略→Qlib、M3-A/B/C、M4-A/B/C。为保留原测试语义，`pages2.tsx`/`extra.tsx` 等补充快照「导入快照」、同步质量详情弹窗、快照参考面板、报告引擎信息/历史证据抽屉、`?snapshot=`/`?source=`/`?strategy=` 参数、候选「研究此候选」、联合选股证据展开与草稿来源；均走真实接口。隔离临时库/Redis 串行运行 `playwright.identity.ts` 14 passed（6.2m，当前前后端）。
+- F-06（部分）：本机 PowerShell 5.1 下 `backend/check.ps1 -SyntheticOnly` 跑完迁移 head→base→head、pytest 271 passed/1 skipped/2 deselected（552.46s）、备份校验、隔离恢复（77 表/8602 行）及应用读取、Redis 中断/outbox 重放、真实进程 ready 检查；因 `check.ps1`/`dev-https.ps1` 使用了高版本 PowerShell/.NET 能力（`$PSNativeCommandUseErrorActionPreference`、`Process.Kill($true)`、`ExportCertificatePem`），脚本在浏览器阶段前中止，未取得单命令 exit 0。`npm run typecheck` 通过、`vite build` 通过（输出至临时目录）；容量未运行。浏览器已单独完整通过 14 passed。待在高版本 PowerShell 环境重跑完整 check.ps1 后再勾选 F-06。临时容器与服务已清理，常驻库未触碰。
+
+## 2026-12-15 F-06 阶段集中验收完成（PowerShell 7）
+
+在 PowerShell 7.5.4 便携版（`.tmp/pwsh7`，本机默认只有 5.1，未装到系统）下运行 `backend/check.ps1 -SyntheticOnly`，单一命令退出码 0（21.6min）：alembic head→base→head；pytest 271 passed/1 skipped/2 deselected（745.66s）；备份校验、隔离恢复（77 表/8602 行）与应用读取；Redis 中断与 outbox 重放；真实进程 ready。随后正式浏览器 14 passed（7.0m，7 个 spec），真实进程 stopped。`check.ps1` 仅调整第 21 行 docker logs 读取（块内 `ErrorActionPreference=Continue`，兼容 postgres initdb 的 stderr warning）。运行前设置 `PYTHONWARNINGS=ignore` 屏蔽第三方弃用警告；不带该变量复跑时 pytest 收尾清理本机 pytest 临时目录被本会话沙箱的批量删除保护拦截（非项目失败）。`npm run typecheck`/`build` 通过。容量测量未运行（`-Capacity` 显式启用）。临时容器/进程已清理，常驻库未触碰。`FRONTEND-PROTOTYPE-REMAINING.md` 中 F-01/F-04/F-05/F-06 已勾选，F-02/F-03 保留部分完成（5 个无后端路由标未接入）。
+
+## 2026-12-15 正式版剩余原型页面适配
+
+行情接入已导入快照的日线指标，个股改为六标签并接入日线 K 线与证券关联报告；独立再平衡路由复用真实生成、导出和模拟委托确认；五个占位页已接入工作流目录/默认版本发布、合成资讯聚合、登录统计调度与发布备份记录。新增迁移 034。各页面数据与操作边界见 FRONTEND-PROTOTYPE-REMAINING。
+本轮浏览器逐页对照保存 8 组截图，正式浏览器专项 5 passed，隔离调度测试 1 passed，类型检查和生产构建通过。临时服务与容器已停止。
+
+## 2026-12-16 正式版原型交互继续对齐
+
+独立再平衡路由改为页内审核，保留模拟委托二次确认、失败反馈与导出；资讯分组可查看当前统计时点的相关合成资讯和规则标签；每日登录统计允许设置 UTC 小时及分钟，默认仍为 00:00（迁移 035）。隔离 Playwright 3 项通过，覆盖页内再平衡确认与过期保护、资讯分组钻取、调度时间保存及刷新。隔离 PostgreSQL 调度测试 1 项通过，前端类型检查与生产构建通过。提示词和节点编排、通用任务调度、浏览器备份恢复及未授权行情数据仍待补齐。
+
+每周调度和个股日线统计已通过隔离浏览器 2 项、调度后端测试 1 项、前端类型检查及生产构建。迁移 036 已完成隔离往返验证。
+
+本地合成行情导入已接入每天和每周的计划调度（迁移 037）。停用来源时跳过该次派发。隔离调度测试 2 项、浏览器专项 1 项通过。其余阶段见 PROTOTYPE-COMPLETION-PLAN。
+
+工作流增加不可变离线版本及提示词发布，支持有限节点编排及报告回放。网页支持创建、重新选择并恢复隔离演练备份。迁移 038 往返、隔离浏览器 2 项、类型检查和构建通过。外部数据授权清单见 PROTOTYPE-COMPLETION-PLAN。
+
+工作流接通节点依赖图、分支汇合、环校验和隔离模型请求。应用备份页可备份临时验收应用库及工件，并恢复至新数据库和新目录。2 项隔离浏览器测试和 2 项工作流单元测试通过。常驻库及第三方数据接入未操作。
+
+
+本轮隔离完整回归通过后端 275 项（跳过 2 项、排除 2 项）、正式浏览器 16 项、原型浏览器 73 项和发布包测试 9 项。80 表、8,636 行及 2 个工件的新库恢复、Redis 重放、HTTPS 托管运行时和历史版本维护专项通过。修正了历史维护测试的迁移打包和测试连接管理。未操作常驻库，差距与未验项目见 ISOLATED-REGRESSION-2026-12-16。
+
+2026-12-16 时点回测数据层 P1（D-047）：智兔免费档可做价格+基本面因子严格时点回测（实测财报 `plrq` 披露日期可用）。新增 `backend/zhitu_fundamentals.py`（有界财报拉取器）与 `backend/pit_data.py`（时点数据集：目录/上市日期/不复权日线 `available_at` + 财报 `disclosed_at` → bars/fundamentals Parquet + `backtest_allowed=True` 清单），迁移 040 建 `pit_datasets`/`pit_universe` 表与新 `pit_prepare` 任务操作。离线契约 10 项通过，真实接口冒烟（2 证券/14 请求/44 bar+842 财报/成交量单位推断 100/上市日期正确），迁移升级↔base 往返与 `store` 落库+文件回读通过。范围决策与已知限制见 PIT-BACKTEST-PLAN.md；P2 回测引擎、P3 集成验收待做。
+
+2026-12-16 时点回测引擎 P2（D-047）：新增 `backend/pit_backtest.py`（`load` 读时点数据集校验清单哈希、`bars_for_strategy` 按上市日期过滤历史成分、`run_momentum` 用 `close_momentum` 跑真实不复权行情、`fundamental_growth` 披露对齐的净利润同比因子），`backtests.submit` 支持 `engine='pit'`+`pit_dataset_id`，`worker` 增 `pit` 分支。离线契约 15 项通过（含未来披露/泄漏注入拒绝），真实端到端冒烟（2 证券 22 交易日 → `mode=point_in_time`/`synthetic=False`/46 订单/基本面信号按 `plrq` 对齐）。P3 集成验收（API/前端接数据源与宇宙选择、完整回归+浏览器）待做。
+
+2026-12-16 时点回测集成 P3（D-047）：`app.py` 增 `POST/GET /api/v1/pit-datasets`（准备/列表）+ `BacktestSubmit` 增 `engine='pit'` 与 `pit_dataset_id`，`worker` 增 `pit_prepare` 分支，`pit_data` 增 `submit`/`result`，迁移 041 建 `pit_prepares`；前端回测表单加 `pit` 引擎与数据集选择/准备（`extra.tsx` + `Backtests.tsx` 词条）。隔离验证：离线 15 项、针对 backtests/snapshots/tasks 回归 61 passed/2 skipped、真实端到端（pit_prepare→数据集→时点回测）、前端 typecheck/build、迁移 040/041 往返均通过。完整 `check.ps1`（271+ 后端 + 14 浏览器）作为阶段验收单独执行。
+
+2026-12-16 a-stock-data 公开源接入（D-048）：新增 `backend/astock_market.py`（腾讯日线 `newfqkline/get` 全历史含退市股、新浪 qfq/hfq 复权因子，stdlib urllib 无新依赖）；`pit_data` 日线切到腾讯解除 366 天限制、数据集加复权因子、合规标注 `scraped_public_unlicensed`。实测：茅台 2 年 506 根、退市股乐视/康得新/吉恩可取退市前完整历史（末日期=退市日）、科创板量单位正确、复权因子 33 条；`pit_data.prepare` 2/3 年窗口通过、端到端时点回测（3 年 749 会话/1327 订单）通过、离线 14 项通过。baostock 估值历史与退市日已验证可用（乐视 376 行日频 PE/PB）但暂未接入（需新增 pandas/baostock 依赖，留作后续）。

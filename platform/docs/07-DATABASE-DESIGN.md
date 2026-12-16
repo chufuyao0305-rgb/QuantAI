@@ -1,5 +1,49 @@
 # 数据模型与存储设计
 
+## M4-C 合成资讯、规则与独立站内投递（031，2026-12-15）
+
+news_items按本人/工作区及双语内容SHA去重，存正文留存类别、证券关联与固定字典标签/覆盖/SHA；news_sources保留每个publisher/URI、发布时间/可得时间/首次采集时间及原内容引用，内容修订新建item。news_imports固定任务输入与SHA，news_import_members保留导入到来源的关系。无用户URL抓取路径。
+
+alert_rules保存本人账户绑定、不可变身份与独立启用/静默/CAS修订；alert_rule_versions保存最多20个不可变配置及父摘要；alert_evaluations关联既有task并冻结具体版本/账户/当时可见资讯；alerts按本人/版本/观测来源键唯一，保存值/阈值/时点/源与独立确认时间。价格观测不因无关现金预留重复触发，资讯按canonical item计数，不按转载来源数。
+
+notification_deliveries每告警唯一，指向当前代task（最多3）；notification_jobs保存每代冻结输入/源摘要；notifications以delivery唯一，payload/SHA与read_at分离。告警/初代投递task/outbox同事务；投递另一个task执行，只写站内inbox。失败/取消/重试不回滚已成功评估，不重复研究或模拟单。每代仍复用attempt/租约/fencing，有限人工重试用期望代次及幂等键。
+
+评估与导入发布顺序task→workspace→paper共享锁；控制/提交顺序workspace→规则/账户，纸上撮合不反向锁workspace。评估发布再次验证当前账户与控制，历史读取仅验证冻结账本头仍在已审计链、旧规则及原资讯来源，不随新导入/新版本改旧报告。GET/导出无任务/告警/投递副作用。031空库可降级，已有导入/规则/评估时拒绝降级，回退恢复升级前一致性备份；常驻库未升级。
+
+## M4-B 组合版本与确认批次（030，2026-12-15）
+
+portfolios保存本人工作区组合、固定模拟账户及创建键/输入摘要；portfolio_targets保存有序不可变目标版本、父引用/摘要、权重/约束/研究来源及幂等键；rebalance_plans保存具体目标版本与当日账户/规则/行情/账本状态、纯计算建议与各自SHA；rebalance_confirmations每计划唯一，保存前后账本/来源与订单回执；rebalance_confirmation_keys将每个成功确认或重放键绑定原计划，避免换键重放后再跨计划复用。
+
+修改按workspace→portfolio/plan→paper_account顺序串行；paper服务不反向锁组合或workspace。确认在同一事务和账户锁内调用既有paper.submit_order，独立校验所有权/规则/预留，批次任一失败全回滚；不新增撮合/任务状态机。确认不推进时钟。读取使用共享锁与源图/冻结输入重算，当前状态变动只将旧建议标stale，不改原报告；已确认历史仍返回原回执并核对真实订单。
+
+权重版本最多50、本人组合最多20；计划列表20/最多50分页。组合/版本/建议读取与导出均不下单。旧目标不随新版本改变；直接父摘要、研究草稿/报告/模型预测、模拟账本与订单引用损坏时拒绝。030空库可升降级；已有组合历史则拒绝降级，恢复升级前一致性备份回退，不删历史绕过。常驻库未升级。
+
+## M4-A 模拟账户与账本（029，2026-12-15）
+
+paper_rules保存工作区不可变规则/算法版本/限制与SHA；paper_accounts保存本人账户、初始/当前虚拟现金、固定规则摘要、合成快照/摘要、当前会话及创建幂等键。paper_orders保存client_order_id、原请求摘要、限价/数量/DAY或GTC、累计成交/预留与状态，sequence给确定性委托优先顺序。paper_steps关联既有tasks与固定expected_session；paper_fills每委托/会话唯一，带原行情bar摘要、规则/快照与费用；paper_lots逐买入成交保存可卖会话和剩余股数。paper_ledger以account+seq主键，payload+哈希链记录现金/预留/股数变化、委托/成交及会话关闭；数据库trigger拒绝UPDATE/DELETE。
+
+账户行锁串行化修改，读取FOR SHARE保证多表一致视图；账户创建另锁workspace防数量竞争。推进任务持task锁后锁account；普通账户修改不锁旧task，待推进状态从MVCC查询，避免反向锁。实际撮合通过tasks.finish的publish，在同事务写成交/批次/现金/账本/会话/任务结果，再次验证fencing和租约；异常回滚全部账户效应，重投不重复成交。推进期间冻结委托修改。
+
+独立审计重放账本哈希、现金/每委托预留/卖出预留，核对成交费用、原bar、共享量上限和原委托，按可卖会话重放FIFO批次，拒绝同总股数但批次余额被交换。详情、历史、写入和导出均重验。默认每人20账户、每账户200委托/50开放委托，订单/账本分页最多100条；账户详情默认最近50订单，导出保留完整订单/账本/成交与不晚于当前会话的行情。
+
+空库029可降级再升级；存在模拟账户或规则历史时拒绝降级，回退须恢复升级前一致性备份。源冻结在账户内而不跟随数据头；仅SYNTH合成身份，不绑定真实券商或资金。常驻库未升级。
+
+## M3-C 联合选股增量（028，2026-12-14）
+
+joint_mappings保存工作区不可变映射配置与摘要；joint_prechecks保存令牌摘要、输入/预算版本、10分钟有效期和消费时间。joint_runs以既有tasks.id为主键，冻结输入与摘要；joint_children保存子任务、父任务、原排名位置、最晚as_of的证据及预算预留引用。joint_drafts保存个人不可执行草稿、父报告、选择顺序/来源/摘要及幂等键。权限为joint.manage与joint.mapping.manage，不新增调度或计费引擎。
+
+既有tasks增加joint_screen/joint_evaluate操作，复用attempt/fencing/outbox/events/results。父任务等候期间保持queued且展示evaluating；全部子项终态后由幂等reconcile生成父outbox，独立聚合。普通运行/取消统一parent→child→budget锁序；租约回收提交后再reconcile。失败子项无联合分，预算在最终失败/取消/租约耗尽时释放，成功按离线零价结算。
+
+常驻库未升级。空库028可降至base再升head；存在联合映射/运行/草稿时028拒绝降级，必须恢复升级前一致性备份，不删除研究历史绕过保护。详情/导出/草稿读取重新校验原预测、模型、快照、映射和子结果摘要；历史引擎清单冻结保留，执行阶段要求当前引擎匹配。恢复演练需验证联合结果及草稿的应用读取。
+
+## M3-B 策略版本与比较增量（2026-12-14）
+
+027_strategy_comparisons保留strategies.id作为稳定系列；扩展kind为规则/冻结预测排名。strategy_versions保存独立不可变版本、序号、parent_id、配置和sha256，按系列/序号及系列/内容摘要唯一；strategy_version_keys保存工作区/用户/幂等键与请求摘要。
+
+versioned_runs以既有task_id为主键关联具体version_id，保存frozen_input/input_sha256及reproduced_from；普通与预测回测仍使用既有tasks/backtests/prediction_backtests，不重建队列。输入包含冻结行情/预测/来源和环境；结果manifest、指标及摘要沿用task_results持久化。
+
+backtest_comparisons按工作区/owner/幂等键唯一，保存请求摘要、有序成员/来源结果摘要、指标/曲线/可比性/限制及报告摘要。查询与导出校验来源，列表显示完整性状态。027回填旧策略v1，不重写历史任务；非空版本/比较历史拒绝破坏性降级。迁移与回滚见[M3-B结算](M3-B-CLOSEOUT.md)。
+
 ## M1 个人自选（2026-12-13）
 
 006_watchlists 为 watchlists 保存工作区、所有者、组名与创建时间。同工作区同用户的组名唯一。watchlist_items 以分组和证券 UUID 为联合主键，通过两条工作区联合外键防止跨空间关联。每条成员记录保存备注、加入时间和 UUID 版本标记。修改备注会轮换标记，未变更的重复写入保留标记。

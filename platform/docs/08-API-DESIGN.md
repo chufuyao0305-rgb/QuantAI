@@ -1,5 +1,59 @@
 # API 设计契约
 
+## M4-C 资讯、预警与站内通知（2026-12-15）
+
+均带/api/v1、会话/工作区/CSRF保护，news.manage/alerts.manage仅admin/researcher，资源本人私有。POST /news-imports接受fixture_version=synthetic-news-v1/v2与Idempotency-Key，返回既有news_import任务；输入固定/零外部调用，重复导入只补未有来源/修订。GET /news支持带时区as_of、instrument、label、before UUID及limit（默认20/最多50），只在可见来源集合后分页；GET /news/{id}与/{id}/export同样支持as_of，未来来源/条目不返回。发布时间、可得时间与实际采集时间分字段，摘要许可样例body=null；无任意URL/正文导入字段。
+
+POST /alert-rules接受name/account_id及kind、instrument、threshold、comparator；kind为price_close/position_weight/cash_available/news_label。现金无instrument；持仓阈值≤1；资讯需label/lookback_days（1—30）、整数计数阈值1—20且gte；非资讯禁止标签字段。GET集合返回规则/版本/完整性，GET /{id}读本人规则；POST /{id}/versions增加parent_version_id，绑定最新父及幂等键。PUT /{id}/control接受enabled、mute_minutes（0—1440）、expected_revision，CAS冲突409，控制独立于不可变配置。
+
+POST /alert-evaluations接受account_id、1—10不重复rule_version_ids、expected_session和expected_ledger_sha256及幂等键。冻结当前会话/账本与当日15:00+08以前可得资讯，禁止任意价格/观测值/未来日期输入。发布时账户状态变动失败ALERT_STATE_STALE，控制禁用/静默记录对应decision而不发告警。GET集合有界分页，GET /{task_id}与/{task_id}/export重验历史输入/结果/来源，返回状态/错误码/逐规则观测与处理。旧结果不随新规则或新闻增加变化。
+
+GET /alerts（支持unacknowledged/before/limit）及/{id}给值/阈值/时点/规则版本/来源、确认状态和独立投递状态；POST /{id}/acknowledge空对象幂等确认。POST /notification-deliveries/{id}/retry接受expected_generation（1或2）和幂等键，只为failed/cancelled创建下一代通知task；不重复评估，最多3代，仅in_app。GET /notifications支持unread/before/limit；GET /{id}不标已读，POST /{id}/read空对象幂等标记。已读不确认告警、不交易。
+
+所有集合默认20/最多50（规则最多20），ID游标分页；下载no-store并审计。无权限403、不可见404、时间/规则/账户参数边界422，其余幂等/状态/来源完整性409。所有UI与导出标synthetic/无外部调用，关键词标签不是真实情绪模型。
+
+## M4-B 组合与再平衡（2026-12-15）
+
+均带/api/v1；portfolios.manage仅admin/researcher，组合、账户、计划与研究源按当前工作区/本人隔离。POST /portfolios接受name、account_id与Idempotency-Key；GET集合最多本人20项并返回integrity_valid；GET /portfolios/{id}读绑定与最新目标ID。
+
+POST /portfolios/{id}/targets接受parent_version_id、weights（SYNTH_0—3、正权重最多6位小数，总和≤1，空表示全现金）、max_weight（默认0.6）、max_turnover（默认1，最大2）、可选source_draft_id/excluded_instruments/acknowledge_cross_dataset与幂等键。第一个版本无父，其后必须最新父；不同输入同键409。GET同集合最多50版本及integrity_valid，GET /portfolio-targets/{id}重验不可变配置、直接父SHA和草稿来源。源采用项必须是原草稿子集，未采用项显式排除；跨数据集必须确认，未来日期在计划中阻塞执行。
+
+POST /portfolios/{id}/plans接受target_version_id、expected_session、expected_ledger_sha256及幂等键，拒绝待推进/开放委托/错误状态；冻结当前收盘价、权益/持仓、规则/快照/账本、具体版本。返回按100股向下取整的差额、费用预留、换手、当前已知量参考和阻塞原因，不创建委托。GET同集合limit默认20/最多50、before UUID，返回next_cursor/完整性/动态状态；GET /rebalance-plans/{id}、GET /{id}/export返回同一可复核报告/摘要/来源/回执，JSON下载no-store并审计。
+
+POST /rebalance-plans/{id}/confirm接受plan_sha256与Idempotency-Key。须仍为ready，账户变化/既有委托/推进中拒绝。整批原子调用M4-A委托服务，绑定UUID5(plan,instrument)客户键，每计划最多一次确认；不同重放键也绑定原计划，跨计划同键409。成功201，幂等重放200；仅预留，不撮合。后续用既有paper会话接口推进。状态ready/blocked/stale/no_changes/confirmed；不可见404、角色403、权重/源选择边界422，其他冲突/完整性409。无任意报价/历史日期注入字段。
+
+## M4-A 模拟交易增量（2026-12-15）
+
+均带/api/v1前缀、会话/工作区/CSRF保护。paper.manage仅admin/researcher且账户私有；paper.rules.manage仅admin。GET/POST /paper-rules列出最近50不可变版本/创建版本，配置fee_rate（0—0.01）、minimum_fee（0—100）、participation（0.01—0.5），固定100股、T+1、CNY、撮合算法和限制。无旧规则更新接口。
+
+POST /paper-accounts接受name、rule_id、initial_cash（1000—10000000）、seed（0—100000整数）与Idempotency-Key，保存冻结合成快照，初始位于会话0收盘；同键同输入复用、不同输入409。GET集合limit默认20/最多50、before UUID，返回integrity_valid/next_cursor。GET /paper-accounts/{id}返回现金/预留/可用/收盘权益、持仓/可卖/卖出预留、最近50委托、当日合成bar、规则/快照/账本摘要及pending_task_id；不返回未来bar。
+
+POST /paper-accounts/{id}/orders接受instrument（SYNTH_0—3）、side（buy/sell）、quantity（100—100000且100倍数）、limit_price（正数至10000，最多4位小数）、tif（DAY/GTC）与Idempotency-Key（作为client_order_id），提交原子预留。GET同路径按before sequence及limit分页。POST /orders/{order_id}/cancel接受空对象，只释放未成交部分；已撤重复200，其余终态409。价格/日期/任意行情输入等额外字段422。
+
+POST /paper-accounts/{id}/steps接受expected_session及Idempotency-Key，创建既有paper_step任务，只处理下一会话。待推进期间禁止订单修改；不同key并发推进409，旧键重投仍返回原任务。通用/tasks的详情、事件、取消和租约恢复适用；无自动重复下单或手工历史重定价。末会话关闭时剩余GTC也失效。
+
+GET /{id}/ledger按before seq/limit（默认50、最多100）倒序分页。GET /{id}/export无缓存JSON附件并审计，含完整账本/订单/成交及visible_history（日期不晚于当前会话），可按bar_sha256核对成交证据。GET不运行撮合。源/规则/账本/批次损坏409，列表标无效；不可见404/无权限403；资金/可卖量/样本结束/数量边界422，幂等/会话/待处理冲突409。接口返回货币为6位十进制字符串。
+
+## M3-C 联合选股增量（2026-12-14）
+
+均带/api/v1前缀。GET/POST /joint-mappings、GET /joint-mappings/{id}管理不可变映射；POST仅管理员，读取/联合操作需joint.manage（admin/researcher）。映射包含量化权重、三个事实标签分、公式版本、舍入规则与SHA。没有修改/删除旧版本接口。
+
+POST /joint-screens/precheck接收prediction_id、mapping_version_id、model_config_version_id、as_of、candidate_limit（严格整数1—5）、language（zh/en）、mode（仅offline_contract）；验证同一冻结预测的最后日期、完整股票池/来源/预算，返回10分钟单次令牌、输入摘要、全部原排名、所选数量、输出Token上限与零价估算。POST /joint-screens增加precheck_token及Idempotency-Key，原子消费并建立父任务和有界子任务；预算策略变化或输入变化拒绝，重复同键同输入返回原任务。
+
+GET /joint-screens、GET /joint-screens/{id}、GET /joint-screens/{id}/export读取本人当前空间运行；集合limit默认20/最多50，before为UUID游标，返回next_cursor、integrity_valid与评估阶段。详情/JSON导出保留全部候选、原始分/名次、映射版本、证据、子状态/摘要、null及缺失原因；GET不发起引擎调用。导出无缓存并审计。源/结果损坏409，列表显示无效。POST /joint-screens/{id}/cancel及既有任务取消接口联动子项，迟到结果受父状态/租约/fencing拒绝。
+
+POST /joint-screens/{id}/drafts接收有序instruments及Idempotency-Key，只允许已评估候选，无重复；GET /joint-drafts（同样分页）、GET /joint-drafts/{id}复验草稿和原报告。保存executable=false、选中顺序、原候选数据和来源摘要；合成标识不写正式自选，也不自动启动回测。不可见资源404，无角色权限403，预算或选择边界422，其余预检/完整性冲突409。
+
+## M3-B 版本回测与比较增量（2026-12-14）
+
+实现以[正式交接书](CLAUDE-M3-B-HANDOFF.md)第4节为准，均带/api/v1前缀。GET/POST /strategies/{family_id}/versions、GET /strategy-versions/{id}提供不可变版本。POST /strategies保留旧规则接口，新增prediction_topk_dropout与prediction_id；返回strategy_version_id，原id/version_id语义不变。
+
+POST /backtests和/prediction-backtests增量接受strategy_version_id；与旧strategy_id/prediction_id互斥，矛盾引用422。版本规则回测明确engine，排名仅Qlib。GET /backtests/{task_id}及/prediction-backtests/{task_id}给统一运行描述；同名/reproductions子路由接受空对象与Idempotency-Key，复现固定输入新建run；/cancel沿用各计算权限及所有者限制。
+
+POST /backtest-comparisons接受2—8个有序runs[{kind,run_id}]与Idempotency-Key，kind为backtest或prediction_backtest；只比较成功run，不隐式启动计算。GET集合以limit（1—50）和before（UUID游标）有界分页，返回next_cursor及integrity_valid；GET /{id}和/{id}/export重验报告及引用。来源损坏列表标记无效，详情/导出409；无权限或不可见资源按原401/403/404约定。同键不同输入409。
+
+管理员管理策略版本；研究员可读获授权版本和操作本人运行/比较；comparisons.manage仅赋admin/researcher，不扩大审计/成员/模型凭据权限。历史manifest缺项标不可比；原环境不兼容可读完整报告但拒绝复现。比较JSON含创建信息、源摘要/manifest、metric schema、null/reason、差异和限制，不含服务端绝对路径或凭据。
+
 ## M1 个人自选接口（2026-12-13）
 
 沿用当前样本的 snapshots.manage 权限，按会话工作区和账号隔离。写入均验证 Origin 和会话 CSRF。权限不足返回 403，不可见的分组或证券返回 404。组名和备注按纯文本处理，审计不记录其内容。
@@ -208,7 +262,9 @@ GET /data-sources：仅管理员，返回两种已批准本地源的 source_id�
 
 ## POST /data-syncs/online
 
-管理员+CSRF/Origin+已绑定个人工作区，body仅end_date（不接受其他字段）；截止日在上海时区今日之前、最近14自然日内。Idempotency-Key必填，同key不同日期409，相同日期返回原task。保留source_id=zhitu，额外online_syncs冻结窗口及requests_used。单任务最多2请求；恢复attempt不再抓取。源停用409、未绑定404。返回202 task_id，沿用任务/SSE/质量与快照查询。观察日最多8行，不能据此证明交易所日历或回测可用。
+管理员+CSRF/Origin+已绑定个人工作区，body为end_date（必填）与可选start_date（默认end−13天，窗口≤14自然日）。截止日在上海时区今日之前、最近14自然日内；start早于/晚于end或窗口过大422。Idempotency-Key必填，同key不同日期409，相同日期返回原task。保留source_id=zhitu，额外online_syncs冻结窗口及requests_used。单任务最多2请求；恢复attempt不再抓取。源停用409、未绑定404。返回202 task_id，沿用任务/SSE/质量与快照查询。
+
+首轮（无既有快照）发布最近8个观测日；存在既有快照时按日期并集增量合并，重叠日期沿用既有行，证券/别名 ID 复用，清单标记 merged 及 base_sha256，合并上限 MAX_ONLINE_ROWS=250。仍不能据此证明交易所日历或回测可用。
 
 ## 运维健康接口
 
@@ -217,3 +273,59 @@ GET /health/live公开最小存活结果。GET /health/ready仅audit.read，返�
 ## 就绪进程检查增量（D-035）
 
 /health/ready 的checks追加worker/coordinator，需30秒内至少一个同角色进程心跳，缺失503；只返回布尔，不返回实例或主机。角色权限不变。心跳允许短暂陈旧，不等于任务成功。
+
+## M1失败统计任务手动重试（2026-12-14）
+
+POST /api/v1/tasks/{id}/retries接收expected_attempt（严格整数1—3），继承summary鉴权、当前工作区/提交人隔离、Origin/CSRF。仅失败且source_id为空的统计任务可重试，累计attempt少于3；持行锁核对原attempt，再使用原输入创建下一attempt及outbox/queued事件，清除当前错误与结束时间，审计task_retry。成功202；不可见404；状态、attempt冲突、同步任务或次数耗尽409 TASK_RETRY_UNAVAILABLE。不改变原输入、创建时间和统计截止点。任务响应新增can_retry，由服务端决定操作入口。数据同步及在线任务不开放手动重试。
+
+## M1任务列表筛选（2026-12-14）
+
+GET /api/v1/tasks新增可选status与operation查询参数。status仅允许queued/running/cancel_requested/succeeded/failed/cancelled；operation仅允许login_summary/data_sync，未知值与空字符串422。不传参数保留原语义。鉴权、工作区及提交人隔离不变，先筛选再按创建时间倒序取20条。页面新增双语状态与类型组合筛选，切换清除旧列表并重新请求；SSE状态离开当前筛选时重新读取。
+
+## M1任务历史游标（2026-12-14）
+
+GET /api/v1/tasks增加可选cursor，格式为带时区created_at与任务UUID以|连接（URL编码传输），最多200字符。响应data新增next_cursor，最多20项，多取一项判定是否还有后页；无后页为null。排序沿用created_at降序、UUID升序，对相同时间按UUID严格向后读取。无时区、非法UUID、空或损坏游标422。状态/类型筛选与当前工作区/提交人条件始终共同生效。游标不是授权凭据，也不是跨请求数据库快照；期间任务状态变化可改变筛选结果。
+
+## M2-01 本机离线模型配置
+
+新增016_model_configs迁移。GET/POST /api/v1/model-configs：管理员创建、管理员/研究者读取当前工作区最近50项，只读角色无访问权限。每项UUID同时为不可变配置版本ID；规范化输入SHA-256唯一，同工作区相同内容重用已有版本，参数变化创建新记录；创建写审计。
+
+目前只允许offline-fixture / contract-fixture-v1，max_output_tokens为64—4096整数。禁止额外字段，不接受密钥或任意endpoint，不执行模型测试或联网调用。这是离线契约配置，不是真实AI分析能力。真实模型、凭据管理、价格与原子预算预留尚待后续实现。
+
+## M2-02 预算与分析预检（017/018）
+
+GET/PUT /api/v1/budgets：工作区UTC自然月CNY额度及并发上限（1—4），管理员写、管理员/研究者读；expected_version防覆盖。金额为Decimal，接口返回十进制字符串。月度actual按预留归属月份统计，pending包含所有月份未释放责任；降额不删除历史或在途记录。
+
+research_budgets.reserve/finish为内部事务接口，预算行锁串行准入与结算，幂等键绑定输入摘要/金额/价格版本，成功结算不超过预留，取消未发生调用时释放；终态不可改写。合成非零金额并发专项验证账本约束，不表示真实供应商计价或费用核对完成。真实调用前仍需价格版本、费用上限与密钥管理。
+
+POST /api/v1/analyses/precheck：instrument_id、dataset_version_id、model_config_version_id、as_of、language，workflow_version_id仅offline-evidence-v1，mode仅offline_contract。只准入fixture，校验文件摘要、证券归属、配置工作区与快照末日。固定输入包含模型摘要、数据SHA、离线零价格版本和可得时间未证明标记。返回10分钟令牌及输入摘要，库中只存令牌SHA；预检不预留资金。consume为未来提交端使用的内部钩子，重新验证输入/文件/预算版本并在同一事务中预留；无公开提交或结算API。调用者必须把任务持久化与consume置于同一事务，取消必须确认未发生成本才释放。
+
+当前不是历史PIT分析，不允许个人查看智兔样本转为AI输入；不调用DeepSeek或其他外部模型。GET /usage、真实价格管理、任务关联与Worker结算尚待开发。正式页面提供预算配置与合成快照预检；预检页目前仅对有快照管理权限的分析用户显示。前端预检结果不提供提交能力，提交闭环将在后续接入。
+
+## 离线分析任务（019）
+
+POST /analyses：预检输入+precheck_token，Idempotency-Key UUID；同工作区/提交人/键复用同任务，输入变化409。消费预检、预算预留、analysis任务/outbox在同事务。GET /tasks支持operation=analysis；既有详情返回离线报告结果和事件。取消沿用任务API；当前分析无手动重试。Worker使用确定性离线契约报告，不是TradingAgents或DeepSeek执行；报告标synthetic=true、engine=deterministic-contract-scaffold、external_calls=0。引用输入和证据摘要，不提供投资推断。任务成功、失败、取消及租约耗尽联动预算终态；仅适用于无外部调用的当前模式，未来供应商在途费用不得直接按取消释放。
+
+## 报告查询与导出（M2 本机）
+
+GET /api/v1/reports?cursor：返回items（id/run_id/created_at/sha256）与next_cursor，每页20条，按创建时间倒序/UUID正序。GET /reports/{id}返回report及引用，GET /reports/{id}/download返回相同对象JSON附件并审计research_report_download。角色需models.read，资源还须属于当前工作区及当前提交人；404不区分缺失/不可见。报告ID为analysis任务ID，仅成功任务可读；SHA校验失败409 REPORT_INTEGRITY_FAILED，缓存禁用。当前只展示offline_research_report合成契约schema，不支持真实分析或报告版本编辑，独立保存版本由任务结果摘要固定。列表若含损坏报告整页拒绝返回，避免无提示跳过。
+
+## TradingAgents 离线工作流 v2
+
+默认workflow_version_id改为offline-evidence-v2，v1继续兼容。v2输入固定engine_commit和output_token_limit，实际运行M0已有TradingAgents构建及其离线替身transport；报告engine=TradingAgents，engine_result含固定提交/usage/events与external_calls=0。v2缺少实际引擎结果时拒绝发布，不静默退回确定性报告。平台任务SSE不转发上游Token，仅保存报告中的事件摘要。真实模型、联网工具和行情研究授权仍关闭。
+
+### M2 本机策略来源引用（2026-12-14）
+
+POST /api/v1/strategies 可选 source_report_id（UUID）。仅可引用当前工作区、当前用户的成功分析报告；通过既有报告摘要校验后冻结 provenance（report_id/report_sha256/dataset_version_id/dataset_sha256/instrument_id/as_of）。缺失或越权返回409 STRATEGY_REPORT_MISSING，摘要损坏返回409 REPORT_INTEGRITY_FAILED。来源参与不可变策略版本摘要，不同来源形成不同版本。策略列表和回测结果保留引用元数据，不附带报告正文，也不授予报告读取权限。来源引用不是回测行情输入：现有 baseline/Qlib 各自仍为合成探索数据路径。
+
+### 来源策略的实际回测输入（2026-12-14）
+
+带provenance的策略使用原报告dataset_version_id对应的fixture Parquet，不跟随当前快照头；提交与执行均验证artifact、数据摘要、证券及as_of。规则基线读取raw OHLC与volume_shares，返回input_evidence。会话少于window+2返回409 BACKTEST_EVIDENCE_TOO_SHORT。来源策略请求Qlib当前返回409 QLIB_EVIDENCE_COVERAGE_UNAVAILABLE：现有研究fixture只有3会话，尚未实现该输入路径的Qlib覆盖。无来源策略保留原合成宇宙/Qlib实验输入，不自动切换来源策略的数据。
+
+### 长合成研究快照与同证据Qlib（2026-12-14）
+
+POST /api/v1/data-syncs新增fixture_version=fixture-v1|fixture-v2，默认v1，v2仅source_id=fixture可用。v2为48个合成会话，任务持久化版本并纳入幂等摘要。来源报告策略的Qlib现在使用原快照数据，要求至少window+3会话；input_evidence标明原快照、摘要及截止日，snapshot_version为转换后的Qlib版本，两者用途不同。旧短样本继续409拒绝。
+
+### M2 工作台与股票证据读取（2026-12-14）
+
+GET /api/v1/research-summary要求analyses.submit，按当前用户及工作区聚合reports/backtests/screens/analyses总数，不使用分页列表长度。GET /api/v1/research-evidence/{snapshot_id}同样要求analyses.submit，仅返回当前工作区已校验fixture快照的原始日线详情；越空间或非fixture返回404，损坏返回409。该只读接口允许研究员核对证据，不授予数据源配置、导入或真实行情读取权限。

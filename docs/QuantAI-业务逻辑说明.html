@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuantAI 业务逻辑说明</title>
+<style>
+  :root{
+    --ink:#0f172a;
+    --ink-2:#334155;
+    --muted:#64748b;
+    --line:#e2e8f0;
+    --line-2:#cbd5e1;
+    --bg:#f5f7fa;
+    --card:#ffffff;
+    --primary:#1d4ed8;
+    --primary-soft:#eff6ff;
+    --teal:#0f766e;
+    --teal-soft:#ecfdf5;
+    --amber:#b45309;
+    --amber-soft:#fffbeb;
+    --rose:#be123c;
+    --rose-soft:#fff1f2;
+    --violet:#6d28d9;
+    --violet-soft:#f5f3ff;
+    --radius:14px;
+    --shadow:0 1px 2px rgba(15,23,42,.04), 0 8px 24px rgba(15,23,42,.05);
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth;scroll-padding-top:24px}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    line-height:1.75;font-size:15px;-webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1180px;margin:0 auto;padding:0 24px 80px}
+  a{color:var(--primary);text-decoration:none}
+
+  /* ---------- Hero ---------- */
+  .hero{
+    background:
+      radial-gradient(900px 360px at 85% -10%, rgba(45,212,191,.22), transparent 60%),
+      radial-gradient(700px 320px at 0% 0%, rgba(96,165,250,.20), transparent 55%),
+      linear-gradient(135deg,#0b1220 0%,#101b33 55%,#0f2a33 100%);
+    color:#e6edf7;padding:56px 0 46px;border-bottom:1px solid rgba(255,255,255,.08);
+  }
+  .hero .wrap{padding-bottom:0}
+  .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:#7dd3fc;font-weight:600;margin-bottom:14px}
+  .eyebrow::before{content:"";width:22px;height:1px;background:#7dd3fc}
+  .hero h1{font-size:40px;line-height:1.2;margin:0 0 12px;font-weight:750;letter-spacing:-.5px;color:#fff}
+  .hero p.sub{margin:0;max-width:780px;color:#b6c3d9;font-size:16px}
+  .hero .meta{display:flex;flex-wrap:wrap;gap:10px;margin-top:24px}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;font-size:12.5px;padding:5px 12px;border-radius:999px;
+    background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:#dbe6f7;
+  }
+  .pill b{color:#fff;font-weight:600}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+  .dot.green{background:#34d399;box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+  .dot.amber{background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,.18)}
+
+  /* ---------- Layout ---------- */
+  .layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:36px;margin-top:36px}
+  nav.toc{position:sticky;top:24px;align-self:start;font-size:13.5px}
+  nav.toc .t{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);margin:0 0 10px 12px;font-weight:700}
+  nav.toc a{
+    display:block;color:var(--ink-2);padding:6px 12px;border-left:2px solid transparent;border-radius:0 8px 8px 0;
+    transition:all .15s ease;
+  }
+  nav.toc a:hover{color:var(--primary);background:#eaf1ff}
+  nav.toc a.active{color:var(--primary);border-left-color:var(--primary);background:var(--primary-soft);font-weight:600}
+
+  section{margin-bottom:42px;scroll-margin-top:20px}
+  .sec-head{display:flex;align-items:baseline;gap:12px;margin:0 0 6px}
+  .sec-num{
+    font-size:12px;font-weight:700;color:var(--primary);background:var(--primary-soft);
+    border:1px solid #dbe6ff;border-radius:8px;padding:2px 8px;letter-spacing:.06em;flex:none;
+  }
+  h2{font-size:24px;margin:0;letter-spacing:-.2px;font-weight:720}
+  .sec-desc{color:var(--muted);margin:4px 0 20px;font-size:14px;max-width:860px}
+  h3{font-size:16.5px;margin:22px 0 10px;font-weight:680}
+  h4{font-size:14.5px;margin:0 0 6px;font-weight:680}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);padding:20px 22px}
+  .grid{display:grid;gap:14px}
+  .g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .stack{display:flex;flex-direction:column;gap:14px}
+  .muted{color:var(--muted)}
+  .small{font-size:13px}
+  .lead{font-size:16px;color:var(--ink-2)}
+
+  .callout{
+    border-radius:12px;padding:14px 18px;border:1px solid;font-size:13.5px;
+    display:flex;gap:12px;align-items:flex-start;
+  }
+  .callout .ic{font-weight:800;flex:none;font-size:13px;margin-top:1px;letter-spacing:.02em}
+  .callout.info{background:var(--primary-soft);border-color:#c7d9ff;color:#1e3a8a}
+  .callout.warn{background:var(--amber-soft);border-color:#fde3a7;color:#78350f}
+  .callout.rule{background:var(--teal-soft);border-color:#b7e4d4;color:#134e4a}
+  .callout.rose{background:var(--rose-soft);border-color:#fecdd3;color:#881337}
+
+  /* ---------- Dashboard stats ---------- */
+  .stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:26px}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;box-shadow:var(--shadow)}
+  .stat .n{font-size:28px;font-weight:760;letter-spacing:-.5px;line-height:1.1}
+  .stat .n span{font-size:13px;font-weight:600;color:var(--muted);letter-spacing:0;margin-left:2px}
+  .stat .k{font-size:12.5px;color:var(--muted);margin-top:4px}
+
+  /* ---------- Chips / tags ---------- */
+  .chip{
+    display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;
+    padding:2px 9px;border-radius:999px;border:1px solid;white-space:nowrap;
+  }
+  .chip.blue{background:var(--primary-soft);color:#1d4ed8;border-color:#c7d9ff}
+  .chip.green{background:var(--teal-soft);color:#0f766e;border-color:#b7e4d4}
+  .chip.amber{background:var(--amber-soft);color:#b45309;border-color:#fde3a7}
+  .chip.rose{background:var(--rose-soft);color:#be123c;border-color:#fecdd3}
+  .chip.violet{background:var(--violet-soft);color:#6d28d9;border-color:#ddd6fe}
+  .chip.gray{background:#f1f5f9;color:#475569;border-color:#e2e8f0}
+
+  /* ---------- Tables ---------- */
+  .tbl-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius);background:var(--card);box-shadow:var(--shadow)}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th{
+    text-align:left;font-weight:680;color:var(--ink-2);background:#f8fafc;
+    padding:11px 14px;border-bottom:1px solid var(--line);white-space:nowrap;font-size:12.5px;letter-spacing:.02em;
+  }
+  td{padding:11px 14px;border-bottom:1px solid #eef2f7;vertical-align:top}
+  tr:last-child td{border-bottom:none}
+  tbody tr:hover td{background:#fafcff}
+  td strong{font-weight:650}
+
+  /* ---------- Flow diagram ---------- */
+  .diagram-card{padding:12px 12px 6px;overflow:hidden}
+  .diagram-card svg{width:100%;height:auto;display:block}
+  .svg-title{font-size:14px;font-weight:700;fill:#0f172a}
+  .svg-sub{font-size:11px;fill:#64748b}
+  .svg-band{font-size:11.5px;font-weight:700;fill:#475569;letter-spacing:.08em}
+  .svg-arrow{stroke:#94a3b8;stroke-width:1.6;fill:none}
+  .svg-arrow-label{font-size:10.5px;fill:#64748b}
+
+  /* ---------- Timeline (journey) ---------- */
+  .journey{counter-reset:step;display:grid;gap:10px}
+  .jstep{
+    display:grid;grid-template-columns:34px 120px 1fr;gap:14px;align-items:start;
+    background:var(--card);border:1px solid var(--line);border-radius:12px;padding:13px 16px;box-shadow:var(--shadow);
+  }
+  .jstep .num{
+    width:28px;height:28px;border-radius:50%;background:var(--ink);color:#fff;font-size:12.5px;font-weight:700;
+    display:flex;align-items:center;justify-content:center;margin-top:1px;
+  }
+  .jstep .who{font-weight:680;font-size:13.5px;color:var(--primary);padding-top:2px}
+  .jstep .what{font-size:13.5px;color:var(--ink-2)}
+  .jstep .what b{color:var(--ink);font-weight:650}
+
+  /* ---------- Workflow accordions ---------- */
+  details.wf{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    box-shadow:var(--shadow);overflow:hidden;
+  }
+  details.wf + details.wf{margin-top:12px}
+  details.wf summary{
+    cursor:pointer;list-style:none;padding:15px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+    font-weight:680;font-size:15px;user-select:none;
+  }
+  details.wf summary::-webkit-details-marker{display:none}
+  details.wf summary .wf-id{
+    font-size:11.5px;font-weight:700;letter-spacing:.04em;color:var(--primary);background:var(--primary-soft);
+    border:1px solid #c7d9ff;border-radius:7px;padding:1px 7px;
+  }
+  details.wf summary .chev{
+    margin-left:auto;width:18px;height:18px;border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);
+    transform:rotate(-45deg);transition:transform .18s ease;flex:none;margin-right:2px;
+  }
+  details.wf[open] summary .chev{transform:rotate(45deg)}
+  details.wf summary .hint{font-weight:500;font-size:12.5px;color:var(--muted)}
+  .wf-body{padding:2px 20px 20px;border-top:1px solid #eef2f7}
+  .wf-body .blk{margin-top:16px}
+  .blk-title{font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted);font-weight:700;margin-bottom:8px}
+
+  .pipe{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .pipe .p{
+    font-size:12.5px;background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:5px 10px;color:var(--ink-2);
+  }
+  .pipe .p b{color:var(--ink)}
+  .pipe .arr{color:#94a3b8;font-size:13px}
+
+  ul.rules{margin:0;padding:0;list-style:none;display:grid;gap:7px}
+  ul.rules li{position:relative;padding-left:18px;font-size:13.5px;color:var(--ink-2)}
+  ul.rules li::before{content:"";position:absolute;left:3px;top:9px;width:6px;height:6px;border-radius:2px;background:var(--primary);opacity:.75}
+  ul.rules li b{color:var(--ink);font-weight:650}
+  ul.rules.rose li::before{background:var(--rose)}
+  ul.rules.green li::before{background:var(--teal)}
+
+  /* ---------- Module cards ---------- */
+  .mod-card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:15px 16px;box-shadow:var(--shadow);display:flex;flex-direction:column;gap:6px}
+  .mod-card .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .mod-card h4{font-size:14.5px;margin:0}
+  .mod-card .fr{font-size:11px;color:var(--muted);font-weight:700;letter-spacing:.04em}
+  .mod-card p{margin:0;font-size:13px;color:var(--ink-2);line-height:1.65}
+
+  /* ---------- State machine ---------- */
+  .states{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+  .st{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:12px 13px;text-align:center;box-shadow:var(--shadow)}
+  .st .code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px;font-weight:700}
+  .st .lbl{font-size:12px;color:var(--muted);margin-top:2px}
+  .st.blue .code{color:#1d4ed8}
+  .st.teal .code{color:#0f766e}
+  .st.rose .code{color:#be123c}
+  .st.amber .code{color:#b45309}
+  .trans{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:12px}
+
+  /* ---------- Status timeline ---------- */
+  .milestones{display:grid;gap:12px}
+  .ms{display:grid;grid-template-columns:122px 1fr 92px;gap:14px;align-items:start;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow)}
+  .ms .tag{font-weight:760;font-size:14px;color:var(--ink)}
+  .ms .tag small{display:block;font-weight:500;font-size:11.5px;color:var(--muted);letter-spacing:.02em}
+  .ms .desc{font-size:13.5px;color:var(--ink-2)}
+  .ms .desc b{color:var(--ink)}
+  .ms .st-cell{text-align:right}
+
+  .two-col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .k-list{display:grid;gap:10px}
+  .k-item{display:grid;grid-template-columns:150px 1fr;gap:12px;font-size:13.5px;padding:10px 0;border-bottom:1px dashed var(--line)}
+  .k-item:last-child{border-bottom:none}
+  .k-item .k{font-weight:680;color:var(--ink)}
+  .k-item .v{color:var(--ink-2)}
+
+  footer{margin-top:56px;padding-top:22px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+
+  .toolbar{display:flex;justify-content:flex-end;margin-bottom:10px}
+  .btn{
+    font-size:12.5px;font-weight:600;color:var(--ink-2);background:var(--card);border:1px solid var(--line-2);
+    border-radius:8px;padding:5px 12px;cursor:pointer;transition:.15s;
+  }
+  .btn:hover{border-color:var(--primary);color:var(--primary)}
+
+  @media (max-width:960px){
+    .layout{grid-template-columns:1fr}
+    nav.toc{display:none}
+    .g4,.stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .g3{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .states{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .trans,.two-col{grid-template-columns:1fr}
+    .ms{grid-template-columns:1fr auto}
+    .ms .desc{grid-column:1/-1;order:3}
+    .ms .tag{order:1}.ms .st-cell{order:2}
+    .hero h1{font-size:30px}
+  }
+  @media (max-width:640px){
+    .g2,.g3,.g4,.stats{grid-template-columns:1fr}
+    .jstep{grid-template-columns:30px 1fr}
+    .jstep .who{grid-column:2}
+    .jstep .what{grid-column:2}
+  }
+  @media print{
+    .hero{background:#0b1220 !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    nav.toc,.toolbar{display:none}
+    .layout{grid-template-columns:1fr}
+    body{background:#fff}
+    .card,.tbl-wrap,.mod-card,.ms,.jstep,details.wf,.st{box-shadow:none}
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <div class="eyebrow">Project Business Logic · 2026-12-15</div>
+    <h1>QuantAI 业务逻辑说明</h1>
+    <p class="sub">可私有化部署的 AI + 量化股票研究平台——把「数据 → 证据 → 信号 → 策略 → 回测 → 组合 → 模拟交易 → 风险监控」串成一条可追溯、可复现、有权限边界的完整业务链。</p>
+    <div class="meta">
+      <span class="pill"><span class="dot green"></span>当前基线：迁移 <b>032</b> · M4-C 已验收</span>
+      <span class="pill"><span class="dot amber"></span><b>M5-A</b> 发布工程进行中</span>
+      <span class="pill">数据口径：<b>本机合成 / 受限样本</b></span>
+      <span class="pill">真实资金：<b>不接入</b></span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="stats">
+    <div class="stat"><div class="n">16<span> 个</span></div><div class="k">业务功能模块（FR-01 ~ FR-16）</div></div>
+    <div class="stat"><div class="n">7<span> 条</span></div><div class="k">核心业务流程（WF-01 ~ WF-07）</div></div>
+    <div class="stat"><div class="n">5<span> 条</span></div><div class="k">核心业务链：详情 / AI / 量化 / 回测 / 联合选股</div></div>
+    <div class="stat"><div class="n">0<span> 真实资金</span></div><div class="k">仅虚拟账户模拟，禁止接入券商</div></div>
+  </div>
+
+  <div class="layout">
+
+    <nav class="toc" aria-label="目录">
+      <p class="t">目录</p>
+      <a href="#s1">01 项目定位与边界</a>
+      <a href="#s2">02 角色与工作区</a>
+      <a href="#s3">03 业务全景图</a>
+      <a href="#s4">04 端到端使用旅程</a>
+      <a href="#s5">05 五条核心业务链</a>
+      <a href="#s6">06 业务流程详解</a>
+      <a href="#s7">07 功能模块地图</a>
+      <a href="#s8">08 任务生命周期与可靠性</a>
+      <a href="#s9">09 关键业务规则</a>
+      <a href="#s10">10 技术架构与实现映射</a>
+      <a href="#s11">11 当前交付现状与边界</a>
+      <a href="#s12">12 术语表</a>
+    </nav>
+
+    <main>
+
+      <!-- ============ 01 ============ -->
+      <section id="s1">
+        <div class="sec-head"><span class="sec-num">01</span><h2>项目定位与边界</h2></div>
+        <p class="sec-desc">先明确平台「解决什么问题、不做什么」，后续所有模块与流程都围绕这组约束展开。</p>
+
+        <div class="grid g3">
+          <div class="card">
+            <h4 style="color:var(--teal)">它是什么</h4>
+            <p class="small" style="margin:0;color:var(--ink-2)">面向个人研究者或小型研究团队的 <b>AI + 量化股票研究 Web 平台</b>。优先 A 股，日线与收盘后研究为主，架构预留港美股扩展；支持中英文界面与私有化部署。</p>
+          </div>
+          <div class="card">
+            <h4 style="color:var(--amber)">它不是什么</h4>
+            <p class="small" style="margin:0;color:var(--ink-2)">不是行情终端、不是自动交易系统、不是投资顾问。不接真实资金或券商下单，不承诺实时低延迟交易，不用 AI 文字完整度或演示收益替代验收。</p>
+          </div>
+          <div class="card">
+            <h4 style="color:var(--primary)">首期范围</h4>
+            <p class="small" style="margin:0;color:var(--ink-2)">数据管理、AI 投研、量化研究、选股、策略、回测、报告、组合、模拟交易、资讯预警、任务中心与系统管理全部纳入规划；开发分批交付，不删减模块。</p>
+          </div>
+        </div>
+
+        <h3>六条不可妥协的业务原则</h3>
+        <div class="grid g3">
+          <div class="card">
+            <h4>① 证据可追溯</h4>
+            <p class="small muted" style="margin:0">报告里每个数值都能定位到数据与计算来源；事实、推断、风险、不确定性分区表达，无来源数字直接拦截。</p>
+          </div>
+          <div class="card">
+            <h4>② 运行可复现</h4>
+            <p class="small muted" style="margin:0">运行创建时冻结输入版本、数据集、日历、规则、代码/环境和随机种子；重跑创建新 run，不覆盖历史。</p>
+          </div>
+          <div class="card">
+            <h4>③ 历史时点隔离（PIT）</h4>
+            <p class="small muted" style="margin:0">所有研究显式绑定 as_of；历史分析禁用当日/未来才可得的数据，标签跨界须 purge / embargo。</p>
+          </div>
+          <div class="card">
+            <h4>④ 权限与工作区隔离</h4>
+            <p class="small muted" style="margin:0">每次请求校验 workspace 成员关系与资源归属；artifact 下载再次鉴权；越权不泄露资源是否存在。</p>
+          </div>
+          <div class="card">
+            <h4>⑤ 预算是硬约束</h4>
+            <p class="small muted" style="margin:0">调用模型前在数据库原子预留最大可计费用，调用后结算；超预算直接拒绝，不能无界调用。</p>
+          </div>
+          <div class="card">
+            <h4>⑥ AI 只做有证据的判断</h4>
+            <p class="small muted" style="margin:0">AI 负责解释、标签与风险补充，不编造价格、财务、评分或收益概率；AI 建议不能直接变成不可追溯的订单。</p>
+          </div>
+        </div>
+
+        <div class="callout warn" style="margin-top:16px">
+          <span class="ic">边界</span>
+          <div>实时低延迟交易、真实资金执行、全市场多频高吞吐不列为首期能力；港美股、SaaS 多租户计费和自动研究 Agent 为后续扩展。当前本机交付全部使用<b>合成数据 / 离线契约</b>，不代表真实行情、真实模型有效性或生产部署已验收。</div>
+        </div>
+      </section>
+
+      <!-- ============ 02 ============ -->
+      <section id="s2">
+        <div class="sec-head"><span class="sec-num">02</span><h2>角色与工作区模型</h2></div>
+        <p class="sec-desc">业务的第一道边界不是菜单，而是「谁、在哪个工作区、对哪份资源能做什么」。</p>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr><th style="width:160px">角色</th><th>核心职责</th><th>典型权限与限制</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>管理员 Admin</strong><br><span class="chip blue">配置与治理</span></td>
+                <td>管理凭据、成员、预算、模型/数据源配置、策略模板与发布；查看审计与服务健康。</td>
+                <td>写模型配置、预算、数据源启停、成员角色、策略/规则版本；<b>不能通过界面查看密钥明文</b>（只可写入/替换）。</td>
+              </tr>
+              <tr>
+                <td><strong>研究者 Researcher</strong><br><span class="chip green">研究与执行</span></td>
+                <td>创建自选、研究、策略草稿、回测、组合与模拟交易；消费已授权的数据与模型配置。</td>
+                <td>读模型配置、提交分析/训练/回测/联合选股/模拟任务；<b>不可改系统级配置</b>；只能操作本人及本工作区资源。</td>
+              </tr>
+              <tr>
+                <td><strong>只读成员 Viewer</strong><br><span class="chip gray">查看</span></td>
+                <td>查看被授权的数据、任务与报告，不能改配置或执行任务。</td>
+                <td>读取列表/详情/已授权报告；下载、提交、写操作一律 403；不可查看成员管理、审计等管理面。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid g3" style="margin-top:14px">
+          <div class="card"><h4>Workspace 隔离</h4><p class="small muted" style="margin:0">单部署按 workspace 隔离资源与授权。个人使用也是一个 workspace；SaaS 跨租户运营后置，但当前所有查询都带工作区归属校验。</p></div>
+          <div class="card"><h4>成员与会话</h4><p class="small muted" style="margin:0">服务端会话 + HttpOnly/Secure/SameSite Cookie；变更请求校验 Origin 与 CSRF；角色调整实时生效；保护「最后一名有效管理员」。</p></div>
+          <div class="card"><h4>审计留痕</h4><p class="small muted" style="margin:0">登录/退出、配置变更、导出下载、任务提交、重试取消等写审计；管理员可按操作筛选、游标分页查看，记录请求与操作者 UUID，不暴露正文或密钥。</p></div>
+        </div>
+      </section>
+
+      <!-- ============ 03 ============ -->
+      <section id="s3">
+        <div class="sec-head"><span class="sec-num">03</span><h2>业务全景图</h2></div>
+        <p class="sec-desc">四层业务纵向贯通，横向由任务、预算、权限与国际化四项平台能力托底。</p>
+
+        <div class="card diagram-card">
+          <svg viewBox="0 0 1120 710" role="img" aria-label="QuantAI 业务全景流程图">
+            <defs>
+              <marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="#94a3b8"/>
+              </marker>
+              <marker id="arrBlue" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                <path d="M0,0 L8,4 L0,8 Z" fill="#1d4ed8"/>
+              </marker>
+              <filter id="soft" x="-5%" y="-10%" width="110%" height="130%">
+                <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.08"/>
+              </filter>
+            </defs>
+
+            <!-- Band 1 -->
+            <rect x="16" y="14" width="1088" height="128" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+            <text class="svg-band" x="34" y="40">数据底座 · DATA</text>
+
+            <g filter="url(#soft)">
+              <rect x="34" y="56" width="212" height="68" rx="11" fill="#fff" stroke="#dbd3ff"/>
+              <text class="svg-title" x="50" y="82">外部数据源</text>
+              <text class="svg-sub" x="50" y="102">合成 fixture · 智兔受限样本</text>
+            </g>
+            <line class="svg-arrow" x1="246" y1="90" x2="278" y2="90" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="286" y="56" width="190" height="68" rx="11" fill="#fff" stroke="#c7d9ff"/>
+              <text class="svg-title" x="302" y="82">同步任务</text>
+              <text class="svg-sub" x="302" y="102">手动/计划 · 幂等 · 不重试乱跑</text>
+            </g>
+            <line class="svg-arrow" x1="476" y1="90" x2="508" y2="90" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="516" y="56" width="214" height="68" rx="11" fill="#fff" stroke="#c7d9ff"/>
+              <text class="svg-title" x="532" y="82">质量校验与诊断</text>
+              <text class="svg-sub" x="532" y="102">规则版本 · 字段定位 · 失败保留旧版</text>
+            </g>
+            <line class="svg-arrow" x1="730" y1="90" x2="762" y2="90" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="770" y="56" width="308" height="68" rx="11" fill="#fff" stroke="#b7e4d4"/>
+              <text class="svg-title" x="786" y="82">不可变快照 + 主数据</text>
+              <text class="svg-sub" x="786" y="102">Parquet / manifest · 证券 UUID · 版本化交易日历</text>
+            </g>
+
+            <!-- Band 1 -> 2 arrows -->
+            <line class="svg-arrow" x1="270" y1="124" x2="270" y2="178" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="279" y="156">快照引用</text>
+            <line class="svg-arrow" x1="650" y1="124" x2="650" y2="178" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="659" y="156">数据集 / 字段口径</text>
+
+            <!-- Band 2 -->
+            <rect x="16" y="164" width="1088" height="142" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+            <text class="svg-band" x="34" y="190">研究引擎 · AI × 量化（双引擎互不导入，通过结果引用协作）</text>
+
+            <g filter="url(#soft)">
+              <rect x="34" y="204" width="470" height="82" rx="12" fill="#fff" stroke="#c7d9ff"/>
+              <rect x="34" y="204" width="6" height="82" rx="3" fill="#2563eb"/>
+              <text class="svg-title" x="56" y="230">AI 投研中心（WF-02）</text>
+              <text class="svg-sub" x="56" y="250">预检 → 预算预留 → 冻结证据包 → Agent/工作流 → 结构化报告校验</text>
+              <text class="svg-sub" x="56" y="269">事实必须带 evidence_id · 无来源数字拦截 · usage 与预算结算</text>
+            </g>
+
+            <g filter="url(#soft)">
+              <rect x="540" y="204" width="550" height="82" rx="12" fill="#fff" stroke="#c7d9ff"/>
+              <rect x="540" y="204" width="6" height="82" rx="3" fill="#0f766e"/>
+              <text class="svg-title" x="562" y="230">量化研究中心（WF-03）</text>
+              <text class="svg-sub" x="562" y="250">不可变数据集 → 因子/标签 → 训练/验证/测试按时间隔离 → Qlib 训练 → 模型登记</text>
+              <text class="svg-sub" x="562" y="269">独立预测 → IC/RankIC/分层指标 → 模型版本与血缘（lineage / SHA-256）</text>
+            </g>
+
+            <!-- Band 2 -> 3 arrows -->
+            <line class="svg-arrow" x1="250" y1="286" x2="250" y2="336" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="259" y="316">研究报告 / 证据快照</text>
+            <line class="svg-arrow" x1="700" y1="286" x2="700" y2="336" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="709" y="316">模型 / 预测信号</text>
+
+            <!-- Band 3 -->
+            <rect x="16" y="324" width="1088" height="132" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+            <text class="svg-band" x="34" y="350">决策与验证 · 选股 → 策略 → 回测 → 报告</text>
+
+            <g filter="url(#soft)">
+              <rect x="34" y="364" width="232" height="72" rx="11" fill="#fff" stroke="#dbe6ff"/>
+              <text class="svg-title" x="50" y="390">规则选股 / 联合选股</text>
+              <text class="svg-sub" x="50" y="410">定量候选 → AI 有证据标签</text>
+              <text class="svg-sub" x="50" y="425">候选 / 排除 / 未评估分栏</text>
+            </g>
+            <line class="svg-arrow" x1="266" y1="400" x2="296" y2="400" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="304" y="364" width="196" height="72" rx="11" fill="#fff" stroke="#dbe6ff"/>
+              <text class="svg-title" x="320" y="390">策略版本</text>
+              <text class="svg-sub" x="320" y="410">不可变版本 + 参数 schema</text>
+              <text class="svg-sub" x="320" y="425">绑定来源报告/证据</text>
+            </g>
+            <line class="svg-arrow" x1="500" y1="400" x2="530" y2="400" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="538" y="364" width="256" height="72" rx="11" fill="#fff" stroke="#dbe6ff"/>
+              <text class="svg-title" x="554" y="390">回测 / 对比 / 复现（WF-04）</text>
+              <text class="svg-sub" x="554" y="410">冻结 manifest · 统一指标层</text>
+              <text class="svg-sub" x="554" y="425">拒单原因 · strict / exploratory</text>
+            </g>
+            <line class="svg-arrow" x1="794" y1="400" x2="824" y2="400" marker-end="url(#arr)"/>
+
+            <g filter="url(#soft)">
+              <rect x="832" y="364" width="246" height="72" rx="11" fill="#fff" stroke="#b7e4d4"/>
+              <text class="svg-title" x="848" y="390">研究报告中心（FR-12）</text>
+              <text class="svg-sub" x="848" y="410">版本 · 引用 · 导出 · 权限</text>
+              <text class="svg-sub" x="848" y="432">回读重算 SHA，篡改 409</text>
+            </g>
+
+            <!-- Band 3 -> 4 arrows -->
+            <line class="svg-arrow" x1="440" y1="456" x2="440" y2="500" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="449" y="482">策略/研究来源</text>
+            <line class="svg-arrow" x1="900" y1="456" x2="900" y2="500" marker-end="url(#arrBlue)"/>
+            <text class="svg-arrow-label" x="909" y="482">报告依据</text>
+
+            <!-- Band 4 -->
+            <rect x="16" y="488" width="1088" height="132" rx="16" fill="#f8fafc" stroke="#e2e8f0"/>
+            <text class="svg-band" x="34" y="514">组合、模拟执行与风控 · 先研究后模拟，永不触达真实资金</text>
+
+            <g filter="url(#soft)">
+              <rect x="34" y="528" width="270" height="74" rx="11" fill="#fff" stroke="#fde3a7"/>
+              <text class="svg-title" x="50" y="554">投资组合与再平衡（WF-06）</text>
+              <text class="svg-sub" x="50" y="574">目标权重版本 · 权重和≤1</text>
+              <text class="svg-sub" x="50" y="589">冻结建议 → 用户显式确认</text>
+            </g>
+            <line class="svg-arrow" x1="304" y1="566" x2="334" y2="566" marker-end="url(#arr)"/>
+            <text class="svg-arrow-label" x="300" y="556">确认后</text>
+
+            <g filter="url(#soft)">
+              <rect x="342" y="528" width="382" height="74" rx="11" fill="#fff" stroke="#fde3a7"/>
+              <text class="svg-title" x="358" y="554">虚拟账户 · 委托撮合 · 账本（WF-06）</text>
+              <text class="svg-sub" x="358" y="574">限价 DAY/GTC · 100股整数手 · 只做多 · T+1 批次</text>
+              <text class="svg-sub" x="358" y="589">逐会话手动推进 · 共享量上限 · 费用/规则版本化 · append-only 账本</text>
+            </g>
+            <line class="svg-arrow" x1="724" y1="566" x2="754" y2="566" marker-end="url(#arr)"/>
+            <text class="svg-arrow-label" x="720" y="556">账户暴露</text>
+
+            <g filter="url(#soft)">
+              <rect x="762" y="528" width="322" height="74" rx="11" fill="#fff" stroke="#fde3a7"/>
+              <text class="svg-title" x="778" y="554">资讯 · 规则预警 · 站内通知（WF-07）</text>
+              <text class="svg-sub" x="778" y="574">内容 SHA 去重 · available_at 时点 · 规则版本冻结</text>
+              <text class="svg-sub" x="778" y="589">禁用/静默只留评估 · 观测键去重 · 独立投递最多 3 代重试</text>
+            </g>
+
+            <!-- Band 5 -->
+            <rect x="16" y="636" width="1088" height="58" rx="14" fill="#0f172a"/>
+            <text x="34" y="662" style="font-size:12px;font-weight:700;fill:#7dd3fc;letter-spacing:.08em">平台横向能力</text>
+            <text x="166" y="662" class="svg-sub" style="fill:#cbd5e1">任务中心（幂等 · 租约/fencing · attempt · 重试/取消 · SSE 重放）</text>
+            <text x="536" y="662" class="svg-sub" style="fill:#cbd5e1">预算账本（预留/结算/释放）</text>
+            <text x="742" y="662" class="svg-sub" style="fill:#cbd5e1">权限 / 审计 / 工作区隔离</text>
+            <text x="958" y="662" class="svg-sub" style="fill:#cbd5e1">中英文国际化</text>
+            <text x="166" y="681" class="svg-sub" style="fill:#94a3b8">所有耗时计算都进入统一任务队列，由独立 Worker 执行；HTTP 请求只做鉴权、校验、元数据读写与投递。</text>
+          </svg>
+        </div>
+      </section>
+
+      <!-- ============ 04 ============ -->
+      <section id="s4">
+        <div class="sec-head"><span class="sec-num">04</span><h2>端到端使用旅程（典型一天）</h2></div>
+        <p class="sec-desc">把整个业务串起来看：管理员搭好底座，研究者从数据走到报告、策略、回测与模拟盘。</p>
+
+        <div class="journey">
+          <div class="jstep"><div class="num">1</div><div class="who">管理员 · 配置</div><div class="what">初始化工作区与成员角色；启用数据源（合成 fixture 或受限授权源）；写入<b>模型配置</b>与<b>月度预算</b>；发布策略模板与预警规则版本。</div></div>
+          <div class="jstep"><div class="num">2</div><div class="who">研究者 · 建数据底座</div><div class="what">触发<b>同步/拉取</b>任务 → Worker 校验字段、类型、单位、量价关系 → 通过则发布<b>不可变快照</b>与质量记录；失败保留上一有效快照并写诊断。</div></div>
+          <div class="jstep"><div class="num">3</div><div class="who">研究者 · 自选与详情</div><div class="what">在<b>行情/自选</b>中按证券 UUID 管理分组与备注；打开<b>统一股票详情</b>，在同一 as_of 下切换日线原始/复权口径、查看来源与版本。</div></div>
+          <div class="jstep"><div class="num">4</div><div class="who">研究者 · AI 投研</div><div class="what">选择标的、as_of、证据范围、工作流与模型配置 → <b>预检</b>并估算费用 → 原子预留预算 → 冻结证据包 → 隔离进程运行引擎 → 报告核验（引用/数值/结构）→ 保存不可变报告与用量。</div></div>
+          <div class="jstep"><div class="num">5</div><div class="who">研究者 · 量化研究</div><div class="what">用快照构建不可变<b>数据集</b> → 定义因子/标签 → 按时间切分训练/验证/测试 → Qlib + LightGBM <b>训练</b>并登记模型 → 生成<b>预测</b>及 IC 等评价 → 预测可独立驱动回测。</div></div>
+          <div class="jstep"><div class="num">6</div><div class="who">研究者 · 选股与策略</div><div class="what"><b>规则选股</b>产出候选与排除原因；<b>联合选股</b>先定量筛候选，再按预算让 AI 补充有证据标签，按版本化映射合并排序，保留未评估与缺失。结果可转为<b>策略草稿</b>或保存版本。</div></div>
+          <div class="jstep"><div class="num">7</div><div class="who">研究者 · 回测与报告</div><div class="what">策略不可变版本 + 冻结行情/规则/费用 → <b>回测</b>；产出订单、净值、回撤、换手、费用与拒单原因。可做多 run <b>对比</b>与<b>复现</b>，最终沉淀<b>研究报告</b>并可审计导出 JSON。</div></div>
+          <div class="jstep"><div class="num">8</div><div class="who">研究者 · 组合与模拟盘</div><div class="what">把研究结果带入<b>私有组合</b>保存目标权重 → 生成<b>再平衡建议</b>（冻结账户状态）→ 用户<b>显式确认</b>后原子创建虚拟账户限价委托 → 手动推进会话成交/拒单 → 账本与持仓暴露可查。</div></div>
+          <div class="jstep"><div class="num">9</div><div class="who">研究者 · 资讯与风控</div><div class="what">导入/归档资讯（内容去重、区分发布/可得/采集时间）→ 设置<b>规则版本</b>（价格、持仓市值、权益、现金、资讯标签计数）→ 手动评估 → 触发告警 → 生成<b>站内通知</b>与已读/确认，可独立重试投递。</div></div>
+        </div>
+      </section>
+
+      <!-- ============ 05 ============ -->
+      <section id="s5">
+        <div class="sec-head"><span class="sec-num">05</span><h2>五条核心业务链</h2></div>
+        <p class="sec-desc">这是产品设计中明确的五条主线，所有页面与接口都挂在它们上面。</p>
+
+        <div class="grid g2">
+          <div class="card">
+            <div class="top"><h4>① 股票详情 · 统一入口</h4><span class="chip blue">FR-17</span></div>
+            <p class="small muted" style="margin:6px 0 10px">所有列表统一用 <b>instrument_id（UUID）</b> 跳转，不以裸代码关联；同一 as_of 下聚合行情、财务、事件、报告、信号、风险、持仓链接。</p>
+            <div class="pipe"><span class="p">instrument_id</span><span class="arr">→</span><span class="p">证券主数据</span><span class="arr">→</span><span class="p">日历 + as_of 查询</span><span class="arr">→</span><span class="p">并行聚合授权数据</span></div>
+          </div>
+          <div class="card">
+            <div class="top"><h4>② AI 投研 · 从证据到报告</h4><span class="chip blue">FR-04</span></div>
+            <p class="small muted" style="margin:6px 0 10px">单股/批量、工作流模板、预检与预算约束；报告严格区分事实、推断、风险与不确定性，每条事实可回链证据。</p>
+            <div class="pipe"><span class="p">选标的与时点</span><span class="arr">→</span><span class="p">校验数据</span><span class="arr">→</span><span class="p">冻结证据</span><span class="arr">→</span><span class="p">Agent 分析</span><span class="arr">→</span><span class="p">核验引用</span><span class="arr">→</span><span class="p">报告 + 费用</span></div>
+          </div>
+          <div class="card">
+            <div class="top"><h4>③ 量化研究 · 可复现的实验链</h4><span class="chip blue">FR-05</span></div>
+            <p class="small muted" style="margin:6px 0 10px">冻结数据集与股票池，因子检查，时间分段训练与验证，独立测试段评价；测试段不用于调参或挑最优模型。</p>
+            <div class="pipe"><span class="p">冻结数据/股票池</span><span class="arr">→</span><span class="p">因子检查</span><span class="arr">→</span><span class="p">时间分段</span><span class="arr">→</span><span class="p">Qlib 训练</span><span class="arr">→</span><span class="p">预测</span><span class="arr">→</span><span class="p">样本外评价</span></div>
+          </div>
+          <div class="card">
+            <div class="top"><h4>④ 策略回测 · 可解释的绩效</h4><span class="chip blue">FR-06 / FR-07</span></div>
+            <p class="small muted" style="margin:6px 0 10px">策略不可变版本与信号版本，冻结交易规则、费用和滑点；产出可解释的绩效、订单、持仓与约束/拒单记录。</p>
+            <div class="pipe"><span class="p">策略版本+信号</span><span class="arr">→</span><span class="p">冻结规则与费用</span><span class="arr">→</span><span class="p">引擎执行</span><span class="arr">→</span><span class="p">统一指标</span><span class="arr">→</span><span class="p">拒单/约束原因</span><span class="arr">→</span><span class="p">对比与复现</span></div>
+          </div>
+          <div class="card" style="grid-column:1 / -1">
+            <div class="top"><h4>⑤ AI + 量化联合选股 · 两种智能的显式协作</h4><span class="chip blue">FR-03 / FR-18</span></div>
+            <p class="small muted" style="margin:6px 0 10px">量化先产生可解释候选，AI 只对有证据的候选补充标签与解释；合并按预设确定性规则排序，AI 不互相导入，也不产生无公式评分。</p>
+            <div class="pipe">
+              <span class="p">保存筛选版本</span><span class="arr">→</span><span class="p">同 dataset/as_of 定量候选</span><span class="arr">→</span><span class="p">按预算取前 N 进 AI</span><span class="arr">→</span><span class="p">报告校验</span><span class="arr">→</span><span class="p">结构化合并/风险标签</span><span class="arr">→</span><span class="p">版本化映射公式排序</span><span class="arr">→</span><span class="p">保留原分/解释/缺失/排除</span><span class="arr">→</span><span class="p">转自选或策略草稿</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 06 ============ -->
+      <section id="s6">
+        <div class="sec-head"><span class="sec-num">06</span><h2>业务流程详解（WF-01 ~ WF-07）</h2></div>
+        <p class="sec-desc">业务流程与状态约束是业务逻辑的核心。点击条目展开查看步骤、规则与失败/阻断条件。</p>
+        <div class="toolbar"><button class="btn" id="toggleWf" type="button">全部展开</button></div>
+
+        <details class="wf" open>
+          <summary><span class="wf-id">WF-01</span> 统一股票详情 <span class="hint">所有证券模块的共同入口</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">行情/选股/报告/持仓点击 <b>instrument_id</b></span><span class="arr">→</span>
+                <span class="p">读取证券主数据</span><span class="arr">→</span>
+                <span class="p">按 market 日历 + as_of 查 bars/fundamentals/events</span><span class="arr">→</span>
+                <span class="p">并行聚合已授权报告/信号/风险</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li>默认<b>不触发网络或付费分析</b>；只有用户点击「分析/回测」才进入配置页并带入标的、时点、股票池；返回后保留 tab、复权与筛选条件。</li>
+                <li>标识歧义进入选择器；退市证券显示状态与历史，不用当前列表删除历史。</li>
+                <li>某个 tab 无数据只影响该 tab，<b>禁止用其他证券同代码补齐</b>；所有 tab 固定同一 as_of，切换时点需明确提示。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-02</span> AI 分析 <span class="hint">预检 → 冻结证据 → 核验 → 报告与费用</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">配置：证券、as_of、证据范围、工作流版本、模型配置、语言、预算</span><span class="arr">→</span>
+                <span class="p">数据预检</span><span class="arr">→</span>
+                <span class="p">估算上限并预留预算</span><span class="arr">→</span>
+                <span class="p">冻结证据包</span><span class="arr">→</span>
+                <span class="p">EngineAdapter 执行 / 节点事件</span><span class="arr">→</span>
+                <span class="p">结构化报告校验</span><span class="arr">→</span>
+                <span class="p">指标与来源核验</span><span class="arr">→</span>
+                <span class="p">提交报告、usage 与预算结算</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li>事实项必须有 <b>evidence_id、值/单位、时点</b>；推断引用事实且可标记低确信度；风险与缺失单独列出。</li>
+                <li><b>无来源数字拦截</b>：校验不通过时有限次修复或失败，不把 LLM 自报评分当系统校验。</li>
+                <li>历史 as_of 禁用联网取当前数据；当前数据分析同样冻结获取结果。</li>
+                <li>批量分析中<b>子股票按独立 task 隔离</b>；父批次汇总成功/失败/取消，不因一个来源超时丢弃全部结果（partial 仅表示部分子项成功）。</li>
+                <li>缺少非关键资讯可生成受限报告；<b>行情或身份不可靠则失败</b>；模型返回成功但 schema/引用不合法仍判校验失败。</li>
+                <li>通知投递失败只记投递失败，不改写已提交报告。</li>
+              </ul>
+            </div>
+            <div class="callout rose" style="margin-top:14px"><span class="ic">阻断</span><div>数据/引擎未启用时展示不可用原因与所需配置，<b>不偷偷切换到其他供应商</b>；预算不足、授权不满足不自动重试。</div></div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-03</span> 量化研究 <span class="hint">时间隔离、防泄漏、可复现</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">选不可变 dataset_version + 历史 universe</span><span class="arr">→</span>
+                <span class="p">检查覆盖/授权/时点</span><span class="arr">→</span>
+                <span class="p">选因子版本</span><span class="arr">→</span>
+                <span class="p">因子缺失/分布/相关性评价</span><span class="arr">→</span>
+                <span class="p">设标签/训练/验证/测试段</span><span class="arr">→</span>
+                <span class="p">校验标签跨界</span><span class="arr">→</span>
+                <span class="p">训练段拟合预处理</span><span class="arr">→</span>
+                <span class="p">Qlib train</span><span class="arr">→</span>
+                <span class="p">登记模型</span><span class="arr">→</span>
+                <span class="p">test 预测</span><span class="arr">→</span>
+                <span class="p">IC/RankIC/分层指标</span><span class="arr">→</span>
+                <span class="p">实验报告</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li>训练/验证/测试严格按时间隔离；<b>预处理只在训练段拟合</b>（标准化器等），验证集只用于早停。</li>
+                <li>标签区间触及验证/测试边界必须保留 <b>purge / embargo 隔离间隔</b>；泄漏检查失败在调用训练前拒绝。</li>
+                <li><b>测试段不得用于调参或筛选最优模型</b>；滚动实验每个窗口独立保存分段与拟合状态。</li>
+                <li>记录<b>全部尝试</b>而非只展示最佳结果；模型/预测带 lineage（数据摘要、特征版本、锁文件、适配器、包版本、种子）。</li>
+                <li>预测失败不影响已保存的训练记录，但模型状态不可标记「预测验证通过」。</li>
+                <li>预测分数是用于排序的回归输出，非收益概率；读取时重算摘要，篡改/缺失/错误来源/未来可得时间一律拒绝。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-04</span> 策略回测 <span class="hint">冻结规则、逐期决策、可对比可复现</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">策略版本 + 信号版本 + dataset/universe + 起止 + benchmark + 初始现金 + 交易规则/费用/滑点</span><span class="arr">→</span>
+                <span class="p">预检</span><span class="arr">→</span>
+                <span class="p">冻结 manifest</span><span class="arr">→</span>
+                <span class="p">Qlib 适配</span><span class="arr">→</span>
+                <span class="p">逐期决策与可成交检查</span><span class="arr">→</span>
+                <span class="p">产物校验</span><span class="arr">→</span>
+                <span class="p">指标/订单/持仓/约束原因</span><span class="arr">→</span>
+                <span class="p">比较 / 复现</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li><b>时间约定</b>：收盘后信号最早在下一个可交易时点执行；不得用当日最终收盘信息无条件按同一收盘价成交。</li>
+                <li>公司行动、原始价格与复权估值口径显式约定；交易/现金使用可解释的真实口径，特征使用适当版本的复权序列。</li>
+                <li><b>strict 模式</b>要求完整历史股票池、PIT 与市场规则，缺数据直接阻断；<b>exploratory 模式</b>必须保存并常显限制，不得冒充 strict 结果。</li>
+                <li>订单受停牌、涨跌停、成交量容量、最小单位、可卖量、费用、滑点约束；拒单包含日期、证券、规则版本、原因。</li>
+                <li>绩效指标统一由引擎/确定性指标层计算，禁止 UI 或 LLM 重算。</li>
+                <li><b>复现</b>创建新 run，绑定原 manifest，不默认取最新数据；原数据已删除或环境不可得则标记「不可复现」，而非换源重跑冒充同一次实验。</li>
+                <li>多 run 对比前校验同口径；2—8 个成功 run 可比性分析，不同模式/数据/规则版本标记不可直接比较。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-05</span> AI + 量化联合选股 <span class="hint">先定量、后 AI、确定性合并</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">保存筛选版本</span><span class="arr">→</span>
+                <span class="p">同 dataset/as_of 生成定量候选与排除记录</span><span class="arr">→</span>
+                <span class="p">按上限预算选前 N 进入 AI</span><span class="arr">→</span>
+                <span class="p">报告校验</span><span class="arr">→</span>
+                <span class="p">合并结构化风险/标签</span><span class="arr">→</span>
+                <span class="p">预设确定性规则排序</span><span class="arr">→</span>
+                <span class="p">保留原分数/解释/缺失/排除原因</span><span class="arr">→</span>
+                <span class="p">转自选或策略草稿</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li>AI 只提供<b>有证据的标签/解释</b>；若参与评分，必须先定义有版本的映射公式与缺失处理。</li>
+                <li>候选数量 N 有界（当前契约 1—5）；候选过多先请求缩小范围或调整预算，<b>不能无界调用模型</b>。</li>
+                <li>AI 失败项显示「未评估」（unassessed / null），<b>不自动赋零分或高风险</b>；聚合只对成功项排序。</li>
+                <li>结果保留原始量化分数、AI 标签、引用、缺失与排除原因；已冻结的结果不可直接修改，创建新版本。</li>
+                <li>下游先保存<b>不可执行策略草稿</b>；提示词/文本不能直接变成订单或无公式评分。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-06</span> 组合 → 模拟交易 → 风险 <span class="hint">建议不动账户，确认才生成委托</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程</div>
+              <div class="pipe">
+                <span class="p">保存目标权重版本</span><span class="arr">→</span>
+                <span class="p">校验总和/仓位/行业/流动性约束</span><span class="arr">→</span>
+                <span class="p">冻结账户状态生成再平衡建议</span><span class="arr">→</span>
+                <span class="p">用户选择虚拟账户并显式确认</span><span class="arr">→</span>
+                <span class="p">原子创建模拟委托</span><span class="arr">→</span>
+                <span class="p">逐会话撮合 / 拒单</span><span class="arr">→</span>
+                <span class="p">现金与持仓账本</span><span class="arr">→</span>
+                <span class="p">组合暴露与预警</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li><b>建议、订单、成交、账本分实体</b>；生成建议不改账户；确认后仍需手动推进模拟会话，确认不推进会话。</li>
+                <li>目标权重总和 ≤ 1（剩余留现金，不归一化）；100 股向下取整；不预支未成交卖出款，必要时拆成「先卖后买」两步。</li>
+                <li>模拟规则冻结并版本化：<b>只做多、限价 DAY/GTC、100 股整数手、T+1 批次可卖验证、共享成交量上限、费用/滑点版本</b>，随账户/成交/账本保存，不随后续新版本改变旧账户。</li>
+                <li>显式确认时重验账户状态/源图并事务提交，保证<b>唯一订单批次</b>；成交/撤单幂等，取消不能回滚已成交。</li>
+                <li>禁止实时未来价格注入历史撮合；未成交委托按 time-in-force 继续或失效；不靠扣总持仓替代 T+1 可卖校验。</li>
+                <li>研究建议不会自动改变模拟账户；<b>无真实券商适配器、无真实资金入口</b>。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+
+        <details class="wf">
+          <summary><span class="wf-id">WF-07</span> 数据同步、调度与通知 <span class="hint">失败不覆盖、调度不重复、投递可独立重试</span><span class="chev"></span></summary>
+          <div class="wf-body">
+            <div class="blk">
+              <div class="blk-title">流程（数据同步）</div>
+              <div class="pipe">
+                <span class="p">管理员设来源与计划</span><span class="arr">→</span>
+                <span class="p">按交易日历计算触发点</span><span class="arr">→</span>
+                <span class="p">唯一 schedule_id + scheduled_for</span><span class="arr">→</span>
+                <span class="p">同步到 staging</span><span class="arr">→</span>
+                <span class="p">完整性/模式/单位/重复/异常检查</span><span class="arr">→</span>
+                <span class="p">发布不可变 snapshot</span><span class="arr">→</span>
+                <span class="p">更新质量摘要</span><span class="arr">→</span>
+                <span class="p">后继任务引用新版本</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">流程（资讯与通知）</div>
+              <div class="pipe">
+                <span class="p">导入/归档资讯（SHA 去重，多来源保留）</span><span class="arr">→</span>
+                <span class="p">区分 published / available_at / retrieved</span><span class="arr">→</span>
+                <span class="p">规则版本冻结 + 启停/静默控制</span><span class="arr">→</span>
+                <span class="p">绑定虚拟账户手动评估</span><span class="arr">→</span>
+                <span class="p">观测键去重生成告警</span><span class="arr">→</span>
+                <span class="p">独立站内投递 task</span><span class="arr">→</span>
+                <span class="p">inbox 已读 / 告警确认</span>
+              </div>
+            </div>
+            <div class="blk">
+              <div class="blk-title">关键规则</div>
+              <ul class="rules">
+                <li><b>同步失败不覆盖上一有效快照</b>；完整性/类型/单位/字段缺失/非有限值校验不过拒绝发布，并保留结构化诊断（规则版本、首个失败行号与字段）。</li>
+                <li>调度错过执行按计划策略处理（skip 或最近一次 catch_up），<b>不无限补跑付费任务</b>。</li>
+                <li>历史 as_of 只可见当时已发布的资讯来源与条目；未来来源不进入详情/导出。</li>
+                <li>规则只能读取已绑定的私有合成账户与可得资讯；执行前再次校验账户与控制状态，账户变动拒绝迟到结果。</li>
+                <li>静默/禁用只保留评估记录，不生成新告警；同版本 + 同观测键去重，转载不增加资讯计数。</li>
+                <li>告警与首代站内投递任务原子提交；投递失败/取消只允许有限重试通知（人工最多 3 代），<b>不重跑研究或模拟单</b>。</li>
+                <li>通知逐渠道状态、去重、幂等；外部通知渠道须显式配置，当前仅站内 in_app。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- ============ 07 ============ -->
+      <section id="s7">
+        <div class="sec-head"><span class="sec-num">07</span><h2>功能模块地图（16 个模块）</h2></div>
+        <p class="sec-desc">按领域归属划分的模块化单体：每个模块有自己的职责边界，跨模块只通过显式服务接口或任务结果引用协作，不跨模块直接改表。</p>
+
+        <div class="grid g4">
+          <div class="mod-card"><div class="top"><h4>综合工作台</h4><span class="fr">FR-01</span></div><p>自选、最新数据覆盖、研究/任务、预算与风险摘要；统计不把失败任务计成有效研究。</p></div>
+          <div class="mod-card"><div class="top"><h4>市场行情</h4><span class="fr">FR-02</span></div><p>证券搜索、行情列表、自选组、日线与复权切换；市场时区、数据截止与来源常显；统一详情页。</p></div>
+          <div class="mod-card"><div class="top"><h4>智能选股</h4><span class="fr">FR-03</span></div><p>条件筛选与联合选股：保存筛选版本、记录每步排除原因；AI 补充有证据标签；结果转自选/策略。</p></div>
+          <div class="mod-card"><div class="top"><h4>AI 投研中心</h4><span class="fr">FR-04</span></div><p>单股/批量/工作流模板；事实、推断、风险、不确定性报告；来源回链与费用；无来源数字拦截。</p></div>
+
+          <div class="mod-card"><div class="top"><h4>量化研究中心</h4><span class="fr">FR-05</span></div><p>数据集、因子定义与评价、实验、模型训练/版本、预测；时间隔离与防泄漏。</p></div>
+          <div class="mod-card"><div class="top"><h4>策略中心</h4><span class="fr">FR-06</span></div><p>规则与信号策略、不可变版本、参数 schema、风险限制、关联回测；初期模板式配置，不执行任意用户脚本。</p></div>
+          <div class="mod-card"><div class="top"><h4>回测中心</h4><span class="fr">FR-07</span></div><p>任务、指标、基准、净值、回撤、换手、费用、持仓、订单/拒单原因、对比与复现。</p></div>
+          <div class="mod-card"><div class="top"><h4>投资组合</h4><span class="fr">FR-08</span></div><p>研究组合、目标权重、历史持仓、暴露、风险、再平衡建议；建议不自动改变模拟账户。</p></div>
+
+          <div class="mod-card"><div class="top"><h4>模拟交易</h4><span class="fr">FR-09</span></div><p>虚拟账户、委托/成交/撤单、现金及可卖持仓批次、每日结算；无券商连接、无真实资金入口。</p></div>
+          <div class="mod-card"><div class="top"><h4>资讯与舆情</h4><span class="fr">FR-10</span></div><p>列表、证券关联、去重、主题与情绪摘要、时间过滤与证据跳转；来源未覆盖不当作「无风险」。</p></div>
+          <div class="mod-card"><div class="top"><h4>监控预警</h4><span class="fr">FR-11</span></div><p>价格/数据质量/策略/任务/风险规则；触发历史、静默窗口与投递结果；外部通知须显式配置。</p></div>
+          <div class="mod-card"><div class="top"><h4>研究报告</h4><span class="fr">FR-12</span></div><p>版本、检索、预览、引用、导出与权限；报告绑定分析/实验/回测；重生成新版本不覆盖旧证据。</p></div>
+
+          <div class="mod-card"><div class="top"><h4>AI 管理</h4><span class="fr">FR-13</span></div><p>模型供应商与配置、工作流/提示词版本、预算/用量；凭据只写不读；禁用模型不影响旧报告阅读。</p></div>
+          <div class="mod-card"><div class="top"><h4>数据中心</h4><span class="fr">FR-14</span></div><p>数据源能力/授权状态、同步计划、覆盖/质量、快照/数据集、字段字典；未配来源仍可看已有合规快照。</p></div>
+          <div class="mod-card"><div class="top"><h4>任务中心</h4><span class="fr">FR-15</span></div><p>统一队列、详情、步骤、事件、取消、重试、调度；重试创建新 attempt，跨页面显示同一状态。</p></div>
+          <div class="mod-card"><div class="top"><h4>系统管理</h4><span class="fr">FR-16</span></div><p>成员角色、workspace、国际化偏好、审计、备份/恢复及健康；管理员不可通过普通 UI 查看密钥。</p></div>
+        </div>
+
+        <div class="callout info" style="margin-top:14px">
+          <span class="ic">跨模块</span>
+          <div><b>FR-17 统一股票详情</b>：全站以 instrument_id 跳转，同一 as_of 下聚合数据与报告。<b>FR-18 联合研究</b>：策略输入必须是结构化、版本化信号，AI 自然语言不能直接变不可追溯订单。<b>FR-19 保存与复现</b>：运行冻结输入版本、数据集、日历、规则、代码/环境与随机种子，引用历史成果需核实 as_of 与权限一致。</div>
+        </div>
+
+        <h3>核心领域依赖顺序</h3>
+        <div class="card">
+          <div class="pipe" style="row-gap:10px">
+            <span class="p">证券 / 交易日历</span><span class="arr">→</span>
+            <span class="p">数据入库 / 快照</span><span class="arr">→</span>
+            <span class="p">AI 分析 &amp; 量化研究</span><span class="arr">→</span>
+            <span class="p">预测 / 信号</span><span class="arr">→</span>
+            <span class="p">策略版本与规则</span><span class="arr">→</span>
+            <span class="p">回测</span><span class="arr">→</span>
+            <span class="p">组合 / 模拟账户</span><span class="arr">→</span>
+            <span class="p">模拟成交与账本</span><span class="arr">→</span>
+            <span class="p">报告 / 监控 / 通知</span>
+          </div>
+          <p class="small muted" style="margin:12px 0 0">报告、监控与通知只消费各模块已提交的事实结果；事件（如 dataset.published、analysis.completed、backtest.completed、alert.triggered）经事务 outbox 发布，消费者按 event_id 去重，仅用于驱动刷新/后继任务，不替代数据库事实状态。</p>
+        </div>
+      </section>
+
+      <!-- ============ 08 ============ -->
+      <section id="s8">
+        <div class="sec-head"><span class="sec-num">08</span><h2>任务生命周期与可靠性机制</h2></div>
+        <p class="sec-desc">平台里几乎所有重活（同步、分析、训练、预测、回测、联合选股、评估、投递）都走同一套任务模型：HTTP 只返回 task_id，Worker 异步执行。</p>
+
+        <div class="states">
+          <div class="st blue"><div class="code">queued</div><div class="lbl">排队等待</div></div>
+          <div class="st blue"><div class="code">running</div><div class="lbl">Worker 持租约执行</div></div>
+          <div class="st teal"><div class="code">succeeded</div><div class="lbl">成功并提交成果</div></div>
+          <div class="st amber"><div class="code">partial</div><div class="lbl">父批次部分子项成功</div></div>
+          <div class="st rose"><div class="code">failed / cancelled / lost</div><div class="lbl">失败 / 已取消 / 租约丢失</div></div>
+        </div>
+
+        <div class="trans">
+          <div class="card small"><b>取消路径</b><br><span class="muted">queued 可直接 cancelled；running 进入 cancel_requested → cancelled，协作传播到引擎/子进程。取消请求晚于已提交 succeeded 时返回终态冲突（不可取消）。</span></div>
+          <div class="card small"><b>故障路径</b><br><span class="muted">心跳超时标记 lost，由协调器判定是否创建新 attempt；旧 Worker 与新 Worker 不能同时提交成果。</span></div>
+          <div class="card small"><b>重试路径</b><br><span class="muted">失败重试有上限与退避，只对临时超时/限流等错误自动重试；配置、授权、数据不满足与预算不足不自动重试。手动重试创建新 attempt（最多 3 次），原输入与截止点不变。</span></div>
+        </div>
+
+        <div class="grid g2" style="margin-top:14px">
+          <div class="card">
+            <h4>幂等与防重复提交</h4>
+            <ul class="rules">
+              <li>提交携带 <b>Idempotency-Key</b>；重复提交返回同一任务，不一致的载荷返回冲突。</li>
+              <li>每个任务有单调递增的 <b>attempt</b>；进度与结果归属当前 attempt，旧 attempt 不能写入新结果。</li>
+              <li>成果提交前校验 <b>租约 / fencing token</b>；丢失租约的 Worker 迟到结果被拒绝。</li>
+              <li>模型/行情失败后的重试另记调用与费用，不伪装成同一次成功。</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h4>可观察与事件重放</h4>
+            <ul class="rules">
+              <li>request_id / task_id / run_id 串联日志、步骤与事件；任务详情展示状态、attempt、输入/结果摘要与事件顺序。</li>
+              <li>业务事件持久化，SSE 按序号推送；断线重连用 <b>Last-Event-ID</b> 重放，不跳号。</li>
+              <li>Redis 仅作 broker/缓存/短期协调，重启后由数据库协调状态并重放 outbox；不作为成果真源。</li>
+              <li>长计算在隔离进程/独立环境中运行，Worker 定期检查租约与取消，超时终止并记录原因。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 09 ============ -->
+      <section id="s9">
+        <div class="sec-head"><span class="sec-num">09</span><h2>关键业务规则速查</h2></div>
+        <p class="sec-desc">各领域的硬规则集中列出，便于评审与验收对照。</p>
+
+        <div class="stack">
+          <div class="card">
+            <h4>数据与快照</h4>
+            <div class="k-list">
+              <div class="k-item"><div class="k">不可变版本</div><div class="v">快照/数据集/报告发布后不可修改；修改即产生新版本，旧运行仍可引用旧版本。</div></div>
+              <div class="k-item"><div class="k">时点分离</div><div class="v">发布时间、可得时间、首次采集时间分别记录；历史 as_of 只能看到当时可得的数据；不向历史撮合注入未来价格。</div></div>
+              <div class="k-item"><div class="k">失败保护</div><div class="v">空表、字段缺失、类型/单位异常、非有限值、量价关系不符均拒绝发布；失败保留上一有效快照与哈希。</div></div>
+              <div class="k-item"><div class="k">证券身份</div><div class="v">统一 instrument_id（UUID）；别名/供应商代码带有效期映射；跨市场同码、退市、代码复用按身份区分，不以裸代码关联。</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h4>AI 投研与预算</h4>
+            <div class="k-list">
+              <div class="k-item"><div class="k">预算账本</div><div class="v">按工作区 CNY 月预算与并发策略；调用前原子预留最大可计费用，成功按 usage 结算，失败/取消按状态释放；账本用 Decimal 精度。</div></div>
+              <div class="k-item"><div class="k">预检令牌</div><div class="v">预检绑定快照摘要、证券、模型配置摘要、as_of、语言与固定工作流；令牌一次性消费并重新校验，防止绕过准入。</div></div>
+              <div class="k-item"><div class="k">报告结构</div><div class="v">事实必须有 evidence_id/值/单位/时点；推断引用事实并可标低确信度；风险与缺失单列；无来源数字拦截。</div></div>
+              <div class="k-item"><div class="k">失败隔离</div><div class="v">批量子任务独立；单子项失败不影响其他结果；未评估项不赋分；成功状态但结果损坏/校验不合法仍拒绝发布。</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h4>量化研究与回测</h4>
+            <div class="k-list">
+              <div class="k-item"><div class="k">防泄漏</div><div class="v">预处理只在训练段拟合；标签跨界须 purge/embargo；测试段不参与调参与模型选择；泄漏检查失败在训练前拒绝。</div></div>
+              <div class="k-item"><div class="k">执行时序</div><div class="v">收盘后信号最早下一可交易时点执行（下一会话开盘），禁止当日收盘信息前视成交。</div></div>
+              <div class="k-item"><div class="k">strict vs exploratory</div><div class="v">strict 要求完整历史股票池、PIT 与市场规则，缺数据阻断；exploratory 必须保存并常显 restrictions，不得作为 strict 对比结果。</div></div>
+              <div class="k-item"><div class="k">绩效计算</div><div class="v">指标、费用、现金、权益由引擎/确定性指标层计算与核对；容器/容差可复现（如 1e-8）；复现绑定原 manifest。</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h4>选股与联合选股</h4>
+            <div class="k-list">
+              <div class="k-item"><div class="k">可解释候选</div><div class="v">每步筛选用可复现版本与排除原因；定量分数保留原值，不用 AI 覆盖。</div></div>
+              <div class="k-item"><div class="k">AI 边界</div><div class="v">AI 只给有证据标签/解释；若参与评分必须先定义版本化映射公式与缺失处理；失败项标未评估，不赋零分。</div></div>
+              <div class="k-item"><div class="k">预算有界</div><div class="v">按上限预算只送前 N 个候选进入 AI（当前契约 N 1—5）；零价预算仍检查并发/在途责任。</div></div>
+              <div class="k-item"><div class="k">下游交付</div><div class="v">结果可转自选或不可执行策略草稿；原报告/证据摘要与映射版本随结果冻结。</div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h4>组合、模拟交易、资讯预警</h4>
+            <div class="k-list">
+              <div class="k-item"><div class="k">再平衡</div><div class="v">目标权重和 ≤ 1、不归一化、100 股向下取整；建议冻结账户状态但不改账户；确认时重验并原子创建唯一订单批次。</div></div>
+              <div class="k-item"><div class="k">模拟撮合</div><div class="v">只做多、限价 DAY/GTC、100 股整数手、T+1 可卖批次、共享成交量上限、费用/滑点版本化；撤单/成交幂等；拒单带原因。</div></div>
+              <div class="k-item"><div class="k">资讯</div><div class="v">内容 SHA 去重、多来源独立保留；内容修订生成新条目不改原件；历史按 available_at 控制可见来源；摘要类别不存正文。</div></div>
+              <div class="k-item"><div class="k">预警与通知</div><div class="v">规则版本冻结、可启停/限时静默；按观测键去重；静默/禁用只留评估；站内通知与首代投递任务原子提交，独立重试最多 3 代。</div></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 10 ============ -->
+      <section id="s10">
+        <div class="sec-head"><span class="sec-num">10</span><h2>技术架构与实现映射</h2></div>
+        <p class="sec-desc">业务逻辑落在「模块化单体 API + 独立计算 Worker + PostgreSQL 事实库 + Redis 协调 + 受控 Artifact 存储」上，保持前后端独立工程。</p>
+
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th style="width:180px">层次</th><th style="width:280px">技术选型</th><th>职责</th></tr></thead>
+            <tbody>
+              <tr><td><strong>前端</strong></td><td>React 18 · TypeScript · Vite · Ant Design 5 · ECharts · Lightweight Charts · i18next</td><td>正式应用（<code>/</code>）连接真实本机后端；Mock 原型独立保留于 <code>/prototype.html</code>；全部界面中英文，涨跌默认 A 股红涨绿跌可切换。</td></tr>
+              <tr><td><strong>API 服务</strong></td><td>FastAPI · SQLAlchemy · Alembic · Uvicorn</td><td>模块化单体：鉴权、校验、元数据读写、任务提交、SSE 事件；不在 HTTP 请求中执行长时训练/分析。</td></tr>
+              <tr><td><strong>领域服务</strong></td><td><code>backend/*.py</code>：snapshots、bars、watchlists、reports、strategies、backtests、datasets、trainings、prediction_backtests、screens、joint_screens、paper、portfolios、news_alerts 等</td><td>每个领域模块封装规则、状态与事务；跨模块通过服务接口或任务结果引用；负责不可变版本、校验、幂等与审计。</td></tr>
+              <tr><td><strong>任务与 Worker</strong></td><td>Celery Worker · Redis broker · 协调器 · 租约/fencing · 事务 outbox</td><td>统一队列与状态机；Worker 按 task_id + attempt 获取租约、续期、检查取消；提交前校验 fencing token；失败重试与 SSE 重放。</td></tr>
+              <tr><td><strong>计算引擎</strong></td><td>Qlib 0.9.7 + LightGBM（独立 <code>.venv-m0-qlib</code>）· Qlib 桥接/训练/预测适配器 · TradingAgents 离线 Node 引擎</td><td>量化训练/预测/回测在隔离进程执行；AI 工作流以离线固定响应运行真实引擎契约；引擎与平台通过 EngineAdapter 契约隔离。</td></tr>
+              <tr><td><strong>数据库</strong></td><td>PostgreSQL 16 · 32 个 Alembic 迁移（head <code>032_release_history</code>）</td><td>业务事实真源：身份/任务/快照/证券日历/自选/质量/报告/策略/回测/数据集/模型/预测/模拟账户/组合/资讯/预警等 75+ 表；数据库时间作为权威时点。</td></tr>
+              <tr><td><strong>Artifact 存储</strong></td><td>受控目录 + Parquet / manifest / SHA-256 清单</td><td>保存快照数据、模型与预测产物、报告导出等；读取与下载重新鉴权并复核摘要，篡改返回 409；禁止暴露文件路径。</td></tr>
+              <tr><td><strong>运维与发布</strong></td><td>operations / runtime / release_bundle / backup / retention 模块 · 本机 HTTPS 自签 · 健康/就绪探针</td><td>发布包校验与隔离安装、统一启停与诊断、脱敏日志、升级前预检与一致性备份、事务迁移与失败回滚、新库恢复演练（M5-A 进行中）。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid g3" style="margin-top:14px">
+          <div class="card"><h4>安全基线</h4><p class="small muted" style="margin:0">HttpOnly/Secure/SameSite 会话、Origin/CSRF、登录限流、workspace 归属校验、审计；密钥只存本地忽略配置或密文，不进前端/日志/源码；模型与数据 URL 走白名单。</p></div>
+          <div class="card"><h4>国际化</h4><p class="small muted" style="margin:0">界面文案、错误、枚举、日期与数字格式覆盖 zh-CN / en-US；证券名、报告正文、资讯原文属业务数据，按字段提供双语，不当作 UI 词条；报告语言单独记录。</p></div>
+          <div class="card"><h4>一致性保障</h4><p class="small muted" style="margin:0">状态与 outbox 同事务提交；业务成果先写临时路径再校验登记；备份采用停写检查点 + 数据库 dump + artifact 清单哈希；恢复验证引用完整性。</p></div>
+        </div>
+      </section>
+
+      <!-- ============ 11 ============ -->
+      <section id="s11">
+        <div class="sec-head"><span class="sec-num">11</span><h2>当前交付现状与边界</h2></div>
+        <p class="sec-desc">按分阶段路线图推进，每一批都在「本机合成 / 离线契约」范围内实现并集中验收；常驻业务库尚未升级。</p>
+
+        <div class="milestones">
+          <div class="ms">
+            <div class="tag">P0<small>交互原型</small></div>
+            <div class="desc">Vite + React + Ant Design 纯前端高保真 Mock 原型：16 个一级菜单、37 条菜单路由与统一设计 token、确定性 Mock API 与共享持久化；<b>独立保留</b>，不代表真实能力。</div>
+            <div class="st-cell"><span class="chip green">已完成</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M0<small>引擎可行性</small></div>
+            <div class="desc">实际运行 Qlib + LightGBM 训练/预测/回测与 TradingAgents 离线事件/取消契约；智兔真实日线小样本版本化读取；确认运行环境与依赖锁。</div>
+            <div class="st-cell"><span class="chip green">离线验证</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M1<small>平台基础与数据闭环</small></div>
+            <div class="desc">身份/工作区/成员/审计、任务幂等与取消/SSE 重放、同步质量与诊断、不可变快照、证券映射与版本化日历、历史日线、自选、受限在线同步、成员写管理、备份恢复演练等。后端约 158 passed、正式浏览器 9 passed。</div>
+            <div class="st-cell"><span class="chip green">本机范围验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M2<small>AI + 量化首个闭环</small></div>
+            <div class="desc">单股 AI 预检/预算/证据冻结/报告核验与报告中心、离线契约骨架与 TradingAgents 离线引擎适配、策略模板、Qlib 基线回测、规则选股、研究摘要与报告→策略→同证据回测来源链。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M3-A<small>量化训练预测闭环</small></div>
+            <div class="desc">不可变数据集 → 时间分段训练（真实 Qlib 子进程）→ 模型登记 → 预测 → 独立回测；因子 manifest 冻结进血缘；取消/超时/租约/泄漏专项校验；读取完整性重算摘要。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M3-B<small>策略多版本与回测比较</small></div>
+            <div class="desc">策略系列/不可变版本、版本驱动回测与复现、统一指标、2—8 成功 run 比较与可比性、持久化比较报告/导出、正式双语图表页面。后端 184 passed、浏览器 10 passed。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M3-C<small>AI + 量化联合选股</small></div>
+            <div class="desc">标签映射版本、N 有界与预算约束、候选/排除/未评估分栏、可追溯结果导出、可回到联合结果的不可执行策略草稿。后端 201 passed、浏览器 11 passed。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M4-A<small>模拟交易底座</small></div>
+            <div class="desc">版本化合成规则、虚拟账户、限价 DAY/GTC、逐会话撮合/部分成交/撤单、T+1 批次、现金预留与持仓账本、拒绝真实资金入口。后端 226 passed、浏览器 12 passed。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M4-B<small>组合与再平衡</small></div>
+            <div class="desc">私有组合与目标权重版本、冻结账户状态的再平衡建议、显式确认原子创建模拟委托、来源与日期兼容校验、双语页面。后端 245 passed、浏览器 13 passed。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M4-C<small>资讯、预警与站内通知</small></div>
+            <div class="desc">合成资讯归档/去重/时点、固定关键词标签版本、规则版本与启停/静默、观测键去重、独立站内投递与有限重试、inbox 已读/确认、双语页面。后端全量 268 passed、浏览器 14 passed、031 迁移与 75 表恢复通过。</div>
+            <div class="st-cell"><span class="chip green">本机合成验收</span></div>
+          </div>
+          <div class="ms">
+            <div class="tag">M5-A<small>运行与发布工程</small></div>
+            <div class="desc">可校验发布快照、隔离 venv 安装与 doctor、统一入口启停（API/Worker/协调器/HTTPS 静态代理）、升级预检/停写备份/事务迁移/失败回滚/新库恢复、脱敏日志与诊断、留存预览；本机 Windows 范围。</div>
+            <div class="st-cell"><span class="chip amber">进行中</span></div>
+          </div>
+        </div>
+
+        <div class="grid g2" style="margin-top:16px">
+          <div class="callout warn">
+            <span class="ic">已知边界</span>
+            <div>所有已验收业务闭环均运行在<b>本机合成数据 / 固定离线模型契约</b>上：不接真实行情、不调用外部大模型、不执行真实资金交易、strict 完整市场规则未验证、生产部署与离机加密备份尚未完成；常驻业务库未升级。</div>
+          </div>
+          <div class="callout info">
+            <span class="ic">后续方向</span>
+            <div>完成 M5-A 本机发布工程验收后，再按授权推进：真实数据源与模型/费用的独立授权、生产部署与运维（留存/离机备份/容量/RPO-RTO）、港美股与 SaaS 扩展、更完整市场规则的 strict 回测。</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 12 ============ -->
+      <section id="s12">
+        <div class="sec-head"><span class="sec-num">12</span><h2>核心术语表</h2></div>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th style="width:190px">术语</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td><strong>as_of</strong></td><td>研究/查看的时点（历史时点）。所有数据、报告、信号都在该时点下可见，禁止引入未来信息。</td></tr>
+              <tr><td><strong>快照 Snapshot</strong></td><td>一次同步并通过校验后发布的不可变数据版本，含 Parquet 文件、manifest、来源、单位与质量摘要。</td></tr>
+              <tr><td><strong>数据集 Dataset</strong></td><td>基于快照构建的不可变研究数据集（证券池、区间、字段、用途限制、摘要），供训练/因子研究使用。</td></tr>
+              <tr><td><strong>证据 Evidence</strong></td><td>报告/分析中可引用的结构化事实来源，带编号、值、单位与时间，支持回链。</td></tr>
+              <tr><td><strong>strict / exploratory</strong></td><td>回测模式。strict 要求完整历史股票池、PIT 与市场规则，不满足即拒绝；exploratory 为探索模式，须保存并常显限制。</td></tr>
+              <tr><td><strong>manifest</strong></td><td>一次运行或快照所绑定输入/环境/规则/种子的完整清单，用于复现与完整性校验。</td></tr>
+              <tr><td><strong>租约 Lease / fencing</strong></td><td>Worker 对任务的临时持有权与令牌；丢失租约或令牌过期的 Worker 无法提交成果，防止重复提交。</td></tr>
+              <tr><td><strong>attempt</strong></td><td>同一任务的一次执行尝试编号，单调递增；重试或恢复产生新 attempt。</td></tr>
+              <tr><td><strong>outbox</strong></td><td>与业务事务同库同事务写入的待发布事件表，用于可靠投递事件与驱动后继任务。</td></tr>
+              <tr><td><strong>联合选股</strong></td><td>量化先产生候选，AI 对有证据的候选补充标签/解释，再按版本化映射公式确定性合并排序。</td></tr>
+              <tr><td><strong>再平衡 Rebalance</strong></td><td>比较组合目标权重与虚拟账户当前持仓，生成交易建议；需用户显式确认才创建模拟委托。</td></tr>
+              <tr><td><strong>PIT（Point-in-Time）</strong></td><td>历史时点数据可得性：在某个历史日期只能使用当时已公开/可得的字段值与证券状态。</td></tr>
+              <tr><td><strong>purge / embargo</strong></td><td>时间序列训练中删除跨界标签与隔离缓冲窗口，防止标签泄漏测试/验证信息。</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer>
+        <span>QuantAI 业务逻辑说明 · 基于 docs/00—14、AGENTS.md、PROGRESS 与源码实现整理</span>
+        <span>截止 2026-12-15 · 迁移基线 032_release_history</span>
+      </footer>
+
+    </main>
+  </div>
+</div>
+
+<script>
+(function () {
+  // 展开全部工作流
+  var btn = document.getElementById('toggleWf');
+  var allDetails = Array.prototype.slice.call(document.querySelectorAll('details.wf'));
+  if (btn) {
+    btn.addEventListener('click', function () {
+      var anyClosed = allDetails.some(function (d) { return !d.open; });
+      allDetails.forEach(function (d) { d.open = anyClosed; });
+      btn.textContent = anyClosed ? '全部收起' : '全部展开';
+    });
+  }
+
+  // 目录高亮
+  var links = Array.prototype.slice.call(document.querySelectorAll('nav.toc a'));
+  var sections = links.map(function (a) { return document.querySelector(a.getAttribute('href')); }).filter(Boolean);
+  if ('IntersectionObserver' in window && sections.length) {
+    var setActive = function (id) {
+      links.forEach(function (a) {
+        a.classList.toggle('active', a.getAttribute('href') === '#' + id);
+      });
+    };
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (e.isIntersecting) setActive(e.target.id);
+      });
+    }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+    sections.forEach(function (s) { io.observe(s); });
+    setActive(sections[0].id);
+  }
+})();
+</script>
+</body>
+</html>
