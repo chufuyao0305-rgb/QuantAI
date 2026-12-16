@@ -1,0 +1,3 @@
+#portfolios input {display:block;width:100%;padding:8px;border:1px solid var(--qa-border);border-radius:6px;margin:8px 0}
+#portfolios fieldset {margin:16px 0;padding:12px;border:1px solid var(--qa-border)}
+.portfolio-hash {overflow-wrap:anywhere;font-size:12px}

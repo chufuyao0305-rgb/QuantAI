@@ -1,0 +1,10 @@
+#paper-accounts input {display:block;width:100%;padding:8px;border:1px solid var(--qa-border);border-radius:6px;margin:8px 0}
+#paper-accounts fieldset {margin:16px 0;padding:12px;border:1px solid var(--qa-border)}
+.paper-view .ant-modal-body {max-height:75vh;overflow:auto}
+.paper-view table {width:100%;border-collapse:collapse;margin:12px 0;font-variant-numeric:tabular-nums}
+.paper-view th,.paper-view td {padding:8px;text-align:left;border-bottom:1px solid var(--qa-border)}
+.paper-view th {background:var(--qa-bg)}
+.paper-view fieldset {display:flex;flex-wrap:wrap;gap:12px;padding:12px;border:1px solid var(--qa-border)}
+.paper-view fieldset label {display:flex;flex-direction:column;gap:4px}
+.paper-view input,.paper-view select {padding:6px;max-width:180px}
+.paper-hash {overflow-wrap:anywhere;font-size:12px}

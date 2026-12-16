@@ -1,0 +1,4 @@
+#news-alerts input:not([type=checkbox]) {display:block;width:100%;padding:8px;margin:8px 0;border:1px solid var(--qa-border);border-radius:6px}
+#news-alerts fieldset {border:1px solid var(--qa-border);padding:12px;margin:16px 0}
+#news-alerts article {padding:12px 0;border-bottom:1px solid var(--qa-border)}
+.m4c-hash {overflow-wrap:anywhere;font-size:12px}

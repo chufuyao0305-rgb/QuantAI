@@ -1,0 +1,19 @@
+import {useEffect,useState,useRef} from 'react'
+import {Alert,Button,Spin} from 'antd'
+import {useTranslation} from 'react-i18next'
+import type {Api} from './Watchlists'
+import {OnlineHistoryForm} from './OnlineHistoryForm'
+export const sourceZh = {sourcesTitle:'数据源配置',sourceHint:'停用数据源会阻止新的同步任务。',sourceOn:'启用同步',sourceOff:'停用同步',sourceUnauthorized:'未获当前工作区授权',sourceVersion:'配置版本',SOURCE_DISABLED:'数据源已停用，请先启用。',onlineStock:'股票代码',onlinePingAn:'平安银行',onlineMoutai:'贵州茅台',onlineStart:'开始日期',onlineEnd:'结束日期',onlineRun:'同步智兔日线',onlineHint:'输入沪深股票代码（如 600519.SH），每次最多 366 个自然日，结束日期最晚为昨天。数据限个人查看。',onlineInvalid:'请输入有效的沪深股票代码和日期范围（最多 366 天，截止昨天）。',onlineSubmitted:'同步任务已提交，请在任务中心查看进度。',researchFixture:'导入48会话合成研究样本',researchFixtureSubmitted:'合成样本任务已提交，请在任务中心查看完成状态后刷新研究输入。'}
+export const sourceEn:Record<keyof typeof sourceZh,string> = {sourcesTitle:'Data sources',sourceHint:'Disabling a source blocks new sync tasks.',sourceOn:'Enable sync',sourceOff:'Disable sync',sourceUnauthorized:'Not authorized for this workspace',sourceVersion:'Configuration version',SOURCE_DISABLED:'Source disabled. Enable it before syncing.',onlineStock:'Stock code',onlinePingAn:'Ping An Bank',onlineMoutai:'Kweichow Moutai',onlineStart:'Start date',onlineEnd:'End date',onlineRun:'Sync Zhitu daily bars',onlineHint:'Enter a Shanghai or Shenzhen stock code, such as 600519.SH. Select up to 366 calendar days ending yesterday or earlier. Personal viewing only.',onlineInvalid:'Enter a valid Shanghai or Shenzhen stock code and a range of up to 366 days ending yesterday or earlier.',onlineSubmitted:'Sync submitted. Check progress in the task center.',researchFixture:'Import 48-session synthetic research fixture',researchFixtureSubmitted:'Synthetic fixture submitted. Check completion in tasks, then refresh research inputs.'}
+type Source={source_id:string;enabled:boolean;version:number;authorized:boolean}
+export default function Sources({api,onExpired,space}:{api:Api;onExpired:()=>void;space:string}) {
+ const [submitted,setSubmitted]=useState(false);const fixtureKey=useRef(crypto.randomUUID());
+ const {t}=useTranslation(); const [items,setItems]=useState<Source[]>(); const [error,setError]=useState(false); const [busy,setBusy]=useState(false); const [revision,refresh]=useState(0)
+ useEffect(()=>{let active=true; setError(false); api<{items:Source[]}>('data-sources').then(r=>{if(active)setItems(r.items)}).catch(e=>{if(active){setError(true);if(e==='expired')onExpired()}});return()=>{active=false}},[api,onExpired,revision])
+ return <section><h3>{t('sourcesTitle')}</h3><p>{t('sourceHint')}</p><Button onClick={()=>refresh(n=>n+1)} disabled={busy}>{t('reload')}</Button>
+ {error&&<Alert type="error" message={t('unavailable')}/>}{!items&&!error&&<Spin/>}
+ {items?.map(s=><article key={s.source_id}><p>{t(s.source_id)} · {t('sourceVersion')}: {s.version}</p>{!s.authorized?<p>{t('sourceUnauthorized')}</p>:<Button disabled={busy} onClick={async()=>{setBusy(true);setError(false);try{await api('data-sources/'+s.source_id,{enabled:!s.enabled,expected_version:s.version},undefined,'PUT');refresh(n=>n+1)}catch(e){setError(true);if(e==='expired')onExpired()}finally{setBusy(false)}}}>{t(s.enabled?'sourceOff':'sourceOn')}</Button>}</article>)}
+ {items?.some(s=>s.source_id==='fixture'&&s.enabled)&&<Button disabled={busy||submitted} onClick={async()=>{setBusy(true);setError(false);try{await api('data-syncs',{workspace_id:space,source_id:'fixture',fixture_version:'fixture-v2'},fixtureKey.current);setSubmitted(true)}catch(e){setError(true);if(e==='expired')onExpired()}finally{setBusy(false)}}}>{t('researchFixture')}</Button>}{submitted&&<Alert type="success" message={t('researchFixtureSubmitted')}/>}
+ {items?.some(s=>s.source_id==='zhitu'&&s.authorized&&s.enabled)&&<OnlineHistoryForm api={api} onExpired={onExpired} disabled={busy}/>}
+ </section>
+}
