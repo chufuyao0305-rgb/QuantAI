@@ -11,14 +11,30 @@ from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 import tasks
 import snapshots
+import pit_data
 import market_reference
 import bars
 import watchlists
+import model_configs
+import analysis_prechecks
+import workflow_versions
+import research_budgets
+import strategies
+import screens
+import datasets
+import trainings
+import strategy_versions
+import versioned_runs
+import backtest_comparisons
+import joint_screens
+import paper
+import portfolios
+import news_alerts
 from datetime import date, datetime
 from fastapi import Response
 from typing import Literal
@@ -251,10 +267,54 @@ def submit_summary(req: Request, body: Summary, idempotency_key: UUID = Header()
     return authenticated(req, "summary", task_handler=submit)
 
 
+class ScheduleState(BaseModel, extra="forbid"):
+    enabled: bool
+    utc_minute: int | None = Field(default=None, ge=0, le=1439)
+    iso_weekday: int | None = Field(default=None, ge=0, le=7)
+
+
+@app.get("/api/v1/task-schedules")
+def list_task_schedules(req: Request):
+    import task_schedules
+    return authenticated(req, "schedule_read", task_handler=lambda db, space, user: reply(
+        req, {"items": task_schedules.list_for_owner(db, space, user)}))
+
+
+@app.put("/api/v1/task-schedules/{days}")
+def set_task_schedule(req: Request, days: int, body: ScheduleState):
+    import task_schedules
+
+    if days not in (0, 1, 7, 30):
+        return reply(req, status=422, code="invalid")
+
+    def save(db, space, user):
+        task_schedules.set_enabled(db, space, user, days, body.enabled, body.utc_minute, body.iso_weekday)
+        audit(db, req, "schedule_update", user, space)
+        return reply(req, {"items": task_schedules.list_for_owner(db, space, user)})
+    return authenticated(req, "schedule_update", task_handler=save)
+
+
 @app.get("/api/v1/tasks")
-def list_tasks(req: Request):
+def list_tasks(req: Request,
+               status: Literal['queued', 'running', 'cancel_requested', 'succeeded', 'failed', 'cancelled'] | None = None,
+               operation: Literal['login_summary','data_sync','pit_prepare','analysis','backtest','screen','train','predict_backtest','joint_screen','joint_evaluate','paper_step','news_import','alert_evaluate','notification_deliver'] | None = None,
+               cursor: str | None = Query(None, max_length=200)):
+    before, after_id = None, None
+    if cursor is not None:
+        try:
+            stamp, identifier = cursor.split('|')
+            before, after_id = datetime.fromisoformat(stamp), UUID(identifier)
+            if before.utcoffset() is None:
+                raise ValueError()
+        except ValueError:
+            return reply(req, status=422, code='invalid')
     def listing(db, space, user):
-        return reply(req, dict(workspace_id=str(space), items=tasks.read(db, space, user)))
+        rows = tasks.read(db, space, user, status=status, operation=operation,
+                          before=before, after_id=after_id, limit=21)
+        more = len(rows) > 20
+        rows = rows[:20]
+        next_cursor = f"{rows[-1]['created_at']}|{rows[-1]['task_id']}" if more else None
+        return reply(req, dict(workspace_id=str(space), items=rows, next_cursor=next_cursor))
     return authenticated(req, "tasks", task_handler=listing)
 
 
@@ -287,6 +347,20 @@ def submit_batch(req: Request, body: Batch, idempotency_key: UUID = Header()):
     return authenticated(req, "batch", task_handler=create)
 
 
+class RetryTask(BaseModel, extra="forbid"):
+    expected_attempt: int = Field(ge=1, le=3, strict=True)
+
+
+@app.post("/api/v1/tasks/{task_id}/retries")
+def retry_task(req: Request, task_id: UUID, body: RetryTask):
+    def retry(db, space, user):
+        outcome = tasks.retry(db, space, user, task_id, body.expected_attempt)
+        if outcome != 'queued':
+            return reply(req, status=404 if outcome == 'missing' else 409, code=outcome)
+        audit(db, req, 'task_retry', user, space)
+        return reply(req, tasks.read(db, space, user, task_id)[0], 202)
+    return authenticated(req, 'summary', task_handler=retry)
+
 class Cancel(BaseModel, extra="forbid"):
     reason: Literal["user_request", "duplicate"]
 
@@ -294,7 +368,13 @@ class Cancel(BaseModel, extra="forbid"):
 @app.post("/api/v1/tasks/{task_id}/cancel")
 def cancel_task(req: Request, task_id: UUID, body: Cancel):
     def cancel(db, space, user):
-        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        operation=db.scalar(text('SELECT operation FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user'),dict(id=task_id,space=space,user=user))
+        if operation=='joint_screen':
+            try: outcome=joint_screens.cancel(db,space,user,task_id,body.reason)
+            except ValueError as error: return joint_error(req,error)
+        else:
+            if operation=='joint_evaluate': joint_screens.lock_parent(db,task_id)
+            outcome = tasks.cancel(db, space, user, task_id, body.reason)
         if outcome == "missing":
             return reply(req, status=404, code="missing")
         if outcome == "terminal":
@@ -360,6 +440,7 @@ def stream_events(req: Request, task_id: UUID, after: int = Query(default=0, ge=
 class DataSync(BaseModel, extra="forbid"):
     workspace_id: UUID
     source_id: Literal["fixture", "zhitu"]
+    fixture_version: Literal["fixture-v1", "fixture-v2"] = "fixture-v1"
 
 
 def sample_access(space):
@@ -374,7 +455,12 @@ def sync(req: Request, body: DataSync, idempotency_key: UUID = Header()):
         enabled = db.scalar(text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id=:source"),dict(space=space,source=body.source_id))
         if enabled is False:
             return reply(req,status=409,code="SOURCE_DISABLED")
-        task, created = tasks.submit(db, space, user, idempotency_key, None, body.source_id)
+        if body.source_id != 'fixture' and body.fixture_version != 'fixture-v1':
+            return reply(req,status=422,code='SOURCE_INVALID')
+        task, created = tasks.submit(db, space, user, idempotency_key, None, body.source_id,
+                                     input_version='fixture-v2' if body.fixture_version=='fixture-v2' else None)
+        if created and body.fixture_version=='fixture-v2':
+            db.execute(text("INSERT INTO fixture_inputs VALUES (:task,'fixture-v2')"),dict(task=task))
         if task and not created and db.scalar(text("SELECT EXISTS(SELECT 1 FROM online_syncs WHERE task_id=:task)"),dict(task=task)):
             return reply(req,status=409,code="IDEMPOTENCY_CONFLICT")
         if not task:
@@ -444,6 +530,23 @@ def search_instruments(req: Request, query: str = Query("", max_length=64), mark
     return authenticated(req, "instruments", task_handler=search, permission="snapshots.manage")
 
 
+@app.get("/api/v1/instruments/daily-quotes")
+def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=20)):
+    def lookup(db, space, user):
+        items = {}
+        for instrument_id in dict.fromkeys(ids):
+            try:
+                history = bars.history(db, space, sample_access(space), instrument_id, None, "raw", None, None)
+            except (snapshots.InvalidSample, OSError, ValueError, KeyError):
+                continue
+            if history and history["items"]:
+                latest = max(history["items"], key=lambda row: row["trade_date"])
+                items[str(instrument_id)] = dict(latest, source_id=history["source_id"],
+                                                 currency=history["currency"])
+        return reply(req, {"items": items})
+    return authenticated(req, "daily-quotes", task_handler=lookup, permission="snapshots.manage")
+
+
 @app.get("/api/v1/instruments/{instrument_id}")
 def instrument_detail(req: Request, instrument_id: UUID):
     def detail(db, space, user):
@@ -489,6 +592,63 @@ def daily_bars(req: Request, instrument_id: UUID, snapshot_id: UUID | None = Non
             return reply(req, status=409, code="ARTIFACT_INVALID")
         return reply(req, data) if data else reply(req, status=404, code="missing")
     return authenticated(req, "bars", task_handler=lookup, permission="snapshots.manage")
+
+
+class DeepSeekEvidenceInput(BaseModel, extra="forbid"):
+    instrument_id: UUID
+    snapshot_id: UUID
+    start: date
+    end: date
+    price_basis: Literal["raw", "br"]
+
+
+@app.post("/api/v1/deepseek-evidence")
+def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
+    import deepseek_evidence
+    import live_model_budget
+
+    def load_evidence(db, space, user):
+        if not sample_access(space) or body.start > body.end:
+            return reply(req, status=403, code="forbidden")
+        try:
+            data = bars.history(db, space, True, body.instrument_id, body.snapshot_id,
+                                body.price_basis, body.start, body.end)
+        except (ValueError, OSError, KeyError):
+            return reply(req, status=409, code="ARTIFACT_INVALID")
+        if (not data or data["source_id"] != "zhitu" or data["local_symbol"].split(".")[0] != "000001"
+                or not 1 <= len(data["items"]) <= 8):
+            return reply(req, status=422, code="invalid")
+
+        return data, space, user
+
+    evidence = authenticated(req, "deepseek_evidence", task_handler=load_evidence, permission="snapshots.manage")
+    if not isinstance(evidence, tuple):
+        return evidence
+    data, space, user = evidence
+    call_id = uuid4()
+    try:
+        deepseek_evidence.require_enabled()
+        # Commit the reservation before sending data or incurring any charge.
+        with engine.begin() as budget_db:
+            live_model_budget.reserve(budget_db, call_id, deepseek_evidence.OUTPUT_LIMIT)
+        report = deepseek_evidence.analyze(data)
+        usage = report["usage"]
+        if not isinstance(usage, dict):
+            raise ValueError("LIVE_MODEL_INVALID_USAGE")
+        with engine.begin() as budget_db:
+            amount = live_model_budget.settle(budget_db, call_id, {
+                "inputTokens": usage.get("prompt_tokens"),
+                "outputTokens": usage.get("completion_tokens"),
+            }, deepseek_evidence.OUTPUT_LIMIT)
+    except ValueError as exc:
+        code = str(exc)
+        status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
+        return reply(req, status=status, code=code)
+    report.update(estimated_peak_amount=amount, currency="CNY", price_version=live_model_budget.PRICE_VERSION)
+    with engine.begin() as db:
+        audit(db, req, "deepseek_evidence_analyzed", user, space)
+    return reply(req, report)
+
 
 
 class GroupInput(BaseModel, extra="forbid"):
@@ -751,30 +911,82 @@ def set_source(req: Request, source_id: Literal['fixture','zhitu'], body: Source
 
 class OnlineSync(BaseModel, extra="forbid"):
     end_date: date
+    start_date: date | None = None
+    provider_code: str | None = Field(default=None, pattern=snapshots.ZHITU_CODE_PATTERN)
 
 @app.post('/api/v1/data-syncs/online')
 def online_sync(req: Request, body: OnlineSync, idempotency_key: UUID = Header()):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     today=datetime.now(ZoneInfo('Asia/Shanghai')).date()
-    if not today-timedelta(days=14)<=body.end_date<today:
+    if body.end_date >= today:
         return reply(req,status=422,code='invalid')
-    start=body.end_date-timedelta(days=13)
+    start = body.start_date
+    if body.provider_code is None:
+        if body.end_date < today - timedelta(days=14):
+            return reply(req,status=422,code='invalid')
+        start = start or body.end_date - timedelta(days=13)
+    max_days = 13 if body.provider_code is None else snapshots.MAX_HISTORY_DAYS - 1
+    if start is None or not start <= body.end_date or (body.end_date - start).days > max_days:
+        return reply(req,status=422,code='invalid')
     def submit(db,space,user):
         if not sample_access(space): return reply(req,status=404,code='missing')
         if db.scalar(text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),dict(space=space)) is False:
             return reply(req,status=409,code='SOURCE_DISABLED')
-        # Different date windows conflict under a reused key, never silently reuse inputs.
-        existing=db.execute(text("SELECT o.*,t.idempotency_key FROM online_syncs o JOIN tasks t ON t.id=o.task_id WHERE t.workspace_id=:space AND t.owner_id=:user AND t.idempotency_key=:key"),dict(space=space,user=user,key=idempotency_key)).first()
-        if existing:
-            if existing.start_date!=start or existing.end_date!=body.end_date: return reply(req,status=409,code='IDEMPOTENCY_CONFLICT')
-            return reply(req,dict(task_id=str(existing.task_id)),status=202)
         task,created=tasks.submit(db,space,user,idempotency_key,None,'zhitu')
-        if not created: return reply(req,status=409,code='IDEMPOTENCY_CONFLICT')
-        db.execute(text("INSERT INTO online_syncs(task_id,start_date,end_date) VALUES (:task,:start,:end)"),dict(task=task,start=start,end=body.end_date))
+        if not created:
+            existing = db.execute(text("SELECT start_date,end_date,provider_code FROM online_syncs WHERE task_id=:task"),
+                                  dict(task=task)).first()
+            if existing is None or tuple(existing) != (start, body.end_date, body.provider_code):
+                return reply(req,status=409,code='IDEMPOTENCY_CONFLICT')
+            return reply(req,dict(task_id=str(task)),status=202)
+        db.execute(text("INSERT INTO online_syncs(task_id,start_date,end_date,provider_code) VALUES (:task,:start,:end,:code)"),
+                   dict(task=task,start=start,end=body.end_date,code=body.provider_code))
         audit(db,req,'online_sync',user,space)
         return reply(req,dict(task_id=str(task)),status=202)
     return authenticated(req,'sync',task_handler=submit,permission='snapshots.manage')
+
+
+class PitDatasetSubmit(BaseModel, extra='forbid'):
+    codes: list[str] = Field(min_length=1, max_length=pit_data.MAX_UNIVERSE)
+    start_date: date
+    end_date: date
+
+    @model_validator(mode='after')
+    def valid(self):
+        if self.start_date > self.end_date or (self.end_date - self.start_date).days >= pit_data.MAX_PIT_DAYS:
+            raise ValueError('invalid window')
+        import re
+        for code in self.codes:
+            if not re.fullmatch(snapshots.ZHITU_CODE_PATTERN, code):
+                raise ValueError('invalid symbol')
+        return self
+
+
+@app.post('/api/v1/pit-datasets')
+def submit_pit_dataset(req: Request, body: PitDatasetSubmit, idempotency_key: UUID = Header()):
+    def submit(db, space, user):
+        try:
+            task, created = pit_data.submit(db, space, user, idempotency_key, body.codes, body.start_date, body.end_date)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        if created:
+            audit(db, req, 'pit_prepare_submit', user, space)
+        return reply(req, dict(task_id=task), 202 if created else 200)
+    return authenticated(req, 'pit_prepare', task_handler=submit, permission='pit.manage')
+
+
+@app.get('/api/v1/pit-datasets')
+def list_pit_datasets(req: Request):
+    def lookup(db, space, user):
+        rows = db.execute(text(
+            "SELECT id,version,instrument_count,start_date,end_date,requests_used,created_at "
+            "FROM pit_datasets WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50"),
+            dict(space=space))
+        return reply(req, dict(items=[dict(id=str(r.id), version=r.version, instrument_count=r.instrument_count,
+                                           start_date=r.start_date.isoformat(), end_date=r.end_date.isoformat(),
+                                           requests_used=r.requests_used, created_at=r.created_at.isoformat()) for r in rows]))
+    return authenticated(req, 'pit_list', task_handler=lookup, permission='pit.manage')
 
 
 @app.get('/api/v1/health/live')
@@ -791,3 +1003,1169 @@ def readiness(req: Request):
         return authenticated(req,'readiness',task_handler=inspect,permission='audit.read')
     except SQLAlchemyError:
         return reply(req,status=503,code='unavailable')
+
+
+
+
+@app.get('/api/v1/model-configs')
+def list_models(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=model_configs.read(db, space)))
+    return authenticated(req, 'model_read', task_handler=lookup, permission='models.read')
+
+
+@app.post('/api/v1/model-configs')
+def create_model(req: Request, body: model_configs.ModelConfig):
+    def save(db, space, user):
+        result, created = model_configs.create(db, space, user, body)
+        if created:
+            audit(db, req, 'model_config_created', user, space)
+        return reply(req, result, status=201 if created else 200)
+    return authenticated(req, 'model_create', task_handler=save, permission='models.manage')
+
+@app.get('/api/v1/budgets')
+def get_budget(req: Request):
+    import research_budgets as budgets
+    def lookup(db,space,user):
+        return reply(req,budgets.read(db,space))
+    return authenticated(req,'budget_read',task_handler=lookup,permission='budgets.read')
+
+
+@app.put('/api/v1/budgets')
+def put_budget(req: Request, body: research_budgets.Policy):
+    import research_budgets as budgets
+    def save(db,space,user):
+        try:
+            result=budgets.configure(db,space,body)
+        except budgets.BudgetError as error:
+            return reply(req,status=409,code=str(error))
+        audit(db,req,'budget_configured',user,space)
+        return reply(req,result)
+    return authenticated(req,'budget_config',task_handler=save,permission='budgets.manage')
+
+def available_workflows(db, space):
+    selected = db.scalar(text("SELECT workflow_id FROM workspace_analysis_workflows WHERE workspace_id=:space"),
+                         dict(space=space))
+    return {"items": [*analysis_prechecks.WORKFLOWS, *workflow_versions.list_for_workspace(db, space)], "active": selected or "offline-evidence-v2"}
+
+
+@app.get('/api/v1/analysis-workflows')
+def list_analysis_workflows(req: Request):
+    return authenticated(req, 'workflow_read', permission='models.read',
+                         task_handler=lambda db, space, user: reply(req, available_workflows(db, space)))
+
+
+@app.post('/api/v1/analysis-workflow-versions')
+def create_workflow_version(req: Request, body: workflow_versions.GraphDefinition | workflow_versions.Definition):
+    def publish(db, space, user):
+        identifier = workflow_versions.publish(db, space, user, body)
+        audit(db, req, 'workflow_version_published', user, space)
+        return reply(req, workflow_versions.get(db, space, identifier), 201)
+    return authenticated(req, 'workflow_version_publish', permission='models.manage', task_handler=publish)
+
+
+class PublishWorkflow(BaseModel, extra="forbid"):
+    workflow_id: Literal["offline-evidence-v1", "offline-evidence-v2"]
+
+
+@app.put('/api/v1/analysis-workflows')
+def publish_analysis_workflow(req: Request, body: PublishWorkflow):
+    def publish(db, space, user):
+        db.execute(text("""
+            INSERT INTO workspace_analysis_workflows (workspace_id, workflow_id) VALUES (:space, :workflow)
+            ON CONFLICT (workspace_id) DO UPDATE SET workflow_id=EXCLUDED.workflow_id
+        """), dict(space=space, workflow=body.workflow_id))
+        audit(db, req, 'workflow_publish', user, space)
+        return reply(req, available_workflows(db, space))
+    return authenticated(req, 'workflow_publish', permission='models.manage', task_handler=publish)
+
+
+@app.get('/api/v1/maintenance/backups')
+def list_maintenance_backups(req: Request):
+    def lookup(db, space, user):
+        rows = db.execute(text("""SELECT release_id, source_revision, target_revision,
+            backup_manifest_sha256, applied_at FROM release_history ORDER BY id DESC LIMIT 50""")).mappings()
+        return reply(req, {"items": [dict(row, applied_at=row["applied_at"].isoformat()) for row in rows]})
+    return authenticated(req, 'backup_history_read', permission='members.manage', task_handler=lookup)
+
+
+@app.get('/api/v1/maintenance/backup-rehearsals')
+def list_backup_rehearsals(req: Request):
+    import backup_rehearsal
+    return authenticated(req, 'backup_rehearsal_list', permission='members.manage',
+                         task_handler=lambda db, space, user: reply(req, {
+                             "enabled": bool(backup_rehearsal.configured_container()),
+                             "items": backup_rehearsal.list_bundles(space),
+                         }))
+
+
+def run_backup_rehearsal(req, action, handler):
+    import subprocess
+
+    def execute(db, space, user):
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(5141572206)")):
+            return reply(req, status=409, code='BACKUP_REHEARSAL_BUSY')
+        try:
+            result = handler(space)
+        except FileNotFoundError:
+            return reply(req, status=404, code='missing')
+        except ValueError as error:
+            code = str(error)
+            return reply(req, status=409, code=code if code.startswith('BACKUP_REHEARSAL_') else 'BACKUP_REHEARSAL_FAILED')
+        except (OSError, subprocess.SubprocessError):
+            return reply(req, status=409, code='BACKUP_REHEARSAL_FAILED')
+        audit(db, req, action, user, space)
+        return reply(req, result)
+    return authenticated(req, action, permission='members.manage', task_handler=execute)
+
+
+@app.post('/api/v1/maintenance/backup-rehearsals')
+def create_backup_rehearsal(req: Request):
+    import backup_rehearsal
+    return run_backup_rehearsal(req, 'backup_rehearsal_created', backup_rehearsal.create)
+
+
+@app.post('/api/v1/maintenance/backup-rehearsals/{identifier}/restore')
+def restore_backup_rehearsal(req: Request, identifier: UUID):
+    import backup_rehearsal
+    return run_backup_rehearsal(req, 'backup_rehearsal_verified', lambda space: backup_rehearsal.restore(space, identifier))
+
+
+def application_backup_request(req, action, handler, mutation=True):
+    import subprocess
+    import application_backup
+
+    def execute(db, space, user):
+        try:
+            permitted = application_backup.authorized(db, user)
+            if not mutation:
+                return reply(req, {"enabled": permitted, "items": application_backup.list_bundles() if permitted else []})
+            if not permitted:
+                return reply(req, status=403, code="forbidden")
+            if not db.scalar(text("SELECT pg_try_advisory_xact_lock(5141572206)")):
+                return reply(req, status=409, code="BACKUP_APPLICATION_BUSY")
+            result = handler(db)
+            audit(db, req, action, user, space)
+            return reply(req, result)
+        except FileNotFoundError:
+            return reply(req, status=404, code="missing")
+        except (ValueError, OSError, subprocess.SubprocessError, SQLAlchemyError):
+            return reply(req, status=409, code="BACKUP_APPLICATION_FAILED")
+    return authenticated(req, action, permission="members.manage", task_handler=execute)
+
+
+@app.get('/api/v1/maintenance/application-backups')
+def list_application_backups(req: Request):
+    return application_backup_request(req, "application_backup_list", None, mutation=False)
+
+
+@app.post('/api/v1/maintenance/application-backups')
+def create_application_backup(req: Request):
+    import application_backup
+    return application_backup_request(req, "application_backup_created", application_backup.create)
+
+
+@app.post('/api/v1/maintenance/application-backups/{identifier}/restore')
+def restore_application_backup(req: Request, identifier: UUID):
+    import application_backup
+    return application_backup_request(req, "application_backup_restored", lambda db: application_backup.restore(db, identifier))
+
+
+@app.post('/api/v1/analyses/precheck')
+def analysis_precheck(req: Request, body: analysis_prechecks.Input):
+    def check(db,space,user):
+        try:
+            result=analysis_prechecks.precheck(db,space,user,body)
+        except (analysis_prechecks.AdmissionError,research_budgets.BudgetError) as error:
+            return reply(req,status=422,code=str(error))
+        except snapshots.InvalidSample:
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        audit(db,req,'analysis_prechecked',user,space)
+        return reply(req,result)
+    return authenticated(req,'analysis_precheck',task_handler=check,permission='analyses.submit')
+
+class AnalysisSubmit(analysis_prechecks.Input):
+    precheck_token: str = Field(min_length=20,max_length=128)
+
+
+@app.post('/api/v1/analyses')
+def submit_analysis(req: Request, body: AnalysisSubmit, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    import analyses
+    def submit(db,space,user):
+        # Nested transaction ensures rejected admission cannot consume a token or budget.
+        try:
+            with db.begin_nested():
+                task,created=analyses.submit(db,space,user,idempotency_key,body.precheck_token,
+                    analysis_prechecks.Input(**body.model_dump(exclude={'precheck_token'})))
+        except (analysis_prechecks.AdmissionError,research_budgets.BudgetError) as error:
+            return reply(req,status=409 if str(error)=='IDEMPOTENCY_CONFLICT' else 422,code=str(error))
+        except snapshots.InvalidSample:
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        if created:
+            audit(db,req,'analysis_submitted',user,space)
+        return reply(req,dict(task_id=task,created=created),status=202)
+    return authenticated(req,'analysis_submit',task_handler=submit,permission='analyses.submit')
+
+@app.get('/api/v1/reports')
+def report_history(req: Request, cursor: str | None = Query(None,max_length=200),
+                   instrument_id: UUID | None = None):
+    import reports
+    before,after_id=None,None
+    if cursor is not None:
+        try:
+            stamp,identifier=cursor.split('|')
+            before,after_id=datetime.fromisoformat(stamp),UUID(identifier)
+            if before.utcoffset() is None:
+                raise ValueError()
+        except ValueError:
+            return reply(req,status=422,code='invalid')
+    def listing(db,space,user):
+        try:
+            rows=reports.read(db,space,user,before=before,after_id=after_id,instrument_id=instrument_id)
+        except reports.InvalidReport:
+            return reply(req,status=409,code='REPORT_INTEGRITY_FAILED')
+        more=len(rows)>20
+        rows=rows[:20]
+        next_cursor=f"{rows[-1]['created_at']}|{rows[-1]['id']}" if more else None
+        return reply(req,dict(items=[{k:v for k,v in r.items() if k!='report'} for r in rows],next_cursor=next_cursor))
+    return authenticated(req,'report_read',task_handler=listing,permission='models.read')
+
+
+def access_report(req,report_id,download=False):
+    import reports
+    def lookup(db,space,user):
+        try:
+            rows=reports.read(db,space,user,identifier=report_id,limit=1)
+        except reports.InvalidReport:
+            return reply(req,status=409,code='REPORT_INTEGRITY_FAILED')
+        if not rows:
+            return reply(req,status=404,code='missing')
+        if download:
+            audit(db,req,'research_report_download',user,space)
+            return JSONResponse(rows[0],headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+              'Content-Disposition':f'attachment; filename="research-report-{report_id}.json"'})
+        return reply(req,rows[0])
+    return authenticated(req,'report_read',task_handler=lookup,permission='models.read')
+
+
+@app.get('/api/v1/reports/{report_id}')
+def report_detail(req: Request, report_id: UUID):
+    return access_report(req,report_id)
+
+
+@app.get('/api/v1/reports/{report_id}/download')
+def report_download(req: Request, report_id: UUID):
+    return access_report(req,report_id,True)
+
+
+@app.get('/api/v1/strategies')
+def list_strategies(req: Request):
+    import strategies
+    def lookup(db, space, user):
+        return reply(req, dict(items=strategies.read(db, space)))
+    return authenticated(req, 'strategy_read', task_handler=lookup, permission='strategies.read')
+
+
+@app.post('/api/v1/strategies')
+def create_strategy(req: Request, body: strategies.Strategy):
+    import strategies
+    def save(db, space, user):
+        try:
+            row, created = strategies.create(db, space, user, body)
+        except ValueError as error:
+            return reply(req,status=422 if str(error)=='STRATEGY_PARAMETERS_INVALID' else (404 if str(error)=='PREDICTION_MISSING' else 409),code=str(error))
+        if created: audit(db, req, 'strategy_created', user, space)
+        return reply(req, row, 201 if created else 200)
+    return authenticated(req, 'strategy_create', task_handler=save, permission='strategies.manage')
+
+
+class BacktestSubmit(BaseModel, extra='forbid'):
+    strategy_id: UUID | None = None
+    strategy_version_id: UUID | None = None
+    engine: Literal["baseline", "qlib", "pit"] = "baseline"
+    pit_dataset_id: UUID | None = None
+
+    @model_validator(mode='after')
+    def selection(self):
+        if (self.strategy_id is None)==(self.strategy_version_id is None): raise ValueError('choose one strategy reference')
+        return self
+
+
+@app.post('/api/v1/backtests')
+def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = Header()):
+    import backtests
+    def submit(db, space, user):
+        try:
+            if body.strategy_version_id:
+                if strategy_versions.get(db,space,body.strategy_version_id)['config']['kind']!='close_momentum':
+                    return reply(req,status=422,code='STRATEGY_TYPE_MISMATCH')
+                task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,body.engine)
+            else:
+                task, created = backtests.submit(db, space, user, idempotency_key, body.strategy_id, body.engine, body.pit_dataset_id)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) in ('STRATEGY_MISSING','STRATEGY_VERSION_MISSING') else 409, code=str(error))
+        if created: audit(db, req, 'backtest_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'backtest_submit', task_handler=submit, permission='backtests.submit')
+
+
+@app.get('/api/v1/backtests')
+def list_backtests(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='backtest')))
+    return authenticated(req, 'backtest_list', task_handler=lookup, permission='backtests.submit')
+
+
+@app.post('/api/v1/screens')
+def submit_screen(req: Request, body: screens.Screen, idempotency_key: UUID = Header()):
+    import screens as screens_mod
+    def submit(db, space, user):
+        try:
+            task, created = screens_mod.submit(db, space, user, idempotency_key, body)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        if created: audit(db, req, 'screen_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'screen_submit', task_handler=submit, permission='screens.submit')
+
+
+@app.get('/api/v1/screens')
+def list_screens(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='screen')))
+    return authenticated(req, 'screen_list', task_handler=lookup, permission='screens.submit')
+
+
+@app.get('/api/v1/datasets')
+def list_datasets(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=datasets.read(db, space)))
+    return authenticated(req, 'dataset_read', task_handler=lookup, permission='datasets.read')
+
+
+@app.post('/api/v1/datasets')
+def create_dataset(req: Request, body: datasets.Dataset):
+    def save(db, space, user):
+        row, created = datasets.create(db, space, user, body)
+        if created: audit(db, req, 'dataset_created', user, space)
+        return reply(req, row, 201 if created else 200)
+    return authenticated(req, 'dataset_create', task_handler=save, permission='datasets.manage')
+
+
+@app.post('/api/v1/trainings')
+def submit_training(req: Request, body: trainings.Training, idempotency_key: UUID = Header()):
+    def submit(db, space, user):
+        try:
+            task, created = trainings.submit(db, space, user, idempotency_key, body)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) == 'DATASET_MISSING' else 409, code=str(error))
+        if created: audit(db, req, 'training_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'training_submit', task_handler=submit, permission='trainings.submit')
+
+
+@app.get('/api/v1/trainings')
+def list_trainings(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='train')))
+    return authenticated(req, 'training_list', task_handler=lookup, permission='trainings.submit')
+
+
+@app.post('/api/v1/trainings/{task_id}/cancel')
+def cancel_training(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db, space, user):
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='train'"),
+                        dict(id=task_id, space=space, user=user))
+        if not row:
+            return reply(req, status=404, code='missing')
+        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        if outcome == 'terminal':
+            return reply(req, status=409, code='TASK_TERMINAL')
+        audit(db, req, 'training_cancel', user, space)
+        return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
+    return authenticated(req, 'training_cancel', task_handler=cancel, permission='trainings.submit')
+
+
+@app.get('/api/v1/models')
+def list_models(req: Request):
+    def lookup(db, space, user):
+        try:
+            return reply(req, dict(items=trainings.list_models(db, space)))
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+    return authenticated(req, 'model_list', task_handler=lookup, permission='ml_models.read')
+
+
+@app.get('/api/v1/predictions')
+def list_predictions(req: Request):
+    def lookup(db, space, user):
+        try:
+            return reply(req, dict(items=trainings.list_predictions(db, space)))
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+    return authenticated(req, 'prediction_list', task_handler=lookup, permission='ml_predictions.read')
+
+
+class PredictionBacktestSubmit(BaseModel, extra='forbid'):
+    prediction_id: UUID | None = None
+    strategy_version_id: UUID | None = None
+
+    @model_validator(mode='after')
+    def selection(self):
+        if (self.prediction_id is None)==(self.strategy_version_id is None): raise ValueError('choose one prediction or strategy version')
+        return self
+
+
+@app.post('/api/v1/prediction-backtests')
+def submit_prediction_backtest(req: Request, body: PredictionBacktestSubmit, idempotency_key: UUID = Header()):
+    import prediction_backtests
+    def submit(db, space, user):
+        try:
+            if body.strategy_version_id:
+                version=strategy_versions.get(db,space,body.strategy_version_id)
+                if version['config']['kind']!='prediction_topk_dropout': raise ValueError('STRATEGY_TYPE_MISMATCH')
+                task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,'qlib')
+            else:
+                task, created = prediction_backtests.submit(db, space, user, idempotency_key, body.prediction_id)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) in ('PREDICTION_MISSING','STRATEGY_VERSION_MISSING') else 409, code=str(error))
+        if created: audit(db, req, 'prediction_backtest_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'prediction_backtest_submit', task_handler=submit, permission='prediction_backtests.submit')
+
+
+@app.get('/api/v1/prediction-backtests')
+def list_prediction_backtests(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='predict_backtest')))
+    return authenticated(req, 'prediction_backtest_list', task_handler=lookup, permission='prediction_backtests.submit')
+
+
+@app.post('/api/v1/prediction-backtests/{task_id}/cancel')
+def cancel_prediction_backtest(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db, space, user):
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='predict_backtest'"),
+                        dict(id=task_id, space=space, user=user))
+        if not row:
+            return reply(req, status=404, code='missing')
+        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        if outcome == 'terminal':
+            return reply(req, status=409, code='TASK_TERMINAL')
+        audit(db, req, 'prediction_backtest_cancel', user, space)
+        return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
+    return authenticated(req, 'prediction_backtest_cancel', task_handler=cancel, permission='prediction_backtests.submit')
+
+
+@app.get('/api/v1/research-inputs')
+def research_inputs(req: Request):
+    def lookup(db,space,user):
+        rows=db.execute(text(snapshots.QUERY+" AND (s.source_id='fixture' OR :authorized) AND h.snapshot_id=s.id ORDER BY s.created_at DESC LIMIT 20"),dict(space=space,authorized=sample_access(space))).all()
+        items=[]
+        for row in rows:
+            try:
+                manifest,_=snapshots.verified(row)
+            except (snapshots.InvalidSample,OSError):
+                continue
+            items.append(dict(id=str(row.id),source_id=row.source_id,instrument_id=str(row.instrument_id),manifest=manifest))
+        return reply(req,dict(items=items))
+    return authenticated(req,'research_inputs',task_handler=lookup,permission='analyses.submit')
+
+
+@app.get('/api/v1/analyses')
+def analysis_tasks(req: Request):
+    def lookup(db,space,user):
+        return reply(req,dict(items=tasks.read(db,space,user,operation='analysis')))
+    return authenticated(req,'analysis_tasks',task_handler=lookup,permission='analyses.submit')
+
+
+@app.post('/api/v1/analyses/{task_id}/cancel')
+def cancel_analysis(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db,space,user):
+        row=db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='analysis'"),dict(id=task_id,space=space,user=user))
+        if not row:
+            return reply(req,status=404,code='missing')
+        outcome=tasks.cancel(db,space,user,task_id,body.reason)
+        if outcome=='terminal':
+            return reply(req,status=409,code='TASK_TERMINAL')
+        audit(db,req,'analysis_cancel',user,space)
+        return reply(req,dict(status=outcome),status=202 if outcome in ('cancel_requested','pending') else 200)
+    return authenticated(req,'analysis_cancel',task_handler=cancel,permission='analyses.submit')
+
+
+@app.get('/api/v1/research-summary')
+def research_summary(req: Request):
+    def lookup(db,space,user):
+        rows=db.execute(text("""SELECT operation,count(*) AS total FROM tasks
+            WHERE workspace_id=:space AND owner_id=:user
+            AND operation IN ('analysis','backtest','screen') GROUP BY operation"""),dict(space=space,user=user))
+        totals={r.operation:r.total for r in rows}
+        reports=db.scalar(text("""SELECT count(*) FROM tasks t JOIN task_results r ON r.task_id=t.id
+            WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='analysis' AND t.status='succeeded'"""),dict(space=space,user=user))
+        return reply(req,dict(reports=reports,backtests=totals.get('backtest',0),screens=totals.get('screen',0),analyses=totals.get('analysis',0)))
+    return authenticated(req,'research_summary',task_handler=lookup,permission='analyses.submit')
+
+
+@app.get('/api/v1/research-evidence/{snapshot_id}')
+def research_evidence(req: Request,snapshot_id: UUID):
+    def lookup(db,space,user):
+        row=db.execute(text(snapshots.QUERY+" AND s.id=:id AND s.source_id='fixture'"),dict(space=space,id=snapshot_id)).first()
+        if row is None or row.instrument_id is None:
+            return reply(req,status=404,code='missing')
+        try:
+            data=bars.history(db,space,False,row.instrument_id,snapshot_id,'raw',None,None)
+        except (ValueError,OSError,KeyError):
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        return reply(req,data) if data else reply(req,status=404,code='missing')
+    return authenticated(req,'research_evidence',task_handler=lookup,permission='analyses.submit')
+
+
+def m3b_error(req,error):
+    code=str(error)
+    status=404 if code.endswith('_MISSING') else (422 if code in ('RUN_NOT_SUCCEEDED','STRATEGY_PARAMETERS_INVALID','STRATEGY_TYPE_MISMATCH') else 409)
+    return reply(req,status=status,code=code)
+
+
+@app.get('/api/v1/strategies/{family_id}/versions')
+def list_strategy_versions(req: Request,family_id: UUID):
+    def lookup(db,space,user):
+        if strategies.get(db,space,family_id) is None: return reply(req,status=404,code='STRATEGY_MISSING')
+        try: return reply(req,dict(items=strategy_versions.read(db,space,family_id)))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'strategy_versions_read',task_handler=lookup,permission='strategies.read')
+
+
+@app.post('/api/v1/strategies/{family_id}/versions')
+def create_strategy_version(req: Request,family_id: UUID,body: strategy_versions.Version,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        try: version,created=strategy_versions.create(db,space,user,family_id,idempotency_key,body)
+        except ValueError as error: return m3b_error(req,error)
+        if created: audit(db,req,'strategy_version_created',user,space)
+        return reply(req,version,201 if created else 200)
+    return authenticated(req,'strategy_version_create',task_handler=save,permission='strategies.manage')
+
+
+@app.get('/api/v1/strategy-versions/{version_id}')
+def strategy_version(req: Request,version_id: UUID):
+    def lookup(db,space,user):
+        try: return reply(req,strategy_versions.get(db,space,version_id))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'strategy_version_read',task_handler=lookup,permission='strategies.read')
+
+
+def read_backtest_run(req,run_id,kind):
+    def lookup(db,space,user):
+        try: return reply(req,versioned_runs.read(db,space,user,run_id,kind))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'backtest_run_read',task_handler=lookup,permission='backtests.submit' if kind=='backtest' else 'prediction_backtests.submit')
+
+
+@app.get('/api/v1/backtests/{run_id}')
+def backtest_run(req: Request,run_id: UUID):
+    return read_backtest_run(req,run_id,'backtest')
+
+
+@app.get('/api/v1/prediction-backtests/{run_id}')
+def prediction_backtest_run(req: Request,run_id: UUID):
+    return read_backtest_run(req,run_id,'prediction_backtest')
+
+
+class Reproduction(BaseModel,extra='forbid'):
+    pass
+
+
+def reproduce_run(req,run_id,kind,key):
+    def save(db,space,user):
+        try: task,created=versioned_runs.reproduce(db,space,user,run_id,key,kind)
+        except ValueError as error: return m3b_error(req,error)
+        if created: audit(db,req,'backtest_reproduced',user,space)
+        return reply(req,tasks.read(db,space,user,task)[0],202 if created else 200)
+    return authenticated(req,'backtest_reproduce',task_handler=save,permission='backtests.submit' if kind=='backtest' else 'prediction_backtests.submit')
+
+
+@app.post('/api/v1/backtests/{run_id}/reproductions')
+def reproduce_backtest(req: Request,run_id: UUID,body: Reproduction,idempotency_key: UUID=Header()):
+    return reproduce_run(req,run_id,'backtest',idempotency_key)
+
+
+@app.post('/api/v1/prediction-backtests/{run_id}/reproductions')
+def reproduce_prediction_backtest(req: Request,run_id: UUID,body: Reproduction,idempotency_key: UUID=Header()):
+    return reproduce_run(req,run_id,'prediction_backtest',idempotency_key)
+
+
+@app.post('/api/v1/backtests/{run_id}/cancel')
+def cancel_versioned_backtest(req: Request,run_id: UUID,body: Cancel):
+    def save(db,space,user):
+        try: versioned_runs.read(db,space,user,run_id,'backtest')
+        except ValueError as error: return m3b_error(req,error)
+        outcome=tasks.cancel(db,space,user,run_id,body.reason)
+        if outcome=='terminal': return reply(req,status=409,code='TASK_TERMINAL')
+        audit(db,req,'backtest_cancelled',user,space)
+        return reply(req,dict(status=outcome),202 if outcome in ('cancel_requested','pending') else 200)
+    return authenticated(req,'backtest_cancel',task_handler=save,permission='backtests.submit')
+
+
+@app.post('/api/v1/backtest-comparisons')
+def create_comparison(req: Request,body: backtest_comparisons.Comparison,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        try: payload,created=backtest_comparisons.create(db,space,user,idempotency_key,body)
+        except ValueError as error: return m3b_error(req,error)
+        if created: audit(db,req,'comparison_created',user,space)
+        return reply(req,payload,201 if created else 200)
+    return authenticated(req,'comparison_create',task_handler=save,permission='comparisons.manage')
+
+
+@app.get('/api/v1/backtest-comparisons')
+def list_comparisons(req: Request,before: UUID | None=None,limit: int=Query(20,ge=1,le=50)):
+    def lookup(db,space,user):
+        try: return reply(req,backtest_comparisons.listing(db,space,user,before,limit))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'comparison_list',task_handler=lookup,permission='comparisons.manage')
+
+
+def access_comparison(req,identifier,download=False):
+    def lookup(db,space,user):
+        try: payload=backtest_comparisons.get(db,space,user,identifier)
+        except ValueError as error: return m3b_error(req,error)
+        if download:
+            return Response(strategy_versions.encoded(payload),media_type='application/json',
+                            headers={'Content-Disposition':'attachment; filename="backtest-comparison.json"','Cache-Control':'no-store'})
+        return reply(req,payload)
+    return authenticated(req,'comparison_export' if download else 'comparison_read',task_handler=lookup,permission='comparisons.manage')
+
+
+@app.get('/api/v1/backtest-comparisons/{comparison_id}')
+def read_comparison(req: Request,comparison_id: UUID):
+    return access_comparison(req,comparison_id)
+
+
+@app.get('/api/v1/backtest-comparisons/{comparison_id}/export')
+def export_comparison(req: Request,comparison_id: UUID):
+    return access_comparison(req,comparison_id,True)
+
+
+def joint_error(req,error):
+    code=str(error)
+    status=404 if code.endswith('_MISSING') else 422 if code.startswith('BUDGET_') or code in ('JOINT_AS_OF_MISMATCH','JOINT_DRAFT_SELECTION_INVALID') else 409
+    return reply(req,status=status,code=code)
+
+
+@app.get('/api/v1/joint-mappings')
+def list_joint_mappings(req: Request):
+    def lookup(db,space,user):
+        try: return reply(req,dict(items=joint_screens.mappings(db,space)))
+        except ValueError as error: return joint_error(req,error)
+    return authenticated(req,'joint_mapping_read',task_handler=lookup,permission='joint.manage')
+
+
+@app.post('/api/v1/joint-mappings')
+def create_joint_mapping(req: Request,body: joint_screens.Mapping):
+    def save(db,space,user):
+        row,created=joint_screens.create_mapping(db,space,user,body)
+        if created: audit(db,req,'joint_mapping_created',user,space)
+        return reply(req,row,201 if created else 200)
+    return authenticated(req,'joint_mapping_create',task_handler=save,permission='joint.mapping.manage')
+
+
+@app.post('/api/v1/joint-screens/precheck')
+def joint_precheck(req: Request,body: joint_screens.Input):
+    def check(db,space,user):
+        try: result=joint_screens.precheck(db,space,user,body)
+        except (ValueError,OSError) as error:
+            return joint_error(req,error if isinstance(error,ValueError) else ValueError('JOINT_SOURCE_UNAVAILABLE'))
+        audit(db,req,'joint_precheck',user,space)
+        return reply(req,result)
+    return authenticated(req,'joint_precheck',task_handler=check,permission='joint.manage')
+
+
+@app.post('/api/v1/joint-screens')
+def submit_joint_screen(req: Request,body: joint_screens.Submission,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        values=body.model_dump(exclude={'precheck_token'})
+        try: task,created=joint_screens.submit(db,space,user,idempotency_key,body.precheck_token,joint_screens.Input(**values))
+        except (ValueError,OSError) as error:
+            return joint_error(req,error if isinstance(error,ValueError) else ValueError('JOINT_SOURCE_UNAVAILABLE'))
+        if created: audit(db,req,'joint_screen_submitted',user,space)
+        return reply(req,joint_screens.read(db,space,user,task),202 if created else 200)
+    return authenticated(req,'joint_screen_submit',task_handler=save,permission='joint.manage')
+
+
+@app.get('/api/v1/joint-screens')
+def list_joint_screens(req: Request,before: UUID | None=None,limit:int=Query(20,ge=1,le=50)):
+    def lookup(db,space,user):
+        rows=db.execute(text("SELECT t.id,t.status,t.created_at,r.payload,r.sha256 FROM tasks t JOIN joint_runs j ON j.task_id=t.id LEFT JOIN task_results r ON r.task_id=t.id WHERE t.workspace_id=:space AND t.owner_id=:user AND (CAST(:before AS uuid) IS NULL OR t.id<:before) ORDER BY t.id DESC LIMIT :limit"),dict(space=space,user=user,before=before,limit=limit))
+        items=[]
+        for r in rows:
+            valid=True
+            try: detail=joint_screens.read(db,space,user,r.id)
+            except (ValueError,OSError): valid=False;detail=None
+            items.append(dict(task_id=str(r.id),status=r.status,created_at=r.created_at.isoformat(),integrity_valid=valid,
+                              phase='evaluating' if detail and r.status=='queued' and any(c['status'] not in joint_screens.TERMINAL for c in detail['children']) else r.status,
+                              completion=detail['result']['completion'] if detail and detail['result'] else None,
+                              can_cancel=r.status in ('queued','running')))
+        return reply(req,dict(items=items,next_cursor=items[-1]['task_id'] if len(items)==limit else None))
+    return authenticated(req,'joint_screen_list',task_handler=lookup,permission='joint.manage')
+
+
+def access_joint_screen(req,identifier,download=False):
+    def lookup(db,space,user):
+        try: data=joint_screens.read(db,space,user,identifier)
+        except (ValueError,OSError) as error:
+            return joint_error(req,error if isinstance(error,ValueError) else ValueError('JOINT_SOURCE_UNAVAILABLE'))
+        if download:
+            audit(db,req,'joint_screen_export',user,space)
+            return Response(strategy_versions.encoded(data),media_type='application/json',headers={'Content-Disposition':'attachment; filename="joint-screen.json"','Cache-Control':'no-store'})
+        return reply(req,data)
+    return authenticated(req,'joint_screen_read',task_handler=lookup,permission='joint.manage')
+
+
+@app.get('/api/v1/joint-screens/{task_id}')
+def read_joint_screen(req: Request,task_id: UUID):
+    return access_joint_screen(req,task_id)
+
+
+@app.get('/api/v1/joint-screens/{task_id}/export')
+def export_joint_screen(req: Request,task_id: UUID):
+    return access_joint_screen(req,task_id,True)
+
+
+@app.post('/api/v1/joint-screens/{task_id}/cancel')
+def cancel_joint_screen(req: Request,task_id: UUID,body: Cancel):
+    def save(db,space,user):
+        try: status=joint_screens.cancel(db,space,user,task_id,body.reason)
+        except ValueError as error: return joint_error(req,error)
+        audit(db,req,'joint_screen_cancelled',user,space)
+        return reply(req,dict(status=status),202 if status in ('cancel_requested','pending') else 200)
+    return authenticated(req,'joint_screen_cancel',task_handler=save,permission='joint.manage')
+
+
+@app.post('/api/v1/joint-screens/{task_id}/drafts')
+def create_joint_draft(req: Request,task_id: UUID,body: joint_screens.Draft,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        try: draft,created=joint_screens.draft(db,space,user,task_id,idempotency_key,body)
+        except (ValueError,OSError) as error:
+            return joint_error(req,error if isinstance(error,ValueError) else ValueError('JOINT_SOURCE_UNAVAILABLE'))
+        if created: audit(db,req,'joint_draft_created',user,space)
+        return reply(req,draft,201 if created else 200)
+    return authenticated(req,'joint_draft_create',task_handler=save,permission='joint.manage')
+
+
+@app.get('/api/v1/joint-drafts')
+def list_joint_drafts(req: Request,before:UUID | None=None,limit:int=Query(20,ge=1,le=50)):
+    def lookup(db,space,user):
+        rows=db.execute(text('SELECT id,parent_id,created_at FROM joint_drafts WHERE workspace_id=:space AND owner_id=:user AND (CAST(:before AS uuid) IS NULL OR id<:before) ORDER BY id DESC LIMIT :limit'),dict(space=space,user=user,before=before,limit=limit))
+        items=[]
+        for r in rows:
+            try: joint_screens.read_draft(db,space,user,r.id);valid=True
+            except (ValueError,OSError): valid=False
+            items.append(dict(id=str(r.id),parent_task_id=str(r.parent_id),created_at=r.created_at.isoformat(),executable=False,integrity_valid=valid))
+        return reply(req,dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None))
+    return authenticated(req,'joint_draft_list',task_handler=lookup,permission='joint.manage')
+
+
+@app.get('/api/v1/joint-drafts/{draft_id}')
+def read_joint_draft(req: Request,draft_id:UUID):
+    def lookup(db,space,user):
+        try: return reply(req,joint_screens.read_draft(db,space,user,draft_id))
+        except (ValueError,OSError) as error:
+            return joint_error(req,error if isinstance(error,ValueError) else ValueError('JOINT_SOURCE_UNAVAILABLE'))
+    return authenticated(req,'joint_draft_read',task_handler=lookup,permission='joint.manage')
+
+
+@app.get('/api/v1/joint-mappings/{mapping_id}')
+def read_joint_mapping(req: Request,mapping_id:UUID):
+    def lookup(db,space,user):
+        try: return reply(req,joint_screens.mapping(db,space,mapping_id))
+        except ValueError as error: return joint_error(req,error)
+    return authenticated(req,'joint_mapping_read',task_handler=lookup,permission='joint.manage')
+
+
+def paper_response(req,action,*,write=False,rules=False,download=False):
+    def handle(db,space,user):
+        try:
+            with db.begin_nested():
+                result,status=action(db,space,user)
+                if write or download: audit(db,req,'paper_write' if write else 'paper_export',user,space)
+        except ValueError as error:
+            code=str(error)
+            if not code.startswith(('PAPER_','IDEMPOTENCY_')): code='PAPER_INTEGRITY_FAILED'
+            status=404 if code.endswith('_MISSING') else 422 if code in ('PAPER_INSUFFICIENT_CASH','PAPER_INSUFFICIENT_SELLABLE','PAPER_END_OF_DATA','PAPER_ORDER_LIMIT','PAPER_ACCOUNT_LIMIT') else 409
+            return reply(req,status=status,code=code)
+        if download:
+            return Response(strategy_versions.encoded(result),media_type='application/json',headers={'Content-Disposition':'attachment; filename="paper-account.json"','Cache-Control':'no-store'})
+        return reply(req,result,status)
+    return authenticated(req,'paper',task_handler=handle,permission='paper.rules.manage' if rules else 'paper.manage')
+
+
+@app.get('/api/v1/paper-rules')
+def paper_rules(req:Request):
+    def query(db,s,u):
+        return dict(items=[paper.rule(db,s,i) for i in db.scalars(text('SELECT id FROM paper_rules WHERE workspace_id=:s ORDER BY created_at DESC,id LIMIT 50'),dict(s=s))]),200
+    return paper_response(req,query)
+
+
+@app.post('/api/v1/paper-rules')
+def paper_create_rule(req:Request,body:paper.Rule):
+    def save(db,s,u):
+        result,created=paper.create_rule(db,s,u,body)
+        return result,201 if created else 200
+    return paper_response(req,save,write=True,rules=True)
+
+
+@app.post('/api/v1/paper-accounts')
+def paper_create_account(req:Request,body:paper.Account,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=paper.create_account(db,s,u,idempotency_key,body)
+        return result,201 if created else 200
+    return paper_response(req,save,write=True)
+
+
+@app.get('/api/v1/paper-accounts')
+def paper_accounts(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id,name FROM paper_accounts WHERE workspace_id=:s AND owner_id=:u AND (CAST(:before AS uuid) IS NULL OR id<:before) ORDER BY id DESC LIMIT :limit'),dict(s=s,u=u,before=before,limit=limit)):
+            try: paper.read(db,s,u,row.id);valid=True
+            except ValueError: valid=False
+            items.append(dict(id=str(row.id),name=row.name,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return paper_response(req,query)
+
+
+@app.get('/api/v1/paper-accounts/{account_id}')
+def paper_account(req:Request,account_id:UUID):
+    return paper_response(req,lambda db,s,u:(paper.read(db,s,u,account_id),200))
+
+
+@app.get('/api/v1/paper-accounts/{account_id}/ledger')
+def paper_ledger(req:Request,account_id:UUID,before:int|None=Query(None,ge=1,le=2147483647),limit:int=Query(50,ge=1,le=100)):
+    return paper_response(req,lambda db,s,u:(paper.history(db,s,u,account_id,before,limit),200))
+
+
+@app.get('/api/v1/paper-accounts/{account_id}/export')
+def paper_export(req:Request,account_id:UUID):
+    def query(db,s,u):
+        report=paper.read(db,s,u,account_id)
+        entries=db.execute(text('SELECT payload,sha256 FROM paper_ledger WHERE account_id=:id ORDER BY seq'),dict(id=account_id))
+        report['ledger']=[dict(payload=r.payload,sha256=r.sha256) for r in entries]
+        report['fills']=[dict(payload=r.payload,sha256=r.sha256) for r in db.execute(text('SELECT payload,sha256 FROM paper_fills WHERE account_id=:id ORDER BY session,id'),dict(id=account_id))]
+        report['all_orders']=[dict(id=str(o.id),client_order_id=str(o.client_order_id),sequence=o.sequence,input_hash=o.input_hash,request=o.request,status=o.status,filled=o.filled,
+                                  submitted_session=o.submitted_session,reserved_cash=paper.amount(o.reserved_cash)) for o in paper.orders(db,account_id)]
+        account=paper.get(db,s,u,account_id)
+        report['visible_history']=[b for b in account.snapshot['bars'] if b['date']<=report['as_of']]
+        return report,200
+    return paper_response(req,query,download=True)
+
+
+@app.post('/api/v1/paper-accounts/{account_id}/orders')
+def paper_order(req:Request,account_id:UUID,body:paper.Order,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        identifier,created=paper.submit_order(db,s,u,account_id,idempotency_key,body)
+        return dict(order_id=identifier,account=paper.read(db,s,u,account_id)),201 if created else 200
+    return paper_response(req,save,write=True)
+
+
+@app.get('/api/v1/paper-accounts/{account_id}/orders')
+def paper_order_history(req:Request,account_id:UUID,before:int|None=Query(None,ge=1,le=9223372036854775807),limit:int=Query(50,ge=1,le=100)):
+    def query(db,s,u):
+        paper.read(db,s,u,account_id)
+        rows=db.execute(text('SELECT * FROM paper_orders WHERE account_id=:a AND (CAST(:before AS bigint) IS NULL OR sequence<:before) ORDER BY sequence DESC LIMIT :limit'),dict(a=account_id,before=before,limit=limit)).all()
+        items=[dict(id=str(o.id),sequence=o.sequence,instrument=o.instrument,side=o.side,quantity=o.quantity,filled=o.filled,
+                    limit_price=paper.amount(o.limit_price),tif=o.tif,status=o.status,reserved_cash=paper.amount(o.reserved_cash)) for o in rows]
+        return dict(items=items,next_cursor=rows[-1].sequence if len(rows)==limit else None),200
+    return paper_response(req,query)
+
+
+class PaperCancel(BaseModel,extra='forbid'):
+    pass
+
+
+@app.post('/api/v1/paper-accounts/{account_id}/orders/{order_id}/cancel')
+def paper_cancel(req:Request,account_id:UUID,order_id:UUID,body:PaperCancel):
+    def save(db,s,u):
+        paper.cancel_order(db,s,u,account_id,order_id)
+        return paper.read(db,s,u,account_id),200
+    return paper_response(req,save,write=True)
+
+
+@app.post('/api/v1/paper-accounts/{account_id}/steps')
+def paper_step(req:Request,account_id:UUID,body:paper.Step,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=paper.submit_step(db,s,u,account_id,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return paper_response(req,save,write=True)
+
+
+def portfolio_response(req,action,write=False,download=False):
+    def handle(db,s,u):
+        try:
+            with db.begin_nested():
+                result,status=action(db,s,u)
+                if write or download: audit(db,req,'portfolio_write' if write else 'portfolio_export',u,s)
+        except (ValueError,OSError) as error:
+            code=str(error)
+            if not code.startswith(('PORTFOLIO_','PAPER_','JOINT_','IDEMPOTENCY_')): code='PORTFOLIO_INTEGRITY'
+            status=404 if code.endswith('_MISSING') or code=='PORTFOLIO_MISSING' else 422 if code in ('PORTFOLIO_WEIGHT_LIMIT','PORTFOLIO_LIMIT','PORTFOLIO_VERSION_LIMIT','PORTFOLIO_SOURCE_SELECTION_INVALID','PORTFOLIO_CROSS_DATASET_ACK_REQUIRED') else 409
+            return reply(req,status=status,code=code)
+        if download: return Response(strategy_versions.encoded(result),media_type='application/json',headers={'Content-Disposition':'attachment; filename="rebalance-plan.json"','Cache-Control':'no-store'})
+        return reply(req,result,status)
+    return authenticated(req,'portfolios',task_handler=handle,permission='portfolios.manage')
+
+
+@app.post('/api/v1/portfolios')
+def create_portfolio(req:Request,body:portfolios.Portfolio,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=portfolios.create(db,s,u,idempotency_key,body)
+        return result,201 if created else 200
+    return portfolio_response(req,save,write=True)
+
+
+@app.get('/api/v1/portfolios')
+def list_portfolios(req:Request):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id,name,account_id FROM portfolios WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC,id LIMIT 20'),dict(s=s,u=u)):
+            try: portfolios.describe(db,s,u,row.id);valid=True
+            except (ValueError,OSError): valid=False
+            items.append(dict(id=str(row.id),name=row.name,account_id=str(row.account_id),integrity_valid=valid))
+        return dict(items=items),200
+    return portfolio_response(req,query)
+
+
+@app.get('/api/v1/portfolios/{portfolio_id}')
+def read_portfolio(req:Request,portfolio_id:UUID):
+    return portfolio_response(req,lambda db,s,u:(portfolios.describe(db,s,u,portfolio_id),200))
+
+
+@app.post('/api/v1/portfolios/{portfolio_id}/targets')
+def create_portfolio_target(req:Request,portfolio_id:UUID,body:portfolios.Target,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=portfolios.create_target(db,s,u,portfolio_id,idempotency_key,body)
+        return result,201 if created else 200
+    return portfolio_response(req,save,write=True)
+
+
+@app.get('/api/v1/portfolios/{portfolio_id}/targets')
+def list_portfolio_targets(req:Request,portfolio_id:UUID):
+    def query(db,s,u):
+        portfolios.get(db,s,u,portfolio_id)
+        items=[]
+        for row in db.execute(text('SELECT id,ordinal FROM portfolio_targets WHERE portfolio_id=:id ORDER BY ordinal DESC LIMIT 50'),dict(id=portfolio_id)):
+            try: v=portfolios.target(db,s,u,row.id);valid=True
+            except (ValueError,OSError): v=None;valid=False
+            items.append(dict(id=str(row.id),ordinal=row.ordinal,integrity_valid=valid,version=v))
+        return dict(items=items),200
+    return portfolio_response(req,query)
+
+
+@app.get('/api/v1/portfolio-targets/{target_id}')
+def read_portfolio_target(req:Request,target_id:UUID):
+    return portfolio_response(req,lambda db,s,u:(portfolios.target(db,s,u,target_id),200))
+
+
+@app.post('/api/v1/portfolios/{portfolio_id}/plans')
+def create_rebalance_plan(req:Request,portfolio_id:UUID,body:portfolios.Proposal,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=portfolios.create_plan(db,s,u,portfolio_id,idempotency_key,body)
+        return result,201 if created else 200
+    return portfolio_response(req,save,write=True)
+
+
+@app.get('/api/v1/portfolios/{portfolio_id}/plans')
+def list_rebalance_plans(req:Request,portfolio_id:UUID,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    def query(db,s,u):
+        portfolios.get(db,s,u,portfolio_id);items=[]
+        rows=db.execute(text('SELECT id FROM rebalance_plans WHERE portfolio_id=:p AND (CAST(:before AS uuid) IS NULL OR id<:before) ORDER BY id DESC LIMIT :limit'),dict(p=portfolio_id,before=before,limit=limit))
+        for row in rows:
+            try: v=portfolios.read_plan(db,s,u,row.id);valid=True
+            except (ValueError,OSError): v=None;valid=False
+            items.append(dict(id=str(row.id),status=v['status'] if v else 'invalid',integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return portfolio_response(req,query)
+
+
+@app.get('/api/v1/rebalance-plans/{plan_id}')
+def read_rebalance_plan(req:Request,plan_id:UUID):
+    return portfolio_response(req,lambda db,s,u:(portfolios.read_plan(db,s,u,plan_id),200))
+
+
+@app.get('/api/v1/rebalance-plans/{plan_id}/export')
+def export_rebalance_plan(req:Request,plan_id:UUID):
+    return portfolio_response(req,lambda db,s,u:(portfolios.read_plan(db,s,u,plan_id),200),download=True)
+
+
+@app.post('/api/v1/rebalance-plans/{plan_id}/confirm')
+def confirm_rebalance_plan(req:Request,plan_id:UUID,body:portfolios.Confirmation,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=portfolios.confirm(db,s,u,plan_id,idempotency_key,body)
+        return result,201 if created else 200
+    return portfolio_response(req,save,write=True)
+
+
+def m4c_response(req,action,write=False,news=False,download=False):
+    def handle(db,s,u):
+        try:
+            with db.begin_nested():
+                result,status=action(db,s,u)
+                if write or download: audit(db,req,'news_alert_write' if write else 'news_alert_export',u,s)
+        except (ValueError,OSError) as error:
+            code=str(error)
+            if not code.startswith(('NEWS_','ALERT_','NOTIFICATION_','PAPER_','IDEMPOTENCY_')): code='M4C_INTEGRITY_FAILED'
+            status=404 if code.endswith('_MISSING') else 422 if code in ('NEWS_AS_OF_INVALID','ALERT_RULE_LIMIT','ALERT_VERSION_LIMIT','ALERT_ACCOUNT_MISMATCH') else 409
+            return reply(req,status=status,code=code)
+        if download: return Response(strategy_versions.encoded(result),media_type='application/json',headers={'Content-Disposition':'attachment; filename="news-alert-evidence.json"','Cache-Control':'no-store'})
+        return reply(req,result,status)
+    return authenticated(req,'news_alerts',task_handler=handle,permission='news.manage' if news else 'alerts.manage')
+
+
+@app.post('/api/v1/news-imports')
+def import_synthetic_news(req:Request,body:news_alerts.Import,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.submit_import(db,s,u,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True,True)
+
+
+@app.get('/api/v1/news')
+def list_news(req:Request,as_of:datetime|None=None,instrument:Literal['SYNTH_0','SYNTH_1','SYNTH_2','SYNTH_3']|None=None,
+              label:Literal['positive','negative','mixed','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    return m4c_response(req,lambda db,s,u:(news_alerts.news(db,s,u,as_of,instrument,label,before,limit),200),news=True)
+
+
+@app.get('/api/v1/news/topics')
+def list_news_topics(req: Request, as_of: datetime | None = None):
+    return m4c_response(req, lambda db, space, user: (
+        news_alerts.topics(db, space, user, as_of), 200), news=True)
+
+
+@app.get('/api/v1/news/{item_id}')
+def read_news(req:Request,item_id:UUID,as_of:datetime|None=None):
+    return m4c_response(req,lambda db,s,u:(news_alerts.item(db,s,u,item_id,as_of),200),news=True)
+
+
+@app.get('/api/v1/news/{item_id}/export')
+def export_news(req:Request,item_id:UUID,as_of:datetime|None=None):
+    return m4c_response(req,lambda db,s,u:(news_alerts.item(db,s,u,item_id,as_of),200),news=True,download=True)
+
+
+@app.post('/api/v1/alert-rules')
+def create_alert_rule(req:Request,body:news_alerts.NewRule,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=news_alerts.create_rule(db,s,u,idempotency_key,body)
+        return result,201 if created else 200
+    return m4c_response(req,save,True)
+
+
+@app.get('/api/v1/alert-rules')
+def list_alert_rules(req:Request):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id,name FROM alert_rules WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC,id LIMIT 20'),dict(s=s,u=u)):
+            try: value=news_alerts.describe_rule(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),name=row.name,rule=value,integrity_valid=valid))
+        return dict(items=items),200
+    return m4c_response(req,query)
+
+
+@app.get('/api/v1/alert-rules/{rule_id}')
+def read_alert_rule(req:Request,rule_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.describe_rule(db,s,u,rule_id),200))
+
+
+@app.post('/api/v1/alert-rules/{rule_id}/versions')
+def create_alert_version(req:Request,rule_id:UUID,body:news_alerts.Version,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=news_alerts.create_version(db,s,u,rule_id,idempotency_key,body)
+        return result,201 if created else 200
+    return m4c_response(req,save,True)
+
+
+@app.put('/api/v1/alert-rules/{rule_id}/control')
+def control_alert_rule(req:Request,rule_id:UUID,body:news_alerts.Control):
+    return m4c_response(req,lambda db,s,u:(news_alerts.control(db,s,u,rule_id,body),200),True)
+
+
+@app.post('/api/v1/alert-evaluations')
+def create_alert_evaluation(req:Request,body:news_alerts.Evaluation,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.submit_evaluation(db,s,u,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True)
+
+
+@app.get('/api/v1/alert-evaluations')
+def list_alert_evaluations(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT t.id,t.status FROM tasks t JOIN alert_evaluations e ON e.task_id=t.id WHERE t.workspace_id=:s AND t.owner_id=:u AND (CAST(:b AS uuid) IS NULL OR t.id<:b) ORDER BY t.id DESC LIMIT :limit'),dict(s=s,u=u,b=before,limit=limit)):
+            try: news_alerts.read_evaluation(db,s,u,row.id);valid=True
+            except (ValueError,OSError): valid=False
+            items.append(dict(task_id=str(row.id),status=row.status,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['task_id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+
+@app.get('/api/v1/alert-evaluations/{task_id}')
+def read_alert_evaluation(req:Request,task_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_evaluation(db,s,u,task_id),200))
+
+
+@app.get('/api/v1/alert-evaluations/{task_id}/export')
+def export_alert_evaluation(req:Request,task_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_evaluation(db,s,u,task_id),200),download=True)
+
+
+@app.get('/api/v1/alerts')
+def list_alerts(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50),unacknowledged:bool=False):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id FROM alerts WHERE workspace_id=:s AND owner_id=:u AND (NOT :unread OR acknowledged_at IS NULL) AND (CAST(:b AS uuid) IS NULL OR id<:b) ORDER BY id DESC LIMIT :limit'),dict(s=s,u=u,unread=unacknowledged,b=before,limit=limit)):
+            try: value=news_alerts.read_alert(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),alert=value,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+
+@app.get('/api/v1/alerts/{alert_id}')
+def read_alert(req:Request,alert_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_alert(db,s,u,alert_id),200))
+
+
+class M4CEmpty(BaseModel,extra='forbid'):
+    pass
+
+
+@app.post('/api/v1/alerts/{alert_id}/acknowledge')
+def acknowledge_alert(req:Request,alert_id:UUID,body:M4CEmpty):
+    return m4c_response(req,lambda db,s,u:(news_alerts.acknowledge(db,s,u,alert_id),200),True)
+
+
+@app.post('/api/v1/notification-deliveries/{delivery_id}/retry')
+def retry_notification(req:Request,delivery_id:UUID,body:news_alerts.Retry,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.retry_delivery(db,s,u,delivery_id,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True)
+
+
+@app.get('/api/v1/notifications')
+def list_notifications(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50),unread:bool=False):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id FROM notifications WHERE workspace_id=:s AND owner_id=:u AND (NOT :unread OR read_at IS NULL) AND (CAST(:b AS uuid) IS NULL OR id<:b) ORDER BY id DESC LIMIT :limit'),dict(s=s,u=u,unread=unread,b=before,limit=limit)):
+            try: value=news_alerts.read_notification(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),notification=value,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+
+@app.get('/api/v1/notifications/{notification_id}')
+def read_notification(req:Request,notification_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_notification(db,s,u,notification_id),200))
+
+
+@app.post('/api/v1/notifications/{notification_id}/read')
+def mark_notification_read(req:Request,notification_id:UUID,body:M4CEmpty):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_notification(db,s,u,notification_id,True),200),True)

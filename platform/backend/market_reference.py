@@ -21,7 +21,7 @@ def _extend_zhitu_window(db, values):
     if not matches:
         return None
     row = matches[0]
-    if (len(matches) != 1 or row.status != "unknown" or row.exchange != values["exchange"]
+    if (len(matches) != 1 or row.status != values["status"] or row.exchange != values["exchange"]
             or row.local_symbol != values["symbol"]):
         raise ValueError("Ambiguous sample identity")
     params = dict(space=values["space"], instrument=row.instrument_id, alias=row.alias_id,
@@ -49,7 +49,7 @@ def register(db, space, exchange, symbol, provider, code, start, end, status):
     """), values)
     if existing:
         return existing
-    if (provider, code, exchange, symbol, status) == ("zhitu", "000001.SZ", "XSHE", "000001", "unknown"):
+    if provider == "zhitu" or (provider, code) == ("fixture", "SYNTH_01"):
         alias = _extend_zhitu_window(db, values)
         if alias is not None:
             return alias
@@ -134,10 +134,16 @@ def bind(db, row, manifest, data):
         sessions = [session("2024-01-01","holiday"), session("2024-01-02","regular",regular),
                     session("2024-01-03","half_day",regular[:1]), session("2024-01-04","regular",regular),
                     session("2024-01-05","temporary_closure")]
-        if days != [s["trade_date"] for s in sessions if s["segments"]]:
+        if manifest['provenance']['version']=='fixture-v2':
+            sessions=[session(day,'observed') for day in days]
+        if manifest['provenance']['version']=='fixture-v1' and days != [s["trade_date"] for s in sessions if s["segments"]]:
             raise ValueError("Fixture coverage mismatch")
     else:
-        exchange, symbol, code, status = "XSHE", "000001", manifest["provenance"]["capture"]["provider_code"], "unknown"
+        from snapshots import zhitu_identity
+
+        code = manifest["provenance"]["capture"]["provider_code"]
+        _, exchange, symbol = zhitu_identity(code)
+        status = "unknown"
         sessions = [session(day, "observed") for day in days]
     alias = register(db, row.workspace_id, exchange, symbol, row.source_id, code,
                      date.fromisoformat(days[0]), date.fromisoformat(days[-1]), status)

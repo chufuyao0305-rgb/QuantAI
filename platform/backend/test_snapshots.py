@@ -1,4 +1,5 @@
 from hashlib import sha256
+import os
 from uuid import uuid4
 
 import pytest
@@ -335,7 +336,9 @@ def test_manual_online_sync_contract(client,monkeypatch,tmp_path):
                    for i in range(3)]
         return records, snapshots.digest(snapshots.encode(records))
     original=zhitu_online.prepare
-    monkeypatch.setattr(zhitu_online,'prepare',lambda start,end,reserve:original(start,end,reserve,fetch))
+    def fake_prepare(start,end,reserve,existing=None):
+        return original(start,end,reserve,fetch,existing)
+    monkeypatch.setattr(zhitu_online,'prepare',fake_prepare)
     key=str(uuid4())
     response=client.post('/api/v1/data-syncs/online',json=dict(end_date=end.isoformat()),headers={'Idempotency-Key':key})
     assert response.status_code==202
@@ -360,9 +363,76 @@ def test_manual_online_sync_contract(client,monkeypatch,tmp_path):
     assert newest['current'] and previous['id'] == first['id'] and not previous['current']
     assert newest['alias_id'] == first['alias_id'] and newest['instrument_id'] == first['instrument_id']
     assert newest['calendar_version_id'] != first['calendar_version_id']
+    assert newest['manifest']['rows'] == 4
+    assert newest['manifest']['provenance']['capture']['merged'] is True
+    assert newest['manifest']['provenance']['capture']['base_sha256'] == first['manifest']['sha256']
     url = f"/api/v1/instruments/{first['instrument_id']}/bars"
     assert client.get(url, params={'snapshot_id': first['id']}).json()['data']['items'][-1]['trade_date'] == end.isoformat()
     assert client.get(url).json()['data']['snapshot_id'] == newest['id']
+
+
+def test_online_merge_failure_preserves_head(client, monkeypatch, tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    import zhitu_online
+    monkeypatch.setattr(snapshots, 'ROOT', tmp_path)
+    space, _ = sign_in(client)
+    monkeypatch.setenv('QUANTAI_ZHITU_WORKSPACE', space)
+    monkeypatch.setenv('ZHITU_API_TOKEN', 'offline-test-token')
+    end = datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=1)
+    state = {'corrupt': False}
+
+    def fetch(basis, start, end, token):
+        rows = [dict(t=(end - timedelta(days=i)).isoformat(), sf=0, o=10, h=11, l=9, c=10, pc=10, v=100, a=1000)
+                for i in range(3)]
+        if state['corrupt'] and basis == 'br':
+            rows[0]['v'] = 99
+        return rows, snapshots.digest(snapshots.encode(rows))
+
+    original = zhitu_online.prepare
+    def fake_prepare(start, end, reserve, existing=None):
+        return original(start, end, reserve, fetch, existing)
+    monkeypatch.setattr(zhitu_online, 'prepare', fake_prepare)
+
+    first = client.post('/api/v1/data-syncs/online', json=dict(end_date=end.isoformat()),
+                        headers={'Idempotency-Key': str(uuid4())})
+    worker.execute.run(first.json()['data']['task_id'], 1)
+    head_before = client.get('/api/v1/snapshots').json()['data']['items'][0]
+    assert head_before['manifest']['rows'] == 3
+
+    state['corrupt'] = True
+    second = client.post('/api/v1/data-syncs/online', json=dict(end_date=(end - timedelta(days=1)).isoformat()),
+                         headers={'Idempotency-Key': str(uuid4())})
+    worker.execute.run(second.json()['data']['task_id'], 1)
+    task = client.get('/api/v1/tasks/' + second.json()['data']['task_id']).json()['data']
+    assert task['status'] == 'failed' and 'ONLINE' in (task['error_code'] or '')
+    head_after = client.get('/api/v1/snapshots').json()['data']['items'][0]
+    assert head_after['id'] == head_before['id']
+    assert head_after['version'] == head_before['version']
+
+
+def test_online_sync_start_date_validation(client, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    space, _ = sign_in(client)
+    monkeypatch.setenv('QUANTAI_ZHITU_WORKSPACE', space)
+    today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    end = today - timedelta(days=1)
+
+    def post(**body):
+        return client.post('/api/v1/data-syncs/online', json=body,
+                           headers={'Idempotency-Key': str(uuid4())})
+
+    assert post(end_date=end.isoformat(),
+                start_date=(end - timedelta(days=5)).isoformat()).status_code == 202
+    assert post(end_date=end.isoformat(),
+                start_date=(end + timedelta(days=1)).isoformat()).status_code == 422
+    assert post(end_date=end.isoformat(),
+                start_date=(end - timedelta(days=20)).isoformat()).status_code == 422
+    assert post(end_date=(today + timedelta(days=1)).isoformat()).status_code == 422
+    assert post(provider_code='600519.SZ', start_date='2025-01-01', end_date='2025-12-31').status_code == 422
+    assert post(provider_code='600519.SH', end_date='2025-12-31').status_code == 422
+    assert post(provider_code='600519.SH', start_date='2024-12-30', end_date='2025-12-31').status_code == 422
 
 
 def test_online_alignment_and_no_network(monkeypatch):
@@ -378,12 +448,60 @@ def test_online_alignment_and_no_network(monkeypatch):
     assert calls==['n','br']
 
 
-@pytest.mark.skipif(__import__('os').environ.get('QUANTAI_ONLINE_PROBE')!='1',reason='Explicit live probe only')
+@pytest.mark.skipif(os.environ.get('QUANTAI_ZHITU_YEAR_CHECK') != '1',
+                    reason='Explicit live yearly sync only')
+def test_live_zhitu_yearly_history(client, monkeypatch, tmp_path):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'experiments' / 'm0'))
+    from zhitu_probe import load_token
+
+    monkeypatch.setenv('ZHITU_API_TOKEN', load_token())
+    monkeypatch.setenv('QUANTAI_ONLINE_CAPTURE_ROOT', str(tmp_path / 'captures'))
+    monkeypatch.setattr(snapshots, 'ROOT', tmp_path / 'artifacts')
+    space, _ = sign_in(client)
+    monkeypatch.setenv('QUANTAI_ZHITU_WORKSPACE', space)
+    url = '/api/v1/data-syncs/online'
+    codes = ('000001.SZ', '600519.SH')
+    period = dict(start_date='2025-01-01', end_date='2025-12-31')
+    for code in codes:
+        headers = {'Idempotency-Key': str(uuid4())}
+        payload = dict(**period, provider_code=code)
+        response = client.post(url, json=payload, headers=headers)
+        assert response.status_code == 202
+        task = response.json()['data']['task_id']
+        assert client.post(url, json=payload, headers=headers).json()['data']['task_id'] == task
+        other_code = codes[1] if code == codes[0] else codes[0]
+        assert client.post(url, json=dict(**period, provider_code=other_code), headers=headers).status_code == 409
+        worker.execute.run(task, 1)
+        state = client.get('/api/v1/tasks/' + task).json()['data']
+        assert state['status'] == 'succeeded', state.get('error_code') or state.get('error')
+        with engine.connect() as db:
+            assert db.scalar(text('SELECT requests_used FROM online_syncs WHERE task_id=:id'), dict(id=task)) == 2
+
+    items = client.get('/api/v1/snapshots').json()['data']['items']
+    assert {item['manifest']['provenance']['capture']['provider_code'] for item in items if item['current']} == set(codes)
+    for item in items:
+        manifest = item['manifest']
+        code = manifest['provenance']['capture']['provider_code']
+        instrument, _, _ = snapshots.zhitu_identity(code)
+        assert manifest['instrument'] == instrument
+        path = '/api/v1/instruments/' + item['instrument_id'] + '/bars'
+        for basis in ('raw', 'br'):
+            response = client.get(path, params=dict(price_basis=basis))
+            assert response.status_code == 200
+            bars = response.json()['data']['items']
+            dates = [bar['trade_date'] for bar in bars]
+            assert len(dates) == 243
+            assert dates == sorted(set(dates))
+            assert (dates[0], dates[-1]) == ('2025-01-02', '2025-12-31')
+        print(f'{code}: {manifest["rows"]} daily bars from {manifest["start_date"]} to {manifest["end_date"]} (raw, br)')
+
+
+@pytest.mark.skipif(os.environ.get('QUANTAI_ONLINE_PROBE')!='1',reason='Explicit live probe only')
 def test_live_online_probe(client,monkeypatch,tmp_path):
     from datetime import datetime,timedelta
     from zoneinfo import ZoneInfo
     from pathlib import Path
-    import os
     # Credentials remain in process memory; never enter assertion output.
     if not os.environ.get('ZHITU_API_TOKEN'):
         for line in (Path(__file__).resolve().parents[1]/'.env.local').read_text(encoding='utf-8-sig').splitlines():
@@ -402,6 +520,15 @@ def test_live_online_probe(client,monkeypatch,tmp_path):
     item=client.get('/api/v1/snapshots').json()['data']['items'][0]
     bars=client.get('/api/v1/instruments/'+item['instrument_id']+'/bars')
     assert bars.status_code==200 and 1<=len(bars.json()['data']['items'])<=8
+    if os.environ.get('QUANTAI_DEEPSEEK_PROBE') == '1':
+        history = bars.json()['data']
+        result = client.post('/api/v1/deepseek-evidence', json=dict(
+            instrument_id=item['instrument_id'], snapshot_id=history['snapshot_id'], price_basis='raw',
+            start=history['items'][0]['trade_date'], end=history['items'][-1]['trade_date']))
+        assert result.status_code == 200, result.json().get('error')
+        report = result.json()['data']
+        assert report['evidence']['snapshot_id'] == history['snapshot_id']
+        assert report['analysis'] and report['usage']['total_tokens'] > 0
 
 
 def test_online_provider_ignores_limit_trim_to_eight(monkeypatch):

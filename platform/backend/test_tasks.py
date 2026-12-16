@@ -1,3 +1,4 @@
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 import os
 import json
@@ -7,6 +8,7 @@ import time
 from uuid import uuid4
 
 from sqlalchemy import text
+import pytest
 
 import tasks
 import worker
@@ -40,6 +42,55 @@ def test_idempotency_and_scope(client):
     with engine.begin() as db:
         token = tasks.claim(db, task["task_id"], 1, "unit")
         assert tasks.finish(db, task["task_id"], 1, token)  # failure path
+
+
+def test_daily_schedule_dispatches_once_and_remains_private(client):
+    from task_schedules import dispatch_due
+
+    space, other = sign_in(client)
+    schedule = "/api/v1/task-schedules"
+    assert client.put(schedule + "/7", json={"enabled": True, "utc_minute": 553, "iso_weekday": 3}).status_code == 200
+    with engine.begin() as db:
+        db.execute(text("""
+            UPDATE login_summary_schedules SET next_run_at=now()-interval '2 days'
+            WHERE workspace_id=:space
+        """), dict(space=space))
+        dispatch_due(db)
+        dispatch_due(db)
+        assert db.scalar(text("""
+            SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+            WHERE t.workspace_id=:space AND t.operation='login_summary' AND t.days=7
+        """), dict(space=space)) == 1
+    summary = next(row for row in client.get(schedule).json()["data"]["items"] if row["days"] == 7)
+    assert summary["last_run_at"] and summary["next_run_at"] > summary["last_run_at"]
+    assert summary["utc_minute"] == 553 and summary["next_run_at"][11:16] == "09:13"
+    assert summary["iso_weekday"] == 3 and datetime.fromisoformat(summary["next_run_at"]).isoweekday() == 3
+    client.post("/api/v1/auth/workspace", json={"workspace_id": other})
+    assert client.get(schedule).status_code == 403
+    assert client.put(schedule + "/7", json={"enabled": False}).status_code == 403
+
+
+def test_fixture_schedule_respects_disabled_source_and_submits_once(client):
+    from task_schedules import dispatch_due
+
+    space, _ = sign_in(client)
+    assert client.put("/api/v1/task-schedules/0", json={"enabled": True}).status_code == 200
+    with engine.begin() as db:
+        params = dict(space=space)
+        db.execute(text("""INSERT INTO source_settings (workspace_id, source_id, enabled, version)
+                           VALUES (:space, 'fixture', false, 1)"""), params)
+        due = text("UPDATE login_summary_schedules SET next_run_at=now()-interval '1 minute' "
+                   "WHERE workspace_id=:space AND days=0")
+        count = text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+                        WHERE t.workspace_id=:space AND t.operation='data_sync' AND t.source_id='fixture'""")
+        db.execute(due, params)
+        dispatch_due(db)
+        assert db.scalar(count, params) == 0
+        db.execute(text("UPDATE source_settings SET enabled=true WHERE workspace_id=:space"), params)
+        db.execute(due, params)
+        dispatch_due(db)
+        dispatch_due(db)
+        assert db.scalar(count, params) == 1
 
 
 def expire(db, task):
@@ -84,7 +135,21 @@ def wait_for(task, status):
     raise AssertionError("Task did not reach " + status)
 
 
-def test_outbox_crash_recovery(client):
+@pytest.fixture
+def isolated_dispatch():
+    # dispatch intentionally selects globally. Keep earlier tests' outbox rows
+    # locked so SKIP LOCKED selects only work created inside this test.
+    # Rollback releases the locks without deleting or rescheduling other work.
+    with engine.connect() as db:
+        transaction = db.begin()
+        try:
+            db.execute(text("SELECT id FROM outbox FOR UPDATE")).all()
+            yield
+        finally:
+            transaction.rollback()
+
+
+def test_outbox_crash_recovery(client, isolated_dispatch):
     task = new_task(client)
     params = dict(id=task)
     def offline(*args):
@@ -195,7 +260,7 @@ def test_batch_partial_and_terminal_protection(client):
     assert replay["items"][0]["batch_counts"] == dict(total=3, succeeded=1, failed=1, cancelled=1)
 
 
-def test_worker_stops_blocked_query(client):
+def test_worker_stops_blocked_query(client, isolated_dispatch):
     task = new_task(client)
     with engine.begin() as lock:
         lock.execute(text("LOCK TABLE audit_events IN ACCESS EXCLUSIVE MODE"))
@@ -239,3 +304,85 @@ def test_cancel_commit_race(client):
         assert outcome == "cancel_requested" and not success.result()
         assert data["status"] == "cancelled" and data["result"] is None
     assert sum(e["type"] in ("succeeded", "cancelled") for e in data["events"]) == 1
+
+
+def test_manual_summary_retry(client):
+    task = new_task(client)
+    with engine.begin() as db:
+        token = tasks.claim(db,task,1,'retry-test')
+        tasks.finish(db,task,1,token)
+    before = client.get('/api/v1/tasks/'+task).json()['data']
+    assert before['can_retry']
+    url = '/api/v1/tasks/'+task+'/retries'
+    response = client.post(url,json=dict(expected_attempt=1))
+    assert response.status_code == 202
+    after = response.json()['data']
+    assert after['attempt'] == 2 and after['status'] == 'queued'
+    assert after['input_hash'] == before['input_hash']
+    assert client.post(url,json=dict(expected_attempt=1)).status_code == 409
+    with engine.begin() as db:
+        assert not tasks.finish(db,task,1,token,dict(logins=0,accounts=0))
+    worker.execute.run(task,2)
+    result = client.get('/api/v1/tasks/'+task).json()['data']
+    assert result['status'] == 'succeeded' and not result['can_retry']
+    assert client.post(url,json=dict(expected_attempt=2)).status_code == 409
+    assert client.post('/api/v1/tasks/'+str(uuid4())+'/retries',json=dict(expected_attempt=1)).status_code == 404
+
+
+def test_task_list_filters(client):
+    task = new_task(client)
+    space = client.get('/api/v1/auth/me').json()['data']['workspace_id']
+    with engine.begin() as db:
+        owner = db.scalar(text('SELECT owner_id FROM tasks WHERE id=:id'),dict(id=task))
+        sync, _ = tasks.submit(db,space,owner,uuid4(),None,source='fixture')
+        token = tasks.claim(db,task,1,'filter-test')
+        tasks.finish(db,task,1,token)
+    def ids(query):
+        response = client.get('/api/v1/tasks?'+query)
+        assert response.status_code == 200
+        return {row['task_id'] for row in response.json()['data']['items']}
+    assert ids('status=failed') == {task}
+    assert ids('operation=data_sync') == {str(sync)}
+    assert ids('operation=login_summary&status=queued') == set()
+    assert ids('operation=login_summary&status=failed') == {task}
+    assert ids('') == {task,str(sync)}
+    for query in ('status=unknown','operation=unknown','status='):
+        assert client.get('/api/v1/tasks?'+query).status_code == 422
+
+
+def test_task_history_cursor(client):
+    first = new_task(client)
+    with engine.begin() as db:
+        row = db.execute(text('SELECT workspace_id,owner_id FROM tasks WHERE id=:id'),dict(id=first)).one()
+        for _ in range(24):
+            tasks.submit(db,row.workspace_id,row.owner_id,uuid4(),7)
+        db.execute(text("UPDATE tasks SET created_at='2026-01-01T00:00:00Z' WHERE workspace_id=:space"),dict(space=row.workspace_id))
+    page = client.get('/api/v1/tasks?status=queued').json()['data']
+    assert len(page['items']) == 20 and page['next_cursor']
+    from urllib.parse import urlencode
+    second = client.get('/api/v1/tasks?'+urlencode(dict(status='queued',cursor=page['next_cursor']))).json()['data']
+    assert len(second['items']) == 5 and second['next_cursor'] is None
+    assert not {r['task_id'] for r in page['items']} & {r['task_id'] for r in second['items']}
+    for cursor in ('bad', '', '2026-01-01|'+str(uuid4())):
+        assert client.get('/api/v1/tasks?'+urlencode(dict(cursor=cursor))).status_code == 422
+
+
+def test_manual_retry_guards(client):
+    task = new_task(client)
+    space = client.get('/api/v1/auth/me').json()['data']['workspace_id']
+    with engine.begin() as db:
+        owner = db.scalar(text('SELECT owner_id FROM tasks WHERE id=:id'),dict(id=task))
+        for attempt in range(1,4):
+            token = tasks.claim(db,task,attempt,'guard')
+            tasks.finish(db,task,attempt,token)
+            if attempt < 3:
+                assert tasks.retry(db,space,owner,task,attempt) == 'queued'
+        assert tasks.retry(db,space,owner,task,3) == 'TASK_RETRY_UNAVAILABLE'
+        sync, _ = tasks.submit(db,space,owner,uuid4(),None,source='fixture')
+        token = tasks.claim(db,sync,1,'guard')
+        tasks.finish(db,sync,1,token)
+        assert tasks.retry(db,space,owner,sync,1) == 'TASK_RETRY_UNAVAILABLE'
+        assert tasks.retry(db,uuid4(),owner,task,3) == 'missing'
+        assert tasks.retry(db,space,uuid4(),task,3) == 'missing'
+    assert client.get('/api/v1/tasks/'+task).json()['data']['can_retry'] is False
+    assert client.post('/api/v1/tasks/'+str(sync)+'/retries',json=dict(expected_attempt=1)).status_code == 409

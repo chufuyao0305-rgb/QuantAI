@@ -48,7 +48,8 @@ def sha256(path: Path) -> str:
 
 def runtime_lock_sha256() -> str:
     version = f'{sys.version_info.major}{sys.version_info.minor}'
-    return sha256(Path(__file__).with_name(f'requirements-qlib-win-py{version}.lock.txt'))
+    target = 'linux' if platform.system() == 'Linux' else 'win'
+    return sha256(Path(__file__).with_name(f'requirements-qlib-{target}-py{version}.lock.txt'))
 
 
 def encoded(value) -> bytes:
@@ -183,9 +184,9 @@ def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path) -> Pa
     return destination
 
 
-def load_snapshot(output: Path, experiment_name: str):
+def load_snapshot(output: Path, experiment_name: str, frame=None):
     dump_script = ROOT.parent / 'references' / 'qlib' / 'scripts' / 'dump_bin.py'
-    snapshot = publish_snapshot(make_fixture(), output, dump_script)
+    snapshot = publish_snapshot(make_fixture() if frame is None else frame, output, dump_script)
     manifest = verify_snapshot(snapshot)  # Verify every source byte before Qlib reads it.
     import qlib
     from qlib.data import D
@@ -210,7 +211,7 @@ def load_snapshot(output: Path, experiment_name: str):
     return snapshot, manifest, actual, dates
 
 
-def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, end, *, repeats=1):
+def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, end, *, repeats=1, strategy_params=None):
     """Use Qlib's execution and independently reconcile the reported fills."""
     from qlib.backtest import backtest
     from qlib.contrib.strategy.signal_strategy import TopkDropoutStrategy
@@ -220,7 +221,8 @@ def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, e
 
     class AuditedTopk(TopkDropoutStrategy):
         def __init__(self):
-            super().__init__(signal=signal, topk=CONFIG['topk'], n_drop=CONFIG['n_drop'])
+            params=strategy_params or CONFIG
+            super().__init__(signal=signal, topk=params['topk'], n_drop=params['n_drop'])
             self.orders = []
 
         def generate_trade_decision(self, execute_result=None):

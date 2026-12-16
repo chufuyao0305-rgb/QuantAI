@@ -23,9 +23,11 @@ def enqueue(db, task, attempt):
     event(db, task, attempt, "queued")
 
 
-def submit(db, space, owner, key, days, source=None):
+def submit(db, space, owner, key, days, source=None, input_version=None):
     operation = "data_sync" if source else "login_summary"
     fingerprint = sha256(f"{operation}:v1:{source or days}".encode()).hexdigest()
+    if input_version:
+        fingerprint = sha256(f"{fingerprint}:{input_version}".encode()).hexdigest()
     params = dict(space=space, owner=owner, key=key, days=days, fingerprint=fingerprint,
                   operation=operation, source=source)
     task = db.scalar(text("""
@@ -59,7 +61,7 @@ def submit_batch(db, space, owner, key):
     return batch, True
 
 
-def read(db, space, owner, task=None, batch=None):
+def read(db, space, owner, task=None, batch=None, status=None, operation=None, before=None, after_id=None, limit=20):
     rows = db.execute(text("""
         SELECT t.*,r.payload,r.sha256,b.totals FROM tasks t LEFT JOIN task_results r ON t.id=r.task_id
         LEFT JOIN LATERAL (
@@ -71,12 +73,16 @@ def read(db, space, owner, task=None, batch=None):
         ) b ON t.batch_id IS NOT NULL
         WHERE t.workspace_id=:space AND t.owner_id=:owner AND (CAST(:id AS uuid) IS NULL OR t.id=:id)
         AND (CAST(:batch AS uuid) IS NULL OR t.batch_id=:batch)
-        ORDER BY t.created_at DESC,t.id LIMIT 20
-    """), dict(space=space, owner=owner, id=task, batch=batch))
+        AND (CAST(:status AS text) IS NULL OR t.status=:status)
+        AND (CAST(:operation AS text) IS NULL OR t.operation=:operation)
+        AND (CAST(:before AS timestamptz) IS NULL OR t.created_at<:before
+             OR (t.created_at=:before AND t.id>CAST(:after_id AS uuid)))
+        ORDER BY t.created_at DESC,t.id LIMIT :limit
+    """), dict(space=space, owner=owner, id=task, batch=batch, status=status, operation=operation, before=before, after_id=after_id, limit=limit))
     return [dict(task_id=str(r.id), run_id=str(r.run_id), workspace_id=str(space),
                  operation=r.operation, source_id=r.source_id, days=r.days, input_hash=r.input_hash, status=r.status,
                  batch_id=str(r.batch_id) if r.batch_id else None, batch_counts=r.totals,
-                 last_event_id=r.event_seq, can_cancel=r.status in ("queued", "running"),
+                 last_event_id=r.event_seq, can_cancel=r.status in ("queued", "running"), can_retry=r.status == "failed" and r.operation == 'login_summary' and r.attempt < 3,
                  created_at=r.created_at.isoformat(), attempt=r.attempt, error_code=r.error_code,
                  result=r.payload, sha256=r.sha256, links=dict(task=f"/api/v1/tasks/{r.id}")) for r in rows]
 
@@ -110,6 +116,8 @@ def live(db, task, attempt, token, renew=False):
 
 
 def mark_cancelled(db, task, attempt):
+    import analyses
+    analyses.settle(db,task,False)
     params = dict(id=task, n=attempt)
     db.execute(text("UPDATE task_attempts SET status='cancelled' WHERE task_id=:id AND attempt=:n"), params)
     db.execute(text("UPDATE tasks SET status='cancelled',ended_at=clock_timestamp() WHERE id=:id"), params)
@@ -162,6 +170,8 @@ def finish(db, task, attempt, token, result=None, *, publish=None, error="SUMMAR
         SELECT id,:n,:status,:error,CAST(:snapshot AS uuid),'local-bars-v3',CAST(:diagnostic AS jsonb) FROM tasks
         WHERE id=:id AND source_id IS NOT NULL"""),
         dict(**params, snapshot=result.get("snapshot_id") if result else None, diagnostic=json.dumps(diagnostic) if diagnostic else None))
+    import analyses
+    analyses.settle(db,task,result is not None)
     event(db, task, attempt, params["status"])
     return True
 
@@ -185,9 +195,24 @@ def recover(db):
             continue
         event(db, task, n, "lost")
         if n >= 3:
+            import analyses
+            analyses.settle(db,task,False)
             db.execute(text("""UPDATE tasks SET status='failed',error_code='LEASE_EXHAUSTED',
                                ended_at=clock_timestamp() WHERE id=:id"""), params)
             event(db, task, n, "failed")
         else:
             db.execute(text("UPDATE tasks SET attempt=attempt+1,status='queued' WHERE id=:id"), params)
             enqueue(db, task, n+1)
+
+
+def retry(db, space, owner, task, expected_attempt):
+    params = dict(id=task, space=space, owner=owner)
+    row = db.execute(text('SELECT status,attempt,source_id,operation FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:owner FOR UPDATE'), params).first()
+    if row is None:
+        return 'missing'
+    # Online and sample sync retain their existing no-manual-retry boundary.
+    if row.operation != 'login_summary' or row.source_id is not None or row.status != 'failed' or row.attempt != expected_attempt or row.attempt >= 3:
+        return 'TASK_RETRY_UNAVAILABLE'
+    db.execute(text("UPDATE tasks SET attempt=attempt+1,status='queued',error_code=NULL,ended_at=NULL WHERE id=:id"),params)
+    enqueue(db, task, row.attempt+1)
+    return 'queued'

@@ -88,10 +88,44 @@ def test_password_policy():
         create_admin(None, "somebody", "short", "Personal")
 
 
+def seed_report_history(db, space, owner, count=23):
+    """Synthetic persisted reports for cursor/permission tests, no engine claims."""
+    import hashlib
+    import json
+    payload=json.dumps(dict(kind='offline_research_report',synthetic=True,
+        inputs=dict(dataset_version_id='pagination-fixture',model_config_version_id='offline-fixture',as_of='2024-01-02'),
+        facts=[],inferences=[],risks=['SYNTHETIC_ONLY'],uncertainties=[]),sort_keys=True,separators=(',',':'))
+    identifiers=[]
+    for _ in range(count):
+        identifier=db.scalar(text("""INSERT INTO tasks(workspace_id,owner_id,operation,idempotency_key,input_hash,status,created_at)
+            VALUES (:space,:owner,'analysis',:key,'pagination-fixture','succeeded','2024-01-02T00:00:00Z') RETURNING id"""),
+            dict(space=space,owner=owner,key=uuid4()))
+        identifiers.append(str(identifier))
+        db.execute(text("INSERT INTO task_attempts(task_id,attempt,status) VALUES (:id,1,'succeeded')"),dict(id=identifier))
+        db.execute(text('INSERT INTO task_results(task_id,attempt,payload,sha256) VALUES (:id,1,CAST(:payload AS jsonb),:hash)'),
+                   dict(id=identifier,payload=payload,hash=hashlib.sha256(payload.encode()).hexdigest()))
+    return sorted(identifiers)
+
+
 if __name__ == "__main__":
     import tasks
     seed("browser-data")
+    seed("browser-m2")
+    seed("browser-m3b")
+    seed("browser-m3c")
+    seed("browser-m4a")
+    seed("browser-m4b")
+    seed("browser-m4c")
     seed("browser-session")
+    paging_space,_=seed('browser-report-pages')
+    with engine.begin() as db:
+        owner=db.scalar(text('SELECT user_id FROM memberships WHERE workspace_id=:space'),dict(space=paging_space))
+        seed_report_history(db,paging_space,owner)
+    research_space, _ = seed("browser-research-admin")
+    with engine.begin() as db:
+        researcher, _ = create_admin(db, "browser-researcher", password, "Researcher personal")
+        db.execute(text("INSERT INTO memberships(user_id,workspace_id,role) VALUES (:user,:space,'researcher')"),
+                   dict(user=researcher, space=research_space))
     space, _ = seed("browser")
     # Hold one real queued delivery for the browser's cancel/reconnect exercise.
     with engine.begin() as db:

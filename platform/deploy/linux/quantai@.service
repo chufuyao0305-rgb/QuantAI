@@ -1,0 +1,20 @@
+[Unit]
+Description=QuantAI %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=quantai
+Group=quantai
+WorkingDirectory=/opt/quantai/current/platform/backend
+EnvironmentFile=/etc/quantai/quantai.env
+ExecStartPre=/opt/quantai/current/platform/.tmp/m1/bin/python operations.py --dependencies-only
+ExecStart=/bin/bash /opt/quantai/current/platform/deploy/linux/run-role.sh %i
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

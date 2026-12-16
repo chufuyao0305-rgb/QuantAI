@@ -1,0 +1,151 @@
+"""Rule-based baseline backtest on deterministic synthetic OHLCV. No live data."""
+from hashlib import sha256
+import json
+
+from sqlalchemy import text
+import synthetic_universe
+
+
+def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=None):
+    if engine not in ("baseline", "qlib", "pit"):
+        raise ValueError("INVALID_ENGINE")
+    row = db.execute(text("""SELECT id,kind,params,provenance FROM strategies WHERE workspace_id=:space AND id=:id"""),
+                     dict(space=space, id=strategy_id)).first()
+    if row is None:
+        raise ValueError('STRATEGY_MISSING')
+    if row.kind!='close_momentum': raise ValueError('STRATEGY_VERSION_REQUIRED')
+    if engine == 'pit':
+        if pit_dataset_id is None:
+            raise ValueError('PIT_DATASET_REQUIRED')
+        if db.execute(text('SELECT 1 FROM pit_datasets WHERE workspace_id=:space AND id=:id'),
+                      dict(space=space, id=pit_dataset_id)).first() is None:
+            raise ValueError('PIT_DATASET_MISSING')
+    existing = db.execute(text("""SELECT t.id,b.strategy_id,b.config FROM tasks t JOIN backtests b ON b.task_id=t.id
+        WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='backtest'
+          AND t.idempotency_key=:key"""), dict(space=space,user=user,key=key)).first()
+    if existing:
+        if str(existing.strategy_id) != str(strategy_id) or existing.config.get('engine','baseline') != engine:
+            raise ValueError('IDEMPOTENCY_CONFLICT')
+        return str(existing.id), False
+    if row.provenance:
+        _, manifest, bars = source_rows(db, space, row.provenance)
+        if len(bars) < row.params['window'] + 2:
+            raise ValueError('BACKTEST_EVIDENCE_TOO_SHORT')
+        if engine == 'qlib' and len(bars) < row.params['window'] + 3:
+            raise ValueError('QLIB_EVIDENCE_COVERAGE_UNAVAILABLE')
+    fingerprint = sha256(f"backtest:v2:{engine}:{strategy_id}:{pit_dataset_id or ''}".encode()).hexdigest()
+    config = dict(schema_version=2, engine=engine)
+    if pit_dataset_id:
+        config['pit_dataset_id'] = str(pit_dataset_id)
+    task = db.scalar(text("""INSERT INTO tasks(workspace_id,owner_id,operation,days,input_hash,idempotency_key)
+        VALUES (:space,:user,'backtest',NULL,:fingerprint,:key) RETURNING id"""),
+        dict(space=space, user=user, key=key, fingerprint=fingerprint))
+    db.execute(text('INSERT INTO backtests VALUES (:task,:strategy,CAST(:config AS jsonb))'),
+               dict(task=task, strategy=strategy_id, config=json.dumps(config)))
+    import tasks as tasks_mod
+    tasks_mod.enqueue(db, task, 1)
+    return str(task), True
+
+
+def _run_backtest(strategy, rows, *, precise=False):
+    window = strategy['params'].get('window', 1)
+    by_instrument = {}
+    for row in rows:
+        by_instrument.setdefault(row['instrument_id'], []).append(dict(row))
+    for series in by_instrument.values():
+        series.sort(key=lambda r: r['date'])
+    orders = []
+    equity = []
+    cash = 100000.0
+    holdings = {symbol: 0 for symbol in by_instrument}
+    days = sorted({r['date'] for r in rows})
+    for day in days:
+        # Close any position that reached its one-session holding period at this session's open.
+        for series in by_instrument.values():
+            for row in series:
+                if row['date'] != day or row.get('_sell_shares') is None:
+                    continue
+                shares = row['_sell_shares']
+                fee = round(row['open'] * shares * 0.0015, 6)
+                cash += row['open'] * shares - fee
+                holdings[row['instrument_id']] -= shares
+                orders.append(dict(side='sell', instrument_id=row['instrument_id'], date=day,
+                                   price=row['open'], shares=shares, fee=fee, signal_available_at=None))
+        # Evaluate signals observed at the previous session close, enter at this session's open.
+        for symbol, series in by_instrument.items():
+            position = {r['date']: r for r in series}
+            if day not in position:
+                continue
+            index = series.index(position[day])
+            if index <= window:
+                continue
+            signal_day = series[index - 1]
+            momentum = signal_day['close'] / series[index - 1 - window]['close'] - 1
+            if momentum <= 0:
+                continue
+            buy_row = position[day]
+            shares = int(cash * 0.95 / buy_row['open'])
+            if shares <= 0:
+                continue
+            buy_fee = round(buy_row['open'] * shares * 0.0005, 6)
+            cash -= buy_row['open'] * shares + buy_fee
+            holdings[symbol] += shares
+            orders.append(dict(side='buy', instrument_id=symbol, date=day,
+                               price=buy_row['open'], shares=shares, fee=buy_fee,
+                               signal_available_at=signal_day['date']+'T15:00:00+08:00',
+                               executed_at=day+'T09:30:00+08:00'))
+            # Schedule the sell at the following session's open.
+            if index + 1 < len(series):
+                series[index + 1]['_sell_shares'] = shares
+        market_value = sum(holdings[symbol] * next(r['close'] for r in series if r['date'] == day)
+                           for symbol, series in by_instrument.items())
+        equity.append(dict(date=day, cash=round(cash, 4),
+                           market_value=round(market_value, 4),
+                           equity=round(cash + market_value, 4)))
+        if precise: equity[-1]=dict(date=day,cash=cash,market_value=market_value,equity=cash+market_value,quantities=dict(holdings))
+    return orders, equity, cash
+
+
+def result(db, task):
+    row = db.execute(text("""SELECT b.strategy_id,s.kind,s.params,s.provenance,t.workspace_id FROM backtests b JOIN tasks t ON t.id=b.task_id
+        JOIN strategies s ON s.id=b.strategy_id WHERE b.task_id=:id"""), dict(id=task)).one()
+    strategy = dict(id=str(row.strategy_id), kind=row.kind, params=row.params, provenance=row.provenance)
+    evidence = None
+    if row.provenance:
+        source, manifest, ohlcv = source_rows(db,row.workspace_id,row.provenance)
+        evidence = dict(dataset_version_id=str(source.id),dataset_sha256=source.sha256,
+                        as_of=manifest['end_date'],price_basis='raw',volume_unit='shares')
+    else:
+        ohlcv = synthetic_universe.ohlcv()
+    orders, equity, final_cash = _run_backtest(strategy, ohlcv)
+    return dict(kind='rule_baseline_backtest', schema_version=1, synthetic=True,
+                strategy=strategy, external_calls=0, input_evidence=evidence, mode='exploratory',
+                execution=dict(account=100000,open_cost=0.0005,close_cost=0.0015,
+                               min_cost=0,trade_unit=1,tax_model=None,slippage_model=None,
+                               signal='previous close momentum; next session open',price_basis='raw'),
+                metrics=dict(orders=len(orders), sessions=len(equity),
+                             final_cash=round(final_cash, 4),
+                             final_equity=equity[-1]['equity'],
+                             return_rate=round((equity[-1]['equity'] - 100000.0) / 100000.0, 6)),
+                orders=orders, equity=equity,
+                risks=['SYNTHETIC_ONLY', 'RULE_BASELINE_NOT_INVESTMENT'],
+                uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])
+
+
+def source_rows(db, space, provenance):
+    """Verify the exact report evidence, without resolving the current snapshot head."""
+    import io
+    import pyarrow.parquet as pq
+    import snapshots
+    row = db.execute(text(snapshots.QUERY + " AND s.id=:id AND s.source_id='fixture'"),
+                     dict(space=space,id=provenance['dataset_version_id'])).first()
+    if row is None or str(row.instrument_id) != provenance['instrument_id']:
+        raise ValueError('BACKTEST_EVIDENCE_MISSING')
+    manifest, data = snapshots.verified(row)
+    if row.sha256 != provenance['dataset_sha256'] or manifest['end_date'] != provenance['as_of']:
+        raise ValueError('BACKTEST_EVIDENCE_CHANGED')
+    rows = [dict(instrument_id=str(row.instrument_id),date=bar['date'].date().isoformat(),
+                 open=bar['raw_open'],high=bar['raw_high'],low=bar['raw_low'],
+                 close=bar['raw_close'],volume=bar['volume_shares'])
+            for bar in pq.read_table(io.BytesIO(data)).to_pylist()]
+    return row, manifest, sorted(rows,key=lambda bar:bar['date'])

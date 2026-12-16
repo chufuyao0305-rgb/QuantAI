@@ -16,6 +16,9 @@ def test_rehearsal_does_not_claim_production_guarantees():
     assert item["checkpoint_age_seconds"] == 3600
     assert item["sample"]["rows"] == 20
     assert item["production_rpo_seconds"] is item["production_rto_seconds"] is None
+    assert item["rpo_target_seconds"] == 24 * 3600
+    assert item["rto_target_seconds"] == 4 * 3600
+    assert item["gap"] and "rehearsal" in item["gap"]
 
 
 @pytest.mark.parametrize("changes", [dict(restore_seconds=-1), dict(validation_seconds=float("nan")),

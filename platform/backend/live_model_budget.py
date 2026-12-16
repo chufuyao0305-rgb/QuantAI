@@ -1,0 +1,62 @@
+"""Shared, non-resetting cap for the first DeepSeek rollout."""
+import os
+from decimal import Decimal
+
+from sqlalchemy import text
+
+LIMIT = Decimal('10')
+MODEL = 'deepseek-flash'
+PRICE_VERSION = 'deepseek-flash-peak-2026-12-15'
+CONTEXT_TOKENS = 1_048_576
+LIVE_MODE = 'deepseek_live'
+
+
+def require_enabled():
+    if os.environ.get('QUANTAI_TRADINGAGENTS_LIVE_ENABLED') != '1' or not os.environ.get('DEEPSEEK_API_KEY'):
+        raise ValueError('DEEPSEEK_DISABLED')
+
+
+def peak_cost(input_tokens, output_tokens):
+    return Decimal(input_tokens * 2 + output_tokens * 8) / Decimal(1_000_000)
+
+
+def maximum_cost(output_limit):
+    return peak_cost(CONTEXT_TOKENS, output_limit)
+
+
+def check_available(db, output_limit):
+    amount = maximum_cost(output_limit)
+    spent = db.scalar(text("SELECT COALESCE(sum(amount), 0) FROM live_model_calls"))
+    if spent + amount > LIMIT:
+        raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
+    return amount
+
+
+def reserve(db, task, output_limit):
+    """Charge the conservative maximum until validated provider usage arrives."""
+    db.execute(text("SELECT pg_advisory_xact_lock(19472026, 10)"))
+    amount = check_available(db, output_limit)
+    inserted = db.scalar(text("""
+        INSERT INTO live_model_calls (task_id, amount, price_version)
+        VALUES (:task, :amount, :price)
+        ON CONFLICT (task_id) DO NOTHING RETURNING task_id
+    """), dict(task=task, amount=amount, price=PRICE_VERSION))
+    if inserted is None:
+        raise ValueError('LIVE_MODEL_CALL_ALREADY_RESERVED')
+
+
+def settle(db, task, usage, output_limit):
+    input_tokens = usage.get('inputTokens')
+    output_tokens = usage.get('outputTokens')
+    if (type(input_tokens) is not int or not 0 < input_tokens <= CONTEXT_TOKENS
+            or type(output_tokens) is not int or not 0 < output_tokens <= output_limit):
+        raise ValueError('LIVE_MODEL_INVALID_USAGE')
+    amount = peak_cost(input_tokens, output_tokens)
+    db.execute(text("SELECT pg_advisory_xact_lock(19472026, 10)"))
+    settled = db.scalar(text("""
+        UPDATE live_model_calls SET amount=:amount, input_tokens=:input, output_tokens=:output
+        WHERE task_id=:task AND input_tokens IS NULL RETURNING task_id
+    """), dict(task=task, amount=amount, input=input_tokens, output=output_tokens))
+    if settled is None:
+        raise ValueError('LIVE_MODEL_RESERVATION_MISSING')
+    return str(amount)

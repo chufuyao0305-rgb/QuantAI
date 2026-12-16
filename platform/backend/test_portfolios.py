@@ -1,0 +1,286 @@
+from decimal import Decimal as D
+from uuid import uuid4
+import pytest
+from sqlalchemy import text
+from test_identity import client,sign_in,engine
+from test_paper import post,advance,order,read as account_read
+import paper,portfolios,worker
+
+
+def setup(c,minimum='1',cash='100000'):
+    space,_=sign_in(c)
+    rule=post(c,'paper-rules',dict(name='Portfolio rules',minimum_fee=minimum)).json()['data']
+    a=post(c,'paper-accounts',dict(name='Portfolio virtual account',rule_id=rule['id'],initial_cash=cash)).json()['data']
+    p=post(c,'portfolios',dict(name='Research allocation',account_id=a['id']))
+    assert p.status_code==201,p.text
+    return space,a,p.json()['data']
+
+
+def version(c,p,**kwargs):
+    body=dict(weights={'SYNTH_0':'0.1','SYNTH_1':'0.1'});body.update(kwargs)
+    response=post(c,'portfolios/'+p['id']+'/targets',body)
+    assert response.status_code==201,response.text
+    return response.json()['data']
+
+
+def plan(c,p,a,v,key=None):
+    a=account_read(c,a)
+    response=post(c,'portfolios/'+p['id']+'/plans',dict(target_version_id=v['id'],expected_session=a['session'],expected_ledger_sha256=a['ledger_sha256']),key)
+    assert response.status_code in (200,201),response.text
+    return response.json()['data']
+
+
+def confirm(c,r,key=None): return post(c,'rebalance-plans/'+r['id']+'/confirm',dict(plan_sha256=r['sha256']),key)
+
+
+def test_plan_independent_math_no_side_effect_and_confirm_once(client):
+    _,a,p=setup(client);v=version(client,p);before=account_read(client,a)
+    r=plan(client,p,a,v);report=r['report']
+    assert r['status']=='ready' and report['cash_weight']=='0.8'
+    reserve=D(0);turnover=D(0)
+    prices={b['instrument_id']:D(str(b['close'])) for b in before['bars']}
+    for item in report['orders']:
+        price=prices[item['instrument']];qty=int((D(before['equity'])*D('.1')/price)//100)*100
+        assert item['quantity']==qty and D(item['limit_price'])==price
+        reserve+=price*qty+D(qty//100)*max(D('1'),price*100*D('.001'))
+        turnover+=price*qty
+    assert D(report['buy_reserve'])==reserve and D(report['turnover_notional'])==turnover
+    assert account_read(client,a)['ledger_sha256']==before['ledger_sha256']
+    url='/api/v1/rebalance-plans/'+r['id']
+    assert client.get(url+'/export').json()==client.get(url).json()['data']
+    key=str(uuid4());response=confirm(client,r,key)
+    assert response.status_code==201,response.text
+    receipt=response.json()['data']
+    assert confirm(client,r,key).json()['data']==receipt
+    assert confirm(client,r).json()['data']==receipt
+    after=account_read(client,a)
+    assert after['session']==0 and after['cash']==before['cash'] and len(after['orders'])==2
+    assert D(after['reserved_cash'])==reserve
+    current,result=advance(client,a)
+    assert result['result']['fills'] and current['session']==1
+    assert confirm(client,r,key).json()['data']==receipt
+    assert client.get(url).json()['data']['status']=='confirmed'
+    v2=version(client,p,parent_version_id=v['id'],weights={'SYNTH_2':'0.2'})
+    assert v2['ordinal']==2 and client.get(url).json()['data']['report']==report
+
+
+def test_target_validation_parent_and_creation_keys(client):
+    _,a,p=setup(client);key=str(uuid4());path='portfolios/'+p['id']+'/targets';body=dict(weights={'SYNTH_0':'0.5'})
+    first=post(client,path,body,key);assert first.status_code==201
+    assert post(client,path,body,key).json()['data']==first.json()['data']
+    assert post(client,path,dict(weights={'SYNTH_1':'0.5'}),key).status_code==409
+    assert post(client,path,body).status_code==409
+    for bad in ({'SYNTH_0':'1.1'},{'SYNTH_0':'NaN'},{'SYNTH_0':'-0.1'},{'SYNTH_4':'0.2'},{'SYNTH_0':'.6','SYNTH_1':'.6'}):
+        assert post(client,path,dict(weights=bad)).status_code==422
+    assert post(client,path,dict(weights={'SYNTH_0':'.7'},parent_version_id=first.json()['data']['id'])).status_code==422
+    create=dict(name='Idempotent portfolio',account_id=a['id']);key=str(uuid4())
+    response=post(client,'portfolios',create,key)
+    assert post(client,'portfolios',create,key).json()['data']['id']==response.json()['data']['id']
+    assert post(client,'portfolios',dict(create,name='Changed'),key).status_code==409
+
+
+def test_stale_state_open_orders_and_pending_step(client):
+    _,a,p=setup(client);v=version(client,p);r=plan(client,p,a,v)
+    o=order(client,a,limit_price='1').json()['data']['order_id']
+    assert post(client,'portfolios/'+p['id']+'/plans',dict(target_version_id=v['id'],expected_session=0,expected_ledger_sha256=r['report']['account']['ledger_sha256'])).status_code==409
+    post(client,'paper-accounts/'+a['id']+'/orders/'+o+'/cancel',{})
+    assert confirm(client,r).status_code==409
+    assert client.get('/api/v1/rebalance-plans/'+r['id']).json()['data']['status']=='stale'
+    fresh=plan(client,p,a,v)
+    step=post(client,'paper-accounts/'+a['id']+'/steps',dict(expected_session=0)).json()['data']['task_id']
+    assert confirm(client,fresh).status_code==409
+    post(client,'tasks/'+step+'/cancel',dict(reason='user_request'))
+    assert confirm(client,fresh).status_code==201 # Cancelled advance did not change the book.
+
+
+def test_cash_turnover_quantity_and_t1_constraints(client):
+    _,a,p=setup(client,minimum='100')
+    v=version(client,p,weights={'SYNTH_0':'1'},max_weight='1')
+    r=plan(client,p,a,v)
+    assert 'PORTFOLIO_CASH_SHORTFALL' in r['report']['violations'] and confirm(client,r).status_code==409
+    v2=version(client,p,parent_version_id=v['id'],weights={'SYNTH_0':'.5'},max_turnover='.01')
+    assert 'PORTFOLIO_TURNOVER_LIMIT' in plan(client,p,a,v2)['report']['violations']
+    order(client,a);advance(client,a)
+    v3=version(client,p,parent_version_id=v2['id'],weights={})
+    locked=plan(client,p,a,v3)
+    assert 'PORTFOLIO_T1_BLOCKED' in locked['report']['violations']
+    advance(client,a)
+    unlocked=plan(client,p,a,v3)
+    assert unlocked['can_confirm'] and unlocked['report']['orders'][0]['side']=='sell'
+
+
+def test_no_changes_and_plan_keys_are_bound(client):
+    _,a,p=setup(client);v=version(client,p,weights={});key=str(uuid4())
+    r=plan(client,p,a,v,key)
+    assert r['status']=='no_changes' and not r['can_confirm'] and confirm(client,r).status_code==409
+    assert plan(client,p,a,v,key)['id']==r['id']
+    v2=version(client,p,parent_version_id=v['id'])
+    before=account_read(client,a)
+    response=post(client,'portfolios/'+p['id']+'/plans',dict(target_version_id=v2['id'],expected_session=0,expected_ledger_sha256=before['ledger_sha256']),key)
+    assert response.status_code==409
+
+
+def test_atomic_failure_on_second_order_releases_entire_batch(client,monkeypatch):
+    _,a,p=setup(client);r=plan(client,p,a,version(client,p));before=account_read(client,a)
+    actual=paper.submit_order;calls=0
+    def fail(*args,**kwargs):
+        nonlocal calls
+        result=actual(*args,**kwargs);calls+=1
+        if calls==2: raise ValueError('PORTFOLIO_INJECTED_FAILURE')
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(paper,'submit_order',fail);assert confirm(client,r).status_code==409
+    after=account_read(client,a)
+    assert after['ledger_sha256']==before['ledger_sha256'] and not after['orders']
+    assert client.get('/api/v1/rebalance-plans/'+r['id']).json()['data']['confirmation'] is None
+    assert confirm(client,r).status_code==201
+
+
+def test_parallel_confirm_and_competing_stale_proposal(client):
+    from concurrent.futures import ThreadPoolExecutor
+    space,a,p=setup(client);v=version(client,p);r=plan(client,p,a,v);other=plan(client,p,a,v)
+    user=client.get('/api/v1/auth/me').json()['data']['user']['id']
+    def submit(_):
+        with engine.begin() as db:
+            return portfolios.confirm(db,space,user,r['id'],uuid4(),portfolios.Confirmation(plan_sha256=r['sha256']))[1]
+    with ThreadPoolExecutor(2) as pool: assert sorted(pool.map(submit,range(2)))==[False,True]
+    assert len(account_read(client,a)['orders'])==2
+    assert confirm(client,other).status_code==409
+
+
+def test_process_connection_loss_mid_batch_rolls_back(client,tmp_path):
+    import subprocess,sys,os,time
+    from pathlib import Path
+    space,a,p=setup(client);r=plan(client,p,a,version(client,p));before=account_read(client,a)
+    user=client.get('/api/v1/auth/me').json()['data']['user']['id'];flag=tmp_path/'started'
+    script=tmp_path/'interrupted.py'
+    script.write_text("""import os,sys
+from pathlib import Path
+from sqlalchemy import create_engine
+import paper,portfolios
+from uuid import UUID
+actual=paper.submit_order
+def pause(*args,**kwargs):
+ result=actual(*args,**kwargs)
+ Path(sys.argv[7]).write_text('transaction-open')
+ sys.stdin.read(1)
+ return result
+paper.submit_order=pause
+engine=create_engine(os.environ['QUANTAI_DATABASE_URL'])
+with engine.begin() as db:
+ portfolios.confirm(db,sys.argv[1],sys.argv[2],sys.argv[3],UUID(sys.argv[4]),portfolios.Confirmation(plan_sha256=sys.argv[5]))
+""",encoding='utf-8')
+    env=dict(os.environ,PYTHONPATH=str(Path(__file__).parent))
+    process=subprocess.Popen([sys.executable,str(script),space,user,r['id'],str(uuid4()),r['sha256'],'unused',str(flag)],stdin=subprocess.PIPE,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    try:
+        for _ in range(300):
+            if flag.exists() or process.poll() is not None: break
+            time.sleep(.05)
+        assert flag.exists(),'Child did not reach the uncommitted order'
+    finally: process.kill();process.wait(timeout=15)
+    assert account_read(client,a)['ledger_sha256']==before['ledger_sha256']
+    assert confirm(client,r).status_code==201
+
+
+@pytest.mark.parametrize('part',['target','plan','receipt','order'])
+def test_dependency_integrity_and_export_refuse_tampering(client,part):
+    _,a,p=setup(client);v=version(client,p);r=plan(client,p,a,v)
+    if part in ('receipt','order'): assert confirm(client,r).status_code==201
+    with engine.begin() as db:
+        if part=='target': db.execute(text("UPDATE portfolio_targets SET config=config-'weights' WHERE id=:id"),dict(id=v['id']))
+        if part=='plan': db.execute(text("UPDATE rebalance_plans SET report=report-'orders' WHERE id=:id"),dict(id=r['id']))
+        if part=='receipt': db.execute(text("UPDATE rebalance_confirmations SET payload=payload-'orders' WHERE plan_id=:id"),dict(id=r['id']))
+        if part=='order': db.execute(text("UPDATE paper_orders SET limit_price=1 WHERE account_id=:id"),dict(id=a['id']))
+    url='/api/v1/rebalance-plans/'+r['id']
+    assert client.get(url).status_code==409 and client.get(url+'/export').status_code==409 and confirm(client,r).status_code==409
+    assert client.get('/api/v1/portfolios/'+p['id']+'/plans').json()['data']['items'][0]['integrity_valid'] is False
+
+
+def test_private_permissions_and_cross_portfolio_target(client):
+    space,a,p=setup(client);v=version(client,p);r=plan(client,p,a,v)
+    p2=post(client,'portfolios',dict(name='Second',account_id=a['id'])).json()['data']
+    before=account_read(client,a)
+    assert post(client,'portfolios/'+p2['id']+'/plans',dict(target_version_id=v['id'],expected_session=0,expected_ledger_sha256=before['ledger_sha256'])).status_code==404
+    with engine.begin() as db: db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:id"),dict(id=space))
+    assert client.get('/api/v1/rebalance-plans/'+r['id']).status_code==200
+    with engine.begin() as db: db.execute(text("UPDATE memberships SET role='viewer' WHERE workspace_id=:id"),dict(id=space))
+    assert confirm(client,r).status_code==403
+    sign_in(client)
+    assert client.get('/api/v1/rebalance-plans/'+r['id']).status_code==404
+    assert client.get('/api/v1/portfolio-targets/'+v['id']).status_code==404
+    user=client.get('/api/v1/auth/me').json()['data']['user']['id']
+    with engine.begin() as db: db.execute(text("INSERT INTO memberships(workspace_id,user_id,role) VALUES (:s,:u,'researcher')"),dict(s=space,u=user))
+    client.post('/api/v1/auth/workspace',json=dict(workspace_id=space))
+    assert client.get('/api/v1/portfolios/'+p['id']).status_code==404
+
+
+def test_plan_pagination_and_confirm_key_conflict(client):
+    _,a,p=setup(client);v=version(client,p)
+    runs=[plan(client,p,a,v) for _ in range(5)]
+    path='/api/v1/portfolios/'+p['id']+'/plans'
+    first=client.get(path+'?limit=3').json()['data'];second=client.get(path+'?limit=3&before='+first['next_cursor']).json()['data']
+    assert len(first['items'])==3 and len(second['items'])==2
+    assert {v['id'] for v in first['items']}.isdisjoint(v['id'] for v in second['items'])
+    key=str(uuid4());assert confirm(client,runs[0],key).status_code==201
+    assert confirm(client,runs[1],key).json()['error']['code']=='IDEMPOTENCY_CONFLICT'
+    replay=str(uuid4());assert confirm(client,runs[0],replay).status_code==200
+    assert confirm(client,runs[2],replay).json()['error']['code']=='IDEMPOTENCY_CONFLICT'
+    assert post(client,'rebalance-plans/'+runs[0]['id']+'/confirm',dict(plan_sha256='0'*64)).status_code==409
+
+
+def test_actual_research_draft_mapping_cutoff_and_source_integrity(client):
+    from test_trainings import make_dataset
+    from test_joint_screens import submit as joint_submit,complete as joint_complete
+    _,a,p=setup(client)
+    ds=make_dataset(client).json()['data']
+    training=post(client,'trainings',dict(dataset_id=ds['id'],segments=dict(train=[3,15],valid=[16,19],test=[20,25]))).json()['data']['task_id']
+    worker.execute.run(training,1)
+    trained=client.get('/api/v1/tasks/'+training).json()['data']
+    assert trained['status']=='succeeded',trained
+    result=trained['result']
+    mapping=post(client,'joint-mappings',dict(name='Portfolio source mapping')).json()['data']
+    model=post(client,'model-configs',dict(name='Portfolio offline config')).json()['data']
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    admission,_=joint_submit(client,dict(prediction_id=result['prediction_id'],mapping_version_id=mapping['id'],model_config_version_id=model['id'],as_of=result['as_of'],candidate_limit=5))
+    report=joint_complete(client,admission['task_id'])['result']
+    draft=post(client,'joint-screens/'+admission['task_id']+'/drafts',dict(instruments=report['joint_order'])).json()['data']
+    body=dict(weights={s:'.1' for s in draft['instruments'] if s in portfolios.SYMBOLS},source_draft_id=draft['id'],excluded_instruments=['SYNTH_4'])
+    path='portfolios/'+p['id']+'/targets'
+    assert post(client,path,body).status_code==422
+    assert post(client,path,dict(body,acknowledge_cross_dataset=True,excluded_instruments=[])).status_code==422
+    v=version(client,p,**dict(body,acknowledge_cross_dataset=True))
+    early=plan(client,p,a,v)
+    assert 'PORTFOLIO_SOURCE_IN_FUTURE' in early['report']['violations'] and confirm(client,early).status_code==409
+    while account_read(client,a)['as_of']<draft['as_of']: advance(client,a)
+    ready=plan(client,p,a,v)
+    assert ready['can_confirm'] and ready['report']['source']['cross_dataset'] is True
+    assert confirm(client,ready).status_code==201
+    assert client.get('/api/v1/joint-drafts/'+draft['id']).json()['data']['executable'] is False
+    with engine.begin() as db: db.execute(text("UPDATE joint_drafts SET payload=payload-'mapping' WHERE id=:id"),dict(id=draft['id']))
+    assert client.get('/api/v1/rebalance-plans/'+ready['id']).status_code==409
+
+
+def test_populated_downgrade_preserves_portfolio_history(client):
+    import subprocess,sys
+    _,a,p=setup(client)
+    result=subprocess.run([sys.executable,'-m','alembic','downgrade','029_paper_accounts'],capture_output=True,text=True,timeout=30)
+    assert result.returncode!=0 and 'preserve history' in result.stderr
+    assert client.get('/api/v1/portfolios/'+p['id']).status_code==200
+
+
+def test_quantity_and_sample_end_constraints(client):
+    _,a,p=setup(client,cash='10000000');v=version(client,p,weights={'SYNTH_0':'.6'})
+    r=plan(client,p,a,v)
+    assert 'PORTFOLIO_ORDER_QUANTITY_LIMIT' in r['report']['violations'] and confirm(client,r).status_code==409
+    for _ in range(47): advance(client,a)
+    final=plan(client,p,a,v)
+    assert 'PAPER_END_OF_DATA' in final['report']['violations']
+
+
+def test_stale_expected_state_rejects_proposal_and_target_source_fields(client):
+    _,a,p=setup(client);v=version(client,p)
+    wrong=post(client,'portfolios/'+p['id']+'/plans',dict(target_version_id=v['id'],expected_session=0,expected_ledger_sha256='0'*64))
+    assert wrong.status_code==409
+    for extra in (dict(prices={}),dict(as_of='2099-01-01')):
+        assert post(client,'portfolios/'+p['id']+'/plans',dict(target_version_id=v['id'],expected_session=0,expected_ledger_sha256=a['ledger_sha256'],**extra)).status_code==422
+    assert post(client,'portfolios/'+p['id']+'/targets',dict(parent_version_id=v['id'],weights={},acknowledge_cross_dataset=True)).status_code==422

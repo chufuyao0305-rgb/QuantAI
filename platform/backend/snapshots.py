@@ -16,6 +16,16 @@ SOURCE_VERSION = "bd7bf3eef9e5c1a3ddc3789eb185cca2f62831dd6994b0a1790ef7c10e4407
 SOURCE = BASE / "zhitu-history" / "snapshots" / SOURCE_VERSION
 MANIFEST_HASH = "fcc313de51b929f389fae563891c35a911a169e89f80ff266fce5f683b005b8f"
 ROOT = Path(os.environ.get("QUANTAI_ARTIFACT_ROOT", BASE / "m1-artifacts"))
+MAX_HISTORY_DAYS = 366
+DEFAULT_ZHITU_CODE = "000001.SZ"
+ZHITU_CODE_PATTERN = r"^(?:(?:60|68)[0-9]{4}[.]SH|(?:00|30)[0-9]{4}[.]SZ)$"
+
+
+def zhitu_identity(code):
+    if not re.fullmatch(ZHITU_CODE_PATTERN, code):
+        raise InvalidSample("INVALID_ZHITU_SYMBOL")
+    symbol, market = code.split(".")
+    return f"CN:{market}:{symbol}", {"SH": "XSHG", "SZ": "XSHE"}[market], symbol
 
 
 class InvalidSample(ValueError):
@@ -95,7 +105,7 @@ def _validate(data, symbol, scale, expected):
     return dates[0].isoformat(), dates[-1].isoformat()
 
 
-def prepare(source):
+def prepare(source, fixture_version="fixture-v1"):
     if source == "zhitu":
         raw = (SOURCE / "manifest.json").read_bytes()
         if digest(raw) != MANIFEST_HASH:
@@ -108,9 +118,9 @@ def prepare(source):
         restrictions = meta["restrictions"]
         provenance = dict(version=SOURCE_VERSION, capture=meta["identity"]["capture"])
     elif source == "fixture":
-        data = fixture()
-        symbol, scale, count = "SYNTH_01", 1, 3
-        restrictions, provenance = ["synthetic_only"], dict(version="fixture-v1")
+        data = fixture() if fixture_version == 'fixture-v1' else research_fixture()
+        symbol, scale, count = "SYNTH_01", 1, 3 if fixture_version == 'fixture-v1' else 48
+        restrictions, provenance = ["synthetic_only"], dict(version=fixture_version)
     else:
         raise InvalidSample("SOURCE_INVALID")
     start, end = validate(data, symbol, scale, count)
@@ -130,17 +140,21 @@ def _check_zhitu_capture(manifest):
     provenance = manifest["provenance"]
     restrictions = manifest["restrictions"]
     capture = provenance["capture"]
-    if (manifest["unit_evidence"] != "sample_inferred" or capture["provider_code"] != "000001.SZ"
+    symbol, _, _ = zhitu_identity(capture["provider_code"])
+    if (manifest["unit_evidence"] != "sample_inferred" or manifest["instrument"] != symbol
             or set(capture["responses"]) != {"n", "br"}):
         raise InvalidSample("ARTIFACT_INVALID")
     for response in capture["responses"].values():
         if (not re.fullmatch("[0-9a-f]{64}", response["sha256"])
                 or datetime.fromisoformat(response["fetched_at"]).utcoffset() is None):
             raise InvalidSample("ARTIFACT_INVALID")
+    if capture.get("merged") and not re.fullmatch("[0-9a-f]{64}", str(capture.get("base_sha256", ""))):
+        raise InvalidSample("ARTIFACT_INVALID")
     window = capture["window"]
     # The pinned import uses the original M0 capture schema.
     if "version" in provenance:
         if (provenance["version"] != SOURCE_VERSION or manifest["rows"] != 8
+                or capture["provider_code"] != DEFAULT_ZHITU_CODE
                 or "no_strict_or_exploratory_execution_with_this_snapshot" not in restrictions):
             raise InvalidSample("ARTIFACT_INVALID")
         start, end = (datetime.strptime(window[key], "%Y%m%d").date() for key in ("st", "et"))
@@ -150,6 +164,7 @@ def _check_zhitu_capture(manifest):
         start, end = date.fromisoformat(window["start"]), date.fromisoformat(window["end"])
     if not start <= date.fromisoformat(manifest["start_date"]) <= date.fromisoformat(manifest["end_date"]) <= end:
         raise InvalidSample("ARTIFACT_INVALID")
+    return symbol
 
 
 def _check_sample(source, raw, data):
@@ -165,19 +180,18 @@ def _check_sample(source, raw, data):
                 or manifest["sha256"] != digest(data) or manifest["size_bytes"] != len(data)
                 or manifest["price_basis"] != ["raw", "br"] or manifest["currency"] != "CNY"
                 or manifest["volume_unit"] != "shares" or type(scale) is not int
-                or type(count) is not int or not 1 <= count <= 8
+                or type(count) is not int or not 1 <= count <= MAX_HISTORY_DAYS
                 or manifest["available_at"] is not None or manifest["backtest_allowed"] is not False
                 or not isinstance(restrictions, list) or not all(isinstance(r, str) for r in restrictions)
                 or not isinstance(provenance, dict)):
             raise InvalidSample("ARTIFACT_INVALID")
         if source == "fixture":
             symbol = "SYNTH_01"
-            if (count != 3 or scale != 1 or manifest["unit_evidence"] != "declared"
-                    or restrictions != ["synthetic_only"] or provenance.get("version") != "fixture-v1"):
+            if (count != {'fixture-v1':3,'fixture-v2':48}.get(provenance.get('version')) or scale != 1 or manifest["unit_evidence"] != "declared"
+                    or restrictions != ["synthetic_only"] or provenance.get("version") not in ("fixture-v1","fixture-v2")):
                 raise InvalidSample("ARTIFACT_INVALID")
         elif source == "zhitu":
-            symbol = "CN:SZ:000001"
-            _check_zhitu_capture(manifest)
+            symbol = _check_zhitu_capture(manifest)
         else:
             raise InvalidSample("ARTIFACT_INVALID")
         if (manifest["instrument"] != symbol or
@@ -200,15 +214,24 @@ def verified(row):
     return manifest, data
 
 
-QUERY = """SELECT s.*,a.sha256,a.size_bytes,a.task_id,h.snapshot_id=s.id AS current,
+QUERY = """SELECT s.*,a.sha256,a.size_bytes,a.task_id,h.snapshot_id IS NOT NULL AS current,
                   ref.calendar_version_id,ref.alias_id,alias.instrument_id,alias.provider_symbol,
                   alias.valid_from,alias.valid_to,i.exchange,i.local_symbol
            FROM snapshots s JOIN artifacts a ON a.id=s.artifact_id
            LEFT JOIN snapshot_reference ref ON ref.snapshot_id=s.id
            LEFT JOIN instrument_aliases alias ON alias.id=ref.alias_id
            LEFT JOIN instruments i ON i.id=alias.instrument_id AND i.workspace_id=s.workspace_id
-           LEFT JOIN snapshot_heads h ON h.workspace_id=s.workspace_id AND h.source_id=s.source_id
+           LEFT JOIN snapshot_heads h ON h.snapshot_id=s.id
            WHERE s.workspace_id=:space"""
+
+
+def head(db, space, source):
+    instrument = "CN:SZ:000001" if source == "zhitu" else "SYNTH_01"
+    row = db.execute(text(QUERY + " AND s.source_id=:source AND h.instrument=:instrument"),
+                     dict(space=space, source=source, instrument=instrument)).first()
+    if row is None:
+        return None
+    return verified(row)
 
 
 def publish(db, task, attempt, prepared):
@@ -235,7 +258,32 @@ def publish(db, task, attempt, prepared):
         row = db.execute(text(QUERY + " AND s.artifact_id=:artifact"), dict(space=space, artifact=artifact)).one()
     manifest, content = verified(row)
     market_reference.bind(db, row, manifest, content)
-    db.execute(text("""INSERT INTO snapshot_heads VALUES (:space,:source,:id)
-                       ON CONFLICT(workspace_id,source_id) DO UPDATE SET snapshot_id=excluded.snapshot_id"""),
-               dict(**params, id=row.id))
+    db.execute(text("""INSERT INTO snapshot_heads (workspace_id,source_id,instrument,snapshot_id)
+                       VALUES (:space,:source,:instrument,:id)
+                       ON CONFLICT(workspace_id,source_id,instrument) DO UPDATE SET snapshot_id=excluded.snapshot_id"""),
+               dict(**params, instrument=manifest["instrument"], id=row.id))
     return dict(snapshot_id=str(row.id), version=version, rows=manifest["rows"])
+
+
+def research_fixture():
+    """48 deterministic weekday bars; no exchange calendar or market evidence."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import synthetic_universe
+    rows=[]
+    previous=None
+    for bar in synthetic_universe.ohlcv():
+        if bar['instrument_id'] != 'SYNTH_0':
+            continue
+        row=dict(instrument_id='SYNTH_01',market_instrument_id='SYNTH_01',
+                 date=datetime.fromisoformat(bar['date']),source_volume=bar['volume'],
+                 volume_shares=bar['volume'],amount_cny=round(bar['close']*bar['volume'],4))
+        for basis in ('raw','br'):
+            for field in ('open','high','low','close'):
+                row[f'{basis}_{field}']=bar[field]
+            row[f'{basis}_previous_close']=previous or bar['open']
+        previous=bar['close']
+        rows.append(row)
+    output=pa.BufferOutputStream()
+    pq.write_table(pa.Table.from_pylist(rows),output)
+    return output.getvalue().to_pybytes()

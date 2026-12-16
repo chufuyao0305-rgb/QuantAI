@@ -65,6 +65,9 @@ Pop-Location
 
 ## 智兔真实历史日线与版本化转换
 
+构建产物复现：在仓库根目录运行 `python platform/experiments/m0/verify_engine_build.py`。
+脚本从固定提交导出两个独立临时源码目录，用已有本机依赖离线编译，逐文件比较两次 dist 与正在使用的 dist 的 SHA-256（包括文件集合）。构建配置与锁文件须与固定提交一致；失败不写通过报告。成功报告位于 `.tmp/m0-tradingagents/build-reproduction.json`，记录 Node、锁文件摘要与产物清单。此验证不包含从空缓存重新安装依赖、跨平台编译或原生可执行文件打包。
+
 ```powershell
 python -B experiments/m0/zhitu_history_capture.py
 .venv-m0-qlib/Scripts/python.exe -B experiments/m0/verify_zhitu_history.py <capture_id>

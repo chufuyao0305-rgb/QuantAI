@@ -160,3 +160,60 @@ def test_corrupt_payload_rejected_even_if_checksums_updated(tmp_path, monkeypatc
     row = store(tmp_path, monkeypatch, damaged, snapshots.encode(manifest))
     with pytest.raises(snapshots.InvalidSample, match="ARTIFACT_INVALID"):
         snapshots.verified(row)
+
+
+def _window_rows(start, count):
+    return [dict(t=(start + timedelta(days=i)).isoformat(), sf=0,
+                 o=10, h=11, l=9, c=10, pc=10, v=100, a=1000) for i in range(count)]
+
+
+def test_online_incremental_merge_units(monkeypatch):
+    monkeypatch.setenv("ZHITU_API_TOKEN", "offline-only")
+
+    def fetch(basis, start, end, token):
+        return _window_rows(start, 3), snapshots.digest(snapshots.encode([]))
+
+    first_data, first_raw = zhitu_online.prepare(date(2026, 12, 1), date(2026, 12, 3), lambda: None, fetch)
+    first = json.loads(first_raw)
+    assert first["rows"] == 3 and first["source_multiplier"] == 1
+
+    second_data, second_raw = zhitu_online.prepare(
+        date(2026, 12, 4), date(2026, 12, 6), lambda: None, fetch, existing=(first, first_data))
+    second = json.loads(second_raw)
+    assert second["rows"] == 6
+    assert second["start_date"] == "2026-12-01" and second["end_date"] == "2026-12-06"
+    assert second["provenance"]["capture"]["merged"] is True
+    assert second["provenance"]["capture"]["base_sha256"] == first["sha256"]
+
+
+def test_online_merge_overlap_reuses_existing_rows(monkeypatch):
+    monkeypatch.setenv("ZHITU_API_TOKEN", "offline-only")
+
+    def fetch(basis, start, end, token):
+        return _window_rows(start, 3), snapshots.digest(snapshots.encode([]))
+
+    first_data, first_raw = zhitu_online.prepare(date(2026, 12, 1), date(2026, 12, 3), lambda: None, fetch)
+    first = json.loads(first_raw)
+    # Overlapping window keeps the union of unique dates, no duplicates.
+    _, merged_raw = zhitu_online.prepare(
+        date(2026, 12, 3), date(2026, 12, 5), lambda: None, fetch, existing=(first, first_data))
+    merged = json.loads(merged_raw)
+    assert merged["rows"] == 5
+    assert merged["start_date"] == "2026-12-01" and merged["end_date"] == "2026-12-05"
+
+
+def test_online_merge_unit_mismatch_rejected(monkeypatch):
+    monkeypatch.setenv("ZHITU_API_TOKEN", "offline-only")
+
+    def fetch1(basis, start, end, token):
+        return _window_rows(start, 1), snapshots.digest(snapshots.encode([]))
+
+    def fetch100(basis, start, end, token):
+        return [dict(t=start.isoformat(), sf=0, o=10, h=11, l=9, c=10, pc=10, v=100, a=100000)], "h" * 64
+
+    first_data, first_raw = zhitu_online.prepare(date(2026, 12, 1), date(2026, 12, 1), lambda: None, fetch1)
+    first = json.loads(first_raw)
+    assert first["source_multiplier"] == 1
+    with pytest.raises(snapshots.InvalidSample, match="ONLINE_UNIT_MISMATCH"):
+        zhitu_online.prepare(date(2026, 12, 2), date(2026, 12, 2), lambda: None, fetch100,
+                             existing=(first, first_data))

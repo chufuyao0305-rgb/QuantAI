@@ -1,36 +1,49 @@
-param([switch]$ApiOnly, [string]$BrowserPattern, [switch]$SyntheticOnly)
+param([switch]$ApiOnly, [string]$BrowserPattern, [switch]$SyntheticOnly, [switch]$Capacity, [switch]$BrowserOnly)
 $ErrorActionPreference = "Stop"
+if ($BrowserOnly -and ($ApiOnly -or $Capacity)) { throw "BrowserOnly cannot be combined with ApiOnly or Capacity" }
 $PSNativeCommandUseErrorActionPreference = $true
 $env:POSTGRES_PASSWORD = [guid]::NewGuid().ToString("N")
 $env:QUANTAI_TEST_PASSWORD = [guid]::NewGuid().ToString("N")
 $env:QUANTAI_ORIGIN = "https://127.0.0.1:5191"
 Push-Location $PSScriptRoot
 $env:QUANTAI_ARTIFACT_ROOT = Join-Path (Resolve-Path ../.tmp) ("m1-check-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $env:QUANTAI_ARTIFACT_ROOT | Out-Null
 $python = (Resolve-Path ../.tmp/m1/Scripts/python.exe).Path
 try {
     $redis = docker run --rm -d -p 127.0.0.1::6379 redis:7-alpine
     $redisPort = (docker port $redis 6379/tcp).Split(':')[-1]
     $env:QUANTAI_BROKER_URL = "redis://127.0.0.1:$redisPort/0"
-    $id = docker run --rm -d -e POSTGRES_PASSWORD -e POSTGRES_DB=qa_test -p 127.0.0.1::5432 postgres:16
+    $id = docker run --rm -d --label quantai.backup-rehearsal=isolated --label quantai.application-backup=enabled -e POSTGRES_PASSWORD -e POSTGRES_DB=qa_test -p 127.0.0.1::5432 postgres:16
+    $env:QUANTAI_BACKUP_REHEARSAL_CONTAINER = $id
+    $env:QUANTAI_APPLICATION_BACKUP_CONTAINER = $id
+    $env:QUANTAI_APPLICATION_BACKUP_ROOT = $env:QUANTAI_ARTIFACT_ROOT + "-application-backups"
+    $env:QUANTAI_APPLICATION_BACKUP_OPERATOR = "browser-m2"
     $port = (docker port $id 5432/tcp).Split(':')[-1]
     $env:QUANTAI_DATABASE_URL = "postgresql+psycopg://postgres:$($env:POSTGRES_PASSWORD)@127.0.0.1:$port/qa_test"
     for ($n=0; $n -lt 60; $n++) {
         Start-Sleep -Milliseconds 500
-        if ((docker logs $id 2>&1 | Out-String) -match 'PostgreSQL init process complete') { break }
+        $logs = & { $ErrorActionPreference = "Continue"; docker logs $id 2>&1 | Out-String }
+        if ($logs -match 'PostgreSQL init process complete') { break }
     }
     & $python -m alembic upgrade head
     & $python -m alembic downgrade base
     & $python -m alembic upgrade head
+    if (!$BrowserOnly) {
     $testOptions = @()
     if ($SyntheticOnly) {
         # Do not consume a local personal capture or opt into a live probe.
         $testOptions = @('-k', 'not test_personal_sample and not test_live_online_probe')
     }
-    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_tasks.py test_snapshots.py test_reference.py test_watchlists.py test_backup.py test_daily_offline.py test_recovery_report.py test_retention.py test_capacity.py test_capacity_report.py @testOptions
-    & $python check_capacity.py
-    & $python check_queue_capacity.py
-    . ./dev-https.ps1
-    & $python check_https_capacity.py
+    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_models.py test_research_admission.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_trainings.py test_m3b.py test_joint_screens.py test_paper.py test_portfolios.py test_news_alerts.py test_tasks.py test_snapshots.py test_reference.py test_watchlists.py test_backup.py test_daily_offline.py test_recovery_report.py test_retention.py test_capacity.py test_capacity_report.py @testOptions
+    # Capacity measurements are an explicit stage-end check, not a development default.
+    if ($Capacity) {
+        & $python check_capacity.py
+        & $python check_queue_capacity.py
+        . ./dev-https.ps1
+        & $python check_https_capacity.py
+        & $python check_http_capacity.py
+        & $python check_sse_latency.py
+    }
     # Workers are idle here: take a consistent test-only recovery checkpoint.
     & $python check_restore.py prepare
     & $python operations.py --dependencies-only
@@ -59,6 +72,7 @@ try {
         docker unpause $redis
     }
     & $python check_broker.py online $probe
+    }
     if (!$ApiOnly) {
         & $python test_identity.py
         & $python check_process_health.py reset
@@ -66,7 +80,7 @@ try {
         $coordinator = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList 'worker.py' -PassThru
         & $python check_process_health.py ready
         . ./dev-https.ps1
-        Set-Location ..
+        Set-Location ../frontend
         Remove-Item Env:POSTGRES_PASSWORD
         if ($BrowserPattern) {
             & ./node_modules/.bin/playwright.cmd test --config=playwright.identity.ts --grep $BrowserPattern
@@ -87,7 +101,5 @@ try {
     if ($id) { docker stop -t 2 $id }
     Pop-Location
 }
-
-
 
 

@@ -22,7 +22,7 @@ def validate_config():
         _=database.port
         root=Path(os.environ.get('QUANTAI_ARTIFACT_ROOT',Path(__file__).resolve().parents[1]/'.tmp/m1-artifacts')).resolve()
         platform=Path(__file__).resolve().parents[1]
-        if any(root==platform/name or platform/name in root.parents for name in ('src','public','dist')): raise ValueError()
+        if any(root==platform/name or platform/name in root.parents for name in ('src','public','dist','frontend')): raise ValueError()
     except Exception:
         raise RuntimeError('INVALID_SERVICE_CONFIGURATION') from None
 

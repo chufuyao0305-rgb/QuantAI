@@ -11,6 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 import tasks
 import snapshots
+import live_model_budget as live_budget
 
 import operations
 operations.validate_config()
@@ -25,6 +26,20 @@ queue.conf.update(task_default_queue="quantai", task_ignore_result=True, task_ac
 from celery.signals import worker_ready, worker_shutdown
 import process_health
 _process_stop = None
+
+def run_live(task, check_live, output_limit, evidence):
+    from engines.tradingagents import run
+
+    live_budget.require_enabled()
+    if not check_live():
+        raise ValueError('ANALYSIS_STOPPED')
+    with engine.begin() as db:
+        live_budget.reserve(db, task, output_limit)
+    result = run(check_live, output_limit, evidence=evidence, live=True)
+    with engine.begin() as db:
+        result['estimated_peak_amount'] = live_budget.settle(db, task, result['usage'], output_limit)
+    return result
+
 
 @worker_ready.connect
 def mark_worker_ready(**kwargs):
@@ -72,9 +87,219 @@ def summarize(task, attempt, token):
 def execute(self, task_id, attempt):
     task = UUID(task_id)
     with engine.begin() as db:
+        joint_operation=db.scalar(text('SELECT operation FROM tasks WHERE id=:id'),dict(id=task))
+        if joint_operation=='joint_evaluate':
+            import joint_screens
+            joint_screens.lock_parent(db,task)
+        if joint_operation=='joint_screen' and db.scalar(text("SELECT count(*) FROM joint_children c JOIN tasks t ON t.id=c.task_id WHERE c.parent_id=:id AND t.status NOT IN ('succeeded','failed','cancelled')"),dict(id=task)):
+            return
         token = tasks.claim(db, task, attempt, self.request.hostname)
         source = db.scalar(text("SELECT source_id FROM tasks WHERE id=:id"), dict(id=task))
     if token is None:
+        return
+    if joint_operation=='paper_step':
+        import paper
+        try:
+            with engine.begin() as db:
+                tasks.finish(db,task,attempt,token,publish=lambda:paper.execute_step(db,task))
+        except (ValueError,OSError,SQLAlchemyError) as error:
+            code=str(error) if isinstance(error,ValueError) and str(error).startswith('PAPER_') else 'PAPER_EXECUTION_FAILED'
+            with engine.begin() as db: tasks.finish(db,task,attempt,token,error=code)
+        return
+    if joint_operation in ('news_import','alert_evaluate','notification_deliver'):
+        import news_alerts
+        handler={'news_import':news_alerts.import_news,'alert_evaluate':news_alerts.evaluate,'notification_deliver':news_alerts.deliver}[joint_operation]
+        try:
+            with engine.begin() as db: tasks.finish(db,task,attempt,token,publish=lambda:handler(db,task))
+        except (ValueError,OSError,SQLAlchemyError) as error:
+            code=str(error) if isinstance(error,ValueError) and str(error).startswith(('NEWS_','ALERT_','NOTIFICATION_')) else 'M4C_EXECUTION_FAILED'
+            with engine.begin() as db: tasks.finish(db,task,attempt,token,error=code)
+        return
+    if joint_operation in ('joint_screen','joint_evaluate'):
+        import joint_screens
+        try:
+            if joint_operation=='joint_evaluate':
+                with engine.begin() as db:
+                    joint_screens.lock_parent(db,task)
+                    child,parent=joint_screens.child_input(db,task)
+                from engines.tradingagents import run
+                def check_live():
+                    with engine.begin() as db:
+                        active=db.scalar(text('SELECT status FROM tasks WHERE id=:id'),dict(id=child.parent_id))
+                        return active=='queued' and tasks.live(db,task,attempt,token,renew=True)
+                output_limit=parent.inputs['model']['max_output_tokens']
+                live=parent.inputs['request']['mode']==live_budget.LIVE_MODE
+                if live:
+                    output=run_live(task,check_live,output_limit,child.evidence)
+                else:
+                    output=run(check_live,output_limit,evidence=child.evidence)
+                validated=joint_screens.validate_output(child.evidence,output,live)
+                with engine.begin() as db:
+                    joint_screens.lock_parent(db,task)
+                    def publish():
+                        joint_screens.child_input(db,task)
+                        return validated
+                    tasks.finish(db,task,attempt,token,publish=publish)
+            else:
+                with engine.begin() as db:
+                    tasks.finish(db,task,attempt,token,publish=lambda:joint_screens.aggregate(db,task))
+        except (ValueError,OSError,SQLAlchemyError) as error:
+            code=str(error)
+            if not isinstance(error,ValueError) or not (code.startswith(('JOINT_','BUDGET_','LIVE_MODEL_','DEEPSEEK_')) or code in ('ANALYSIS_STOPPED','ENGINE_TIMEOUT','ENGINE_CONTRACT_FAILED')):
+                code='JOINT_EVALUATION_FAILED'
+            with engine.begin() as db:
+                if joint_operation=='joint_evaluate': joint_screens.lock_parent(db,task)
+                tasks.finish(db,task,attempt,token,error=code)
+        finally:
+            with engine.begin() as db: joint_screens.reconcile(db)
+        return
+    with engine.connect() as db:
+        operation=db.scalar(text('SELECT operation FROM tasks WHERE id=:id'),dict(id=task))
+        versioned=bool(db.scalar(text('SELECT task_id FROM versioned_runs WHERE task_id=:id'),dict(id=task))) if operation in ('backtest','predict_backtest') else False
+    if versioned:
+        import versioned_runs
+        try:
+            with engine.connect() as db: frozen=versioned_runs.load(db,task)
+            def check_live():
+                with engine.begin() as db: return tasks.live(db,task,attempt,token,renew=True)
+            output=versioned_runs.execute(frozen,check_live)
+            with engine.begin() as db:
+                def publish():
+                    versioned_runs.load(db,task)
+                    return output
+                tasks.finish(db,task,attempt,token,publish=publish)
+        except (ValueError,OSError,SQLAlchemyError):
+            with engine.begin() as db: tasks.finish(db,task,attempt,token,error='VERSIONED_BACKTEST_FAILED')
+        return
+    if operation == 'pit_prepare':
+        import pit_data
+        try:
+            with engine.connect() as db:
+                params = db.execute(text("SELECT codes,start_date,end_date FROM pit_prepares WHERE task_id=:id"), dict(id=task)).one()
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token,
+                             publish=lambda: pit_data.result(db, task, params.codes, params.start_date, params.end_date))
+        except (ValueError, OSError, SQLAlchemyError):
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error='PIT_PREPARE_FAILED')
+        return
+    if operation == 'analysis':
+        import analyses
+        try:
+            with engine.connect() as db:
+                inputs=db.scalar(text('SELECT inputs FROM analysis_runs WHERE task_id=:id'),dict(id=task))
+            engine_result=None
+            workflow_execution = None
+            def check_live():
+                with engine.begin() as db:
+                    return tasks.live(db,task,attempt,token,renew=True)
+            if inputs.get("workflow", {}).get("graph"):
+                from engines.tradingagents import run
+                from workflow_versions import execute_graph
+                workflow_execution = execute_graph(inputs["workflow"], inputs, run, check_live)
+            if inputs['workflow_version_id']=='offline-evidence-v2':
+                from engines.tradingagents import run
+                output_limit=inputs.get('output_token_limit',512)
+                if inputs['mode']==live_budget.LIVE_MODE:
+                    import bars
+                    from datetime import date
+                    with engine.connect() as db:
+                        space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
+                        history=bars.history(db,space,True,inputs['instrument_id'],inputs['dataset_version_id'],
+                                             'raw',None,date.fromisoformat(inputs['as_of']))
+                    if not history or history['artifact_sha256']!=inputs['dataset_sha256'] or not history['items']:
+                        raise ValueError('ANALYSIS_SOURCE_CHANGED')
+                    evidence=dict(kind='single_stock',language=inputs['language'],instrument=history['provider_symbol'],
+                                  price_basis=history['price_basis'],as_of=inputs['as_of'],bars=history['items'])
+                    engine_result=run_live(task,check_live,output_limit,evidence)
+                else:
+                    engine_result=run(check_live,output_limit)
+            with engine.begin() as db:
+                tasks.finish(db,task,attempt,token,publish=lambda:analyses.report(db,task,engine_result,workflow_execution))
+        except (ValueError,OSError,SQLAlchemyError) as error:
+            code=str(error) if isinstance(error,ValueError) and str(error).startswith(('LIVE_MODEL_','DEEPSEEK_')) else 'ANALYSIS_FAILED'
+            with engine.begin() as db:
+                tasks.finish(db,task,attempt,token,error=code)
+        return
+    if operation == 'backtest':
+        import backtests
+        try:
+            with engine.connect() as db:
+                config = db.execute(text("SELECT t.workspace_id,b.strategy_id,b.config,s.params,s.provenance FROM backtests b JOIN strategies s ON s.id=b.strategy_id JOIN tasks t ON t.id=b.task_id WHERE b.task_id=:id"), dict(id=task)).one()
+            if config.config.get('engine') == 'pit':
+                import pit_backtest
+                with engine.begin() as db:
+                    tasks.finish(db, task, attempt, token, publish=lambda: pit_backtest.result(db, task))
+            elif config.config.get('engine') == 'qlib':
+                from engines.qlib_process import run
+                def check_live():
+                    with engine.begin() as db:
+                        return tasks.live(db,task,attempt,token,renew=True)
+                rows=None
+                if config.provenance:
+                    with engine.connect() as db:
+                        _,_,rows=backtests.source_rows(db,config.workspace_id,config.provenance)
+                result = run(check_live, config.params['window'],rows=rows)
+                if config.provenance:
+                    result['input_evidence']={k:config.provenance[k] for k in ('dataset_version_id','dataset_sha256','as_of')}
+                result['strategy']['id'] = str(config.strategy_id)
+                result['strategy']['provenance'] = config.provenance
+                with engine.begin() as db:
+                    tasks.finish(db,task,attempt,token,result=result)
+            else:
+                with engine.begin() as db:
+                    tasks.finish(db, task, attempt, token, publish=lambda: backtests.result(db, task))
+        except (ValueError, OSError, SQLAlchemyError):
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error='BACKTEST_FAILED')
+        return
+    if operation == 'screen':
+        import screens
+        try:
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, publish=lambda: screens.result(db, task))
+        except (ValueError, OSError, SQLAlchemyError):
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error='SCREEN_FAILED')
+        return
+    if operation == 'train':
+        import trainings
+        import datasets
+        try:
+            with engine.connect() as db:
+                row = db.execute(text("SELECT t.workspace_id,tr.dataset_id,tr.config FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"), dict(id=task)).one()
+                dataset = datasets.get(db, row.workspace_id, row.dataset_id)
+            from engines.train_process import run
+            def check_live():
+                with engine.begin() as db:
+                    return tasks.live(db, task, attempt, token, renew=True)
+            config = dict(securities=dataset['config']['securities'],
+                          sessions=dataset['config']['sessions'],
+                          seed=dataset['config']['seed'],
+                          factor_version=row.config.get('factor_version'),
+                          segments=row.config['segments'], params=row.config['params'])
+            engine_result = run(check_live, config)
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, publish=lambda: trainings.result(db, task, engine_result))
+        except (ValueError, OSError, SQLAlchemyError):
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error='TRAIN_FAILED')
+        return
+    if operation == 'predict_backtest':
+        import prediction_backtests
+        try:
+            with engine.connect() as db:
+                config, _ = prediction_backtests.load(db, task)
+            from engines.predict_backtest_process import run
+            def check_live():
+                with engine.begin() as db:
+                    return tasks.live(db, task, attempt, token, renew=True)
+            engine_result = run(check_live, config)
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, publish=lambda: prediction_backtests.result(db, task, engine_result))
+        except (ValueError, OSError, SQLAlchemyError):
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error='PREDICT_BACKTEST_FAILED')
         return
     if source:
         diagnostic = None
@@ -91,9 +316,19 @@ def execute(self, task_id, attempt):
                         if str(space)!=os.environ.get('QUANTAI_ZHITU_WORKSPACE'): raise snapshots.InvalidSample('ONLINE_STOPPED')
                         used=db.scalar(text("UPDATE online_syncs SET requests_used=requests_used+1 WHERE task_id=:task AND requests_used<2 RETURNING requests_used"),dict(task=task))
                         if used is None: raise snapshots.InvalidSample('ONLINE_REQUEST_LIMIT')
-                prepared=zhitu_online.prepare(online.start_date,online.end_date,reserve)
+                if online.provider_code is None:
+                    with engine.connect() as db:
+                        space = db.scalar(text("SELECT workspace_id FROM tasks WHERE id=:task"), dict(task=task))
+                        existing = snapshots.head(db, space, 'zhitu')
+                    prepared = zhitu_online.prepare(online.start_date, online.end_date, reserve, existing=existing)
+                else:
+                    prepared = zhitu_online.prepare(
+                        online.start_date, online.end_date, reserve, provider_code=online.provider_code,
+                    )
             else:
-                prepared = snapshots.prepare(source)
+                with engine.connect() as db:
+                    fixture_version=db.scalar(text('SELECT version FROM fixture_inputs WHERE task_id=:id'),dict(id=task))
+                prepared = snapshots.prepare(source,fixture_version) if fixture_version else snapshots.prepare(source)
             with engine.begin() as db:
                 tasks.finish(db, task, attempt, token,
                              publish=lambda: snapshots.publish(db, task, attempt, prepared))
@@ -137,12 +372,19 @@ def dispatch(publish=execute.delay):
 
 
 if __name__ == "__main__":
+    import task_schedules
+
     coordinator_instance=__import__("uuid").uuid4()
     while True:
         try:
             with engine.begin() as connection:
                 process_health.pulse(connection,'coordinator',coordinator_instance)
                 tasks.recover(connection)
+            with engine.begin() as connection:
+                import joint_screens
+                joint_screens.reconcile(connection)
+            with engine.begin() as connection:
+                task_schedules.dispatch_due(connection)
             if dispatch():
                 continue
         except SQLAlchemyError:
