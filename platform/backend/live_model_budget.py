@@ -63,3 +63,10 @@ def settle(db, task, usage, output_limit):
     if settled is None:
         raise ValueError('LIVE_MODEL_RESERVATION_MISSING')
     return str(amount)
+
+
+def release(db, task):
+    """Drop an unsettled reservation so a failed call does not keep the peak hold."""
+    db.execute(text("SELECT pg_advisory_xact_lock(19472026, 10)"))
+    db.execute(text("DELETE FROM live_model_calls WHERE task_id=:task AND input_tokens IS NULL"),
+               dict(task=task))

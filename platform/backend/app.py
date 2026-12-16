@@ -666,6 +666,8 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
                 "outputTokens": usage.get("completion_tokens"),
             }, deepseek_evidence.OUTPUT_LIMIT)
     except ValueError as exc:
+        with engine.begin() as budget_db:
+            live_model_budget.release(budget_db, call_id)
         code = str(exc)
         status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
         return reply(req, status=status, code=code)

@@ -6,7 +6,7 @@ import httpx
 
 from live_model_budget import MODEL
 
-OUTPUT_LIMIT = 768
+OUTPUT_LIMIT = 1536
 
 
 def require_enabled():
@@ -34,10 +34,12 @@ def analyze(history):
             payload = response.json()
             choice = payload['choices'][0]
             content = choice['message']['content']
-            if choice['finish_reason'] != 'stop' or not isinstance(content, str) or not content.strip():
+            # length = hit max_tokens; still usable when content is present.
+            if choice['finish_reason'] not in ('stop', 'length') or not isinstance(content, str) or not content.strip():
                 raise ValueError
             return dict(kind='deepseek_market_report', schema_version=1, provider='DeepSeek',
                         model=payload['model'], usage=payload['usage'], analysis=content,
+                        truncated=choice['finish_reason'] == 'length',
                         as_of=history['items'][-1]['trade_date'], evidence=history)
     except httpx.HTTPStatusError as exc:
         code = {401: 'DEEPSEEK_KEY_REJECTED', 402: 'DEEPSEEK_BALANCE_REQUIRED',
