@@ -1,4 +1,4 @@
-"""Synthetic news, frozen rule observations and independent in-app delivery."""
+"""Synthetic and public news, frozen rule observations and independent in-app delivery."""
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
 from decimal import Decimal as D
@@ -15,6 +15,11 @@ TZ=timezone(timedelta(hours=8))
 LABELS=('positive','negative','mixed','unassessed')
 WORDS={'positive':['approved','expansion'],'negative':['cancelled','delay']}
 ALGORITHM='synthetic-keywords-v1'
+CN_WORDS={'positive':['增长','预增','扭亏','中标','获批','回购','增持','分红','签署','突破','上调','创新高'],
+          'negative':['下滑','预亏','亏损','减持','处罚','立案','诉讼','违规','下调','终止','风险提示','退市','冻结','质押']}
+CN_ALGORITHM='cn-keywords-v1'
+PUBLIC_ORIGIN='public_scraped'
+PUBLIC_RESTRICTIONS=['scraped_public_unlicensed','personal_only','summary_link_only']
 RULE_ALGORITHM='paper-observation-threshold-v1'
 
 
@@ -40,7 +45,18 @@ def fixtures(version):
     return rows
 
 
+def annotate_cn(content):
+    text_value=' '.join((content['title']['zh'],content['summary']['zh']))
+    counts={term:text_value.count(term) for words in CN_WORDS.values() for term in words}
+    positive={t for t in CN_WORDS['positive'] if counts[t]};negative={t for t in CN_WORDS['negative'] if counts[t]}
+    label='mixed' if positive and negative else 'positive' if positive else 'negative' if negative else 'unassessed'
+    return dict(algorithm=CN_ALGORITHM,dictionary_sha256=digest(CN_WORDS),label=label,matched_terms=sorted(positive|negative),
+                coverage=dict(matched_occurrences=sum(counts.values()),token_count=len(text_value)),
+                synthetic=False,external_calls=0,not_live_sentiment=True)
+
+
 def annotate(content):
+    if content.get('origin')==PUBLIC_ORIGIN: return annotate_cn(content)
     text_value=' '.join((content['title']['en'],content['summary']['en'],(content['body'] or {}).get('en','')))
     tokens=re.findall('[a-z]+',text_value.lower())
     positive=set(tokens)&set(WORDS['positive']);negative=set(tokens)&set(WORDS['negative'])
@@ -51,7 +67,15 @@ def annotate(content):
 
 
 class Import(BaseModel,extra='forbid'):
+    source:Literal['fixture','cninfo','eastmoney','cls','wallstreetcn']='fixture'
     fixture_version:Literal['synthetic-news-v1','synthetic-news-v2']='synthetic-news-v1'
+    code:str|None=Field(default=None,pattern=r'^\d{6}\.(SH|SZ)$')
+    limit:int=Field(default=20,ge=1,le=50,strict=True)
+
+    @model_validator(mode='after')
+    def valid(self):
+        if (self.source in ('cninfo','eastmoney'))!=(self.code is not None): raise ValueError('code')
+        return self
 
 
 class RuleConfig(BaseModel,extra='forbid'):
@@ -121,7 +145,9 @@ def submit_task(db,space,user,key,operation,inputs):
 
 
 def submit_import(db,space,user,key,body):
-    lock(db,space);inputs=dict(fixture_version=body.fixture_version,rows=fixtures(body.fixture_version),synthetic=True,external_calls=0)
+    lock(db,space)
+    if body.source=='fixture': inputs=dict(fixture_version=body.fixture_version,rows=fixtures(body.fixture_version),synthetic=True,external_calls=0)
+    else: inputs=dict(source=body.source,code=body.code,limit=body.limit,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
     identifier,created=submit_task(db,space,user,key,'news_import',inputs)
     if created: db.execute(text('INSERT INTO news_imports VALUES (:id,CAST(:i AS jsonb),:h)'),dict(id=identifier,i=encoded(inputs),h=digest(inputs)))
     return identifier,created
@@ -158,15 +184,18 @@ def news(db,space,user,as_of=None,instrument=None,label=None,before=None,limit=2
         if instrument and instrument not in value['content']['instruments'] or label and value['annotation']['label']!=label: continue
         visible.append(value)
         if len(visible)==limit: break
-    return dict(items=visible,next_cursor=visible[-1]['id'] if len(visible)==limit else None,as_of=cutoff.isoformat(),synthetic=True)
+    return dict(items=visible,next_cursor=visible[-1]['id'] if len(visible)==limit else None,as_of=cutoff.isoformat(),
+                synthetic=all(v['content'].get('origin')!=PUBLIC_ORIGIN for v in visible))
 
 
 def topics(db, space, user, as_of=None):
     cutoff = aware(as_of or datetime.now(UTC))
     grouped = {}
     cursor = None
+    synthetic = True
     while True:
         page = news(db, space, user, cutoff, before=cursor, limit=50)
+        synthetic = synthetic and page["synthetic"]
         for entry in page["items"]:
             for symbol in set(entry["content"]["instruments"]):
                 counts = grouped.setdefault(symbol, dict(positive=0, negative=0, mixed=0, unassessed=0))
@@ -176,27 +205,56 @@ def topics(db, space, user, as_of=None):
             break
     return dict(items=[dict(instrument=symbol, total=sum(counts.values()), **counts)
                        for symbol, counts in sorted(grouped.items())],
-                as_of=cutoff.isoformat(), synthetic=True)
+                as_of=cutoff.isoformat(), synthetic=synthetic)
 
 
-def import_news(db,task):
+def public_rows(source,code,limit,retrieved,fetch=None):
+    """Fetch a bounded public page and shape it like fixture rows (summary and link only)."""
+    if fetch is None:
+        import public_news
+        fetch=public_news.fetch
+    rows=[]
+    for raw in fetch(source,code,limit):
+        published=aware(raw['published_at'])
+        # cninfo only dates announcements; treat them as known by the end of that day, never after retrieval.
+        date_only=source=='cninfo' and (published.hour,published.minute,published.second)==(0,0,0)
+        available=published.replace(hour=23,minute=59,second=59) if date_only else published
+        available=max(published,min(available,retrieved))
+        summary=raw['summary'] or ''
+        content=dict(title={'zh':raw['title'],'en':raw['title']},summary={'zh':summary,'en':summary},body=None,
+                     rights='summary_link_only',instruments=raw['instruments'],origin=PUBLIC_ORIGIN,language='zh',provider=raw['source_id'])
+        rows.append(dict(content=content,source=dict(source_id=raw['source_id'],canonical_uri=raw['url'],
+                                                     published_at=published.isoformat(),available_at=available.isoformat())))
+    return rows
+
+
+def import_news(db,task,fetch=None):
     r=db.execute(text('SELECT i.*,t.workspace_id,t.owner_id,t.input_hash,t.created_at FROM news_imports i JOIN tasks t ON t.id=i.task_id WHERE i.task_id=:id'),dict(id=task)).one()
+    public=r.inputs.get('source') not in (None,'fixture')
+    if digest(r.inputs)!=r.sha256 or r.sha256!=r.input_hash or not public and r.inputs['rows']!=fixtures(r.inputs['fixture_version']): raise ValueError('NEWS_IMPORT_INTEGRITY')
+    if public:
+        retrieved=datetime.now(UTC)
+        try: rows=public_rows(r.inputs['source'],r.inputs['code'],r.inputs['limit'],retrieved,fetch)
+        except ValueError as error: raise ValueError(str(error) if str(error).startswith('NEWS_') else 'NEWS_FETCH_FAILED') from None
+    else: rows=r.inputs['rows']
     lock(db,r.workspace_id)
-    if digest(r.inputs)!=r.sha256 or r.sha256!=r.input_hash or r.inputs['rows']!=fixtures(r.inputs['fixture_version']): raise ValueError('NEWS_IMPORT_INTEGRITY')
     added=added_sources=0;members=[]
-    for entry in r.inputs['rows']:
+    for entry in rows:
         content=entry['content'];annotation=annotate(content);fingerprint=digest(content)
         if content['rights']=='summary_link_only' and content['body'] is not None: raise ValueError('NEWS_RETENTION_INVALID')
         identifier=db.scalar(text('INSERT INTO news_items(workspace_id,owner_id,content,sha256,annotation,annotation_sha256) VALUES (:s,:u,CAST(:c AS jsonb),:h,CAST(:a AS jsonb),:ah) ON CONFLICT(workspace_id,owner_id,sha256) DO NOTHING RETURNING id'),dict(s=r.workspace_id,u=r.owner_id,c=encoded(content),h=fingerprint,a=encoded(annotation),ah=digest(annotation)))
         if identifier: added+=1
         else: identifier=db.scalar(text('SELECT id FROM news_items WHERE workspace_id=:s AND owner_id=:u AND sha256=:h'),dict(s=r.workspace_id,u=r.owner_id,h=fingerprint))
-        source=entry['source'];payload=dict(source,item_sha256=fingerprint,retrieved_at=r.created_at.isoformat(),fixture_version=r.inputs['fixture_version'],import_task_id=str(task))
+        source=entry['source']
+        if public: payload=dict(source,item_sha256=fingerprint,retrieved_at=retrieved.isoformat(),restrictions=PUBLIC_RESTRICTIONS,import_task_id=str(task))
+        else: payload=dict(source,item_sha256=fingerprint,retrieved_at=r.created_at.isoformat(),fixture_version=r.inputs['fixture_version'],import_task_id=str(task))
         source_id=db.scalar(text('INSERT INTO news_sources(item_id,source_id,canonical_uri,payload,sha256) VALUES (:id,:source,:uri,CAST(:p AS jsonb),:h) ON CONFLICT(item_id,source_id,canonical_uri) DO NOTHING RETURNING id'),dict(id=identifier,source=source['source_id'],uri=source['canonical_uri'],p=encoded(payload),h=digest(payload)))
         if source_id: added_sources+=1
         else: source_id=db.scalar(text('SELECT id FROM news_sources WHERE item_id=:id AND source_id=:s AND canonical_uri=:uri'),dict(id=identifier,s=source['source_id'],uri=source['canonical_uri']))
         item(db,r.workspace_id,r.owner_id,identifier)
         db.execute(text('INSERT INTO news_import_members VALUES (:t,:s) ON CONFLICT DO NOTHING'),dict(t=task,s=source_id))
         members.append(dict(item_id=str(identifier),source_id=str(source_id)))
+    if public: return dict(kind='public_news_import',source=r.inputs['source'],code=r.inputs['code'],fetched=len(rows),added_items=added,added_sources=added_sources,members=members,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
     return dict(kind='synthetic_news_import',fixture_version=r.inputs['fixture_version'],added_items=added,added_sources=added_sources,members=members,synthetic=True,external_calls=0)
 
 

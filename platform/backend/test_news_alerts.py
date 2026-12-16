@@ -78,6 +78,42 @@ def test_news_import_keys_pagination_and_cancel(client):
     assert len(client.get('/api/v1/news').json()['data']['items'])==3
 
 
+def test_public_news_import_keeps_summary_link_and_availability(client,monkeypatch):
+    import public_news
+    calls=[]
+    def fetch(source,code,limit):
+        calls.append((source,code,limit))
+        if source=='cls': raise public_news.Rejected('NEWS_NETWORK_FAILED')
+        return [dict(source_id='cninfo',external_id='1',title='关于股份回购获批的公告',summary=None,url='https://www.cninfo.com.cn/a',
+                     published_at='2024-01-02T00:00:00+08:00',instruments=['CN:SH:600519']),
+                dict(source_id='cninfo',external_id='2',title='风险提示公告',summary='减持',url='https://www.cninfo.com.cn/b',
+                     published_at='2024-01-03T00:00:00+08:00',instruments=['CN:SH:600519'])]
+    monkeypatch.setattr(public_news,'fetch',fetch)
+    sign_in(client)
+    assert post(client,'news-imports',dict(source='cninfo')).status_code==422
+    assert post(client,'news-imports',dict(source='cls',code='600519.SH')).status_code==422
+    response=post(client,'news-imports',dict(source='cninfo',code='600519.SH',limit=5))
+    identifier=response.json()['data']['task_id'];worker.execute.run(identifier,1)
+    result=client.get('/api/v1/tasks/'+identifier).json()['data']
+    assert result['status']=='succeeded',result
+    assert result['result']['kind']=='public_news_import' and result['result']['added_items']==2 and result['result']['external_calls']==1
+    assert calls==[('cninfo','600519.SH',5)]
+    early=client.get('/api/v1/news',params={'as_of':'2024-01-02T23:59:59+08:00','instrument':'CN:SH:600519'}).json()['data']
+    assert early['synthetic'] is False and len(early['items'])==1
+    item=early['items'][0]
+    assert item['content']['body'] is None and item['content']['rights']=='summary_link_only'
+    assert item['annotation']['algorithm']==n.CN_ALGORITHM and item['annotation']['label']=='positive'
+    assert item['sources'][0]['canonical_uri']=='https://www.cninfo.com.cn/a' and 'personal_only' in item['sources'][0]['restrictions']
+    assert len(client.get('/api/v1/news',params={'as_of':'2024-01-04T00:00:00+08:00'}).json()['data']['items'])==2
+    assert client.get('/api/v1/news',params={'instrument':'CN:XX:600519'}).status_code==422
+    again=post(client,'news-imports',dict(source='cninfo',code='600519.SH',limit=5)).json()['data']['task_id']
+    worker.execute.run(again,1)
+    assert client.get('/api/v1/tasks/'+again).json()['data']['result']['added_items']==0
+    failed=post(client,'news-imports',dict(source='cls')).json()['data']['task_id'];worker.execute.run(failed,1)
+    task=client.get('/api/v1/tasks/'+failed).json()['data']
+    assert task['status']=='failed' and task['error_code']=='NEWS_NETWORK_FAILED'
+
+
 def test_numeric_rule_observations_and_independent_delivery(client):
     _,a=paper_setup(client)
     r1=rule(client,a);r2=rule(client,a,name='Cash',kind='cash_available',instrument=None,threshold='100000')

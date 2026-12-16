@@ -344,6 +344,45 @@ function DailyChange({ quote }: { quote?: DailyQuote }) {
   </span>
 }
 
+type RealtimeQuote = {
+  provider_code: string
+  trading: boolean
+  price: number | null
+  previous_close: number
+  change: number | null
+  change_pct: number | null
+  volume_shares: number | null
+  amount_cny: number
+  as_of: string
+  retrieved_at: string
+}
+
+function StockRealtime({ instrumentId }: { instrumentId: string }) {
+  const { tn, tf, t } = useLabels()
+  const quote = useLoad<RealtimeQuote>('instruments/' + instrumentId + '/realtime')
+  const data = quote.data
+  const pct = data?.change_pct
+  const number = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2 })
+  return <Panel title={tf('ui.realtimeTitle')} testId="stock-realtime"
+    extra={<Button size="small" icon={<ReloadOutlined />} loading={quote.loading} onClick={quote.reload}>{t('reload')}</Button>}>
+    <Loadable loading={quote.loading && !data} error={quote.error} reload={quote.reload}>
+      {data && <>
+        <KpiRow>
+          <KpiCard label={tf('ui.realtimePrice')} value={data.trading ? data.price : tf('ui.realtimeSuspended')}
+            foot={data.provider_code} />
+          <KpiCard label={tn('common.changePct')} value={pct == null ? '—' :
+            <span className={pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat'}>
+              {new Intl.NumberFormat(undefined, { signDisplay: 'exceptZero', maximumFractionDigits: 2 }).format(pct)}%
+            </span>} foot={`${tf('ui.preClose')} ${data.previous_close}`} />
+          <KpiCard label={tf('ui.volume')} value={data.volume_shares == null ? '—' : number.format(data.volume_shares)} />
+          <KpiCard label={tf('ui.turnover')} value={number.format(data.amount_cny)} />
+        </KpiRow>
+        <p className="qa-dim formal-note">{tf('ui.realtimeNote').replace('{{asOf}}', data.as_of)}</p>
+      </>}
+    </Loadable>
+  </Panel>
+}
+
 function StockReports({ instrumentId }: { instrumentId: string }) {
   const { tf } = useLabels()
   const reports = useLoad<{ items: ReportItem[] }>('reports?instrument_id=' + encodeURIComponent(instrumentId))
@@ -480,6 +519,7 @@ export function StockDetailPage() {
         )}
         <Tabs items={[
           { key: 'quote', label: tn('stock.tabs.quote'), children: <>
+            {detail.data?.mappings.some((m) => m.provider === 'zhitu') && <StockRealtime instrumentId={instrumentId} />}
             {latest && <KpiRow>
                 <KpiCard label={tf('ui.close')} value={latest.close} foot={latest.trade_date} />
                 <KpiCard label={tn('common.changePct')} value={<DailyChange quote={latest} />} />

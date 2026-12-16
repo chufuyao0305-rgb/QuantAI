@@ -1,10 +1,10 @@
-"""Shared, non-resetting cap for the first DeepSeek rollout."""
+"""Shared DeepSeek cap per calendar month (Asia/Shanghai), D-049."""
 import os
 from decimal import Decimal
 
 from sqlalchemy import text
 
-LIMIT = Decimal('10')
+LIMIT = Decimal('20')
 MODEL = 'deepseek-flash'
 PRICE_VERSION = 'deepseek-flash-peak-2026-12-15'
 CONTEXT_TOKENS = 1_048_576
@@ -26,7 +26,10 @@ def maximum_cost(output_limit):
 
 def check_available(db, output_limit):
     amount = maximum_cost(output_limit)
-    spent = db.scalar(text("SELECT COALESCE(sum(amount), 0) FROM live_model_calls"))
+    spent = db.scalar(text("""
+        SELECT COALESCE(sum(amount), 0) FROM live_model_calls
+        WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
+    """))
     if spent + amount > LIMIT:
         raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
     return amount

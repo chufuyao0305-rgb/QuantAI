@@ -36,19 +36,31 @@ def load(db, space, dataset_id):
         raise ValueError("PIT_DATASET_CHANGED")
     bars = pq.read_table(BufferReader(bar_bytes), use_threads=False).to_pylist()
     fundamentals = pq.read_table(BufferReader(fund_bytes), use_threads=False).to_pylist()
+    valuations = []
+    if "valuations" in manifest["files"]:
+        val_bytes = (folder / "valuations.parquet").read_bytes()
+        if sha256(val_bytes).hexdigest() != manifest["files"]["valuations"]["sha256"]:
+            raise ValueError("PIT_DATASET_CHANGED")
+        valuations = pq.read_table(BufferReader(val_bytes), use_threads=False).to_pylist()
     universe = {inst: (date.fromisoformat(d) if d else None)
                 for inst, d in manifest["universe"].items()}
-    return dict(bars=bars, fundamentals=fundamentals, universe=universe, manifest=manifest)
+    delisting = {inst: (date.fromisoformat(d) if d else None)
+                 for inst, d in manifest.get("delisting", {}).items()}
+    return dict(bars=bars, fundamentals=fundamentals, valuations=valuations, universe=universe,
+                delisting=delisting, manifest=manifest)
 
 
 def bars_for_strategy(dataset):
     """Raw bars in the shape `backtests._run_backtest` consumes, survivorship-filtered."""
     listing = dataset["universe"]
+    delisting = dataset.get("delisting", {})
     rows = []
     for bar in dataset["bars"]:
         listed = listing.get(bar["instrument"])
-        if listed is not None and date.fromisoformat(bar["date"]) < listed:
-            continue  # not yet listed: excluded from the as-of universe
+        delisted = delisting.get(bar["instrument"])
+        day = date.fromisoformat(bar["date"])
+        if listed is not None and day < listed or delisted is not None and day > delisted:
+            continue  # outside the as-of listing window
         rows.append(dict(instrument_id=bar["instrument"], date=bar["date"],
                          open=bar["open"], high=bar["high"], low=bar["low"], close=bar["close"],
                          volume=bar["volume_shares"]))

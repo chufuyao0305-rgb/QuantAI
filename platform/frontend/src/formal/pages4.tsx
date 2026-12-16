@@ -914,6 +914,7 @@ type NewsArticle = {
     summary: Record<string, string>
     body: Record<string, string> | null
     instruments: string[]
+    origin?: string
   }
   annotation: {
     algorithm: string
@@ -1007,6 +1008,11 @@ type EvaluationEntry = { task_id: string; status: string; integrity_valid: boole
 type InboxEntry = { id: string; integrity_valid: boolean; notification: InboxNotice | null }
 const NEWS_INSTRUMENTS = ['SYNTH_0', 'SYNTH_1', 'SYNTH_2', 'SYNTH_3']
 const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
+const NEWS_SOURCES = ['fixture', 'cninfo', 'eastmoney', 'cls', 'wallstreetcn']
+const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
+const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'
+const newsLabelKey = (n: NewsArticle) => (isPublicNews(n) ? 'm4c_cnlabel_' : 'm4c_label_') + n.annotation.label
+const shanghaiNow = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19)
 
 export function NewsAlertsPage() {
   const { api, onExpired } = useFormal()
@@ -1025,7 +1031,9 @@ export function NewsAlertsPage() {
   const [error, setError] = useState('')
   const [loaded, setLoaded] = useState(false)
   const [fixture, setFixture] = useState('synthetic-news-v1')
-  const [importTask, setImportTask] = useState<{ id: string; status: string }>()
+  const [newsSource, setNewsSource] = useState('fixture')
+  const [newsCode, setNewsCode] = useState('')
+  const [importTask, setImportTask] = useState<{ id: string; status: string; public: boolean }>()
   const [asOf, setAsOf] = useState('2024-01-02T15:00')
   const [cutoff, setCutoff] = useState('2024-01-02T15:00:00+08:00')
   const [symbolFilter, setSymbolFilter] = useState('')
@@ -1141,7 +1149,12 @@ export function NewsAlertsPage() {
       try {
         if (importTask && pending(importTask.status)) {
           const task = await api<{ status: string }>('tasks/' + importTask.id)
-          setImportTask({ id: importTask.id, status: task.status })
+          setImportTask({ ...importTask, status: task.status })
+          if (importTask.public && task.status === 'succeeded') {
+            const now = shanghaiNow()
+            setAsOf(now)
+            setCutoff(now + '+08:00')
+          }
         }
         refresh((n) => n + 1)
       } catch (e) {
@@ -1151,12 +1164,21 @@ export function NewsAlertsPage() {
     return () => clearTimeout(timer)
   }, [importTask, evaluations, alerts])
 
+  const perStock = PER_STOCK_SOURCES.includes(newsSource)
+  const codeValid = /^\d{6}\.(SH|SZ)$/.test(newsCode)
+
   async function importNews() {
-    const s = 'import:' + fixture
+    const publicSource = newsSource !== 'fixture'
+    const body = !publicSource
+      ? { fixture_version: fixture }
+      : perStock
+        ? { source: newsSource, code: newsCode, limit: 20 }
+        : { source: newsSource, limit: 20 }
+    const s = 'import:' + (publicSource ? newsSource + ':' + (perStock ? newsCode : '') : fixture)
     await action(async () => {
-      const r = await api<{ task_id: string }>('news-imports', { fixture_version: fixture }, key(s))
+      const r = await api<{ task_id: string }>('news-imports', body, key(s))
       keys.current.delete(s)
-      setImportTask({ id: r.task_id, status: 'queued' })
+      setImportTask({ id: r.task_id, status: 'queued', public: publicSource })
       refresh((n) => n + 1)
     })
   }
@@ -1331,18 +1353,39 @@ export function NewsAlertsPage() {
             <div className="formal-inner-toolbar">
               <div className="formal-toolbar">
                 <Select
-                  style={{ width: 210 }}
-                  aria-label={t('m4cFixture')}
+                  style={{ width: 170 }}
+                  aria-label={t('m4cSourceKind')}
                   disabled={busy}
-                  value={fixture}
-                  onChange={setFixture}
-                  options={[
-                    { value: 'synthetic-news-v1', label: 'synthetic-news-v1' },
-                    { value: 'synthetic-news-v2', label: 'synthetic-news-v2' },
-                  ]}
+                  value={newsSource}
+                  onChange={setNewsSource}
+                  options={NEWS_SOURCES.map((s) => ({ value: s, label: t('m4c_src_' + s) }))}
                 />
-                <Button disabled={busy} onClick={() => void importNews()}>
-                  {t('m4cImport')}
+                {newsSource === 'fixture' && (
+                  <Select
+                    style={{ width: 210 }}
+                    aria-label={t('m4cFixture')}
+                    disabled={busy}
+                    value={fixture}
+                    onChange={setFixture}
+                    options={[
+                      { value: 'synthetic-news-v1', label: 'synthetic-news-v1' },
+                      { value: 'synthetic-news-v2', label: 'synthetic-news-v2' },
+                    ]}
+                  />
+                )}
+                {perStock && (
+                  <Input
+                    style={{ width: 150 }}
+                    aria-label={t('m4cCode')}
+                    placeholder="600519.SH"
+                    disabled={busy}
+                    value={newsCode}
+                    status={newsCode && !codeValid ? 'error' : undefined}
+                    onChange={(e) => setNewsCode(e.target.value.trim().toUpperCase())}
+                  />
+                )}
+                <Button disabled={busy || (perStock && !codeValid)} onClick={() => void importNews()}>
+                  {t(newsSource === 'fixture' ? 'm4cImport' : 'm4cImportPublic')}
                 </Button>
                 <span className="qa-dim formal-note">{t('m4cImportStatus')}</span>
                 {importTask && (
@@ -1357,6 +1400,7 @@ export function NewsAlertsPage() {
                     )}
                   </>
                 )}
+                {newsSource !== 'fixture' && <span className="qa-dim formal-note">{t('m4cPublicNote')}</span>}
               </div>
               <div className="formal-toolbar">
                 <span className="qa-dim formal-note">{t('m4cAsOf')}</span>
@@ -1381,7 +1425,13 @@ export function NewsAlertsPage() {
                   aria-label={t('m4cSymbol')}
                   value={symbolFilter}
                   onChange={setSymbolFilter}
-                  options={[{ value: '', label: t('m4cAny') }, ...NEWS_INSTRUMENTS.map((s) => ({ value: s, label: s }))]}
+                  options={[
+                    { value: '', label: t('m4cAny') },
+                    ...[...new Set([...NEWS_INSTRUMENTS, ...articles.flatMap((a) => a.content.instruments)])].map((s) => ({
+                      value: s,
+                      label: s,
+                    })),
+                  ]}
                 />
                 <Select
                   style={{ width: 190 }}
@@ -1424,7 +1474,7 @@ export function NewsAlertsPage() {
                   {
                     title: t('m4cAnnotation'),
                     width: 170,
-                    render: (_v, n) => <Tag>{t('m4c_label_' + n.annotation.label)}</Tag>,
+                    render: (_v, n) => <Tag>{t(newsLabelKey(n))}</Tag>,
                   },
                   {
                     title: t('m4cSymbol'),
@@ -1849,10 +1899,12 @@ export function NewsAlertsPage() {
               <Alert type="warning" showIcon message={t('m4cHint')} />
               <h3 style={{ marginTop: 12 }}>{article.content.title[lang]}</h3>
               <p>{article.content.summary[lang]}</p>
-              <p className="qa-dim formal-note">{article.content.body?.[lang] ?? t('m4cSummaryOnly')}</p>
+              <p className="qa-dim formal-note">
+                {article.content.body?.[lang] ?? t(isPublicNews(article) ? 'm4cPublicNote' : 'm4cSummaryOnly')}
+              </p>
               <Descriptions column={1} size="small" bordered>
                 <Descriptions.Item label={t('m4cAnnotation')}>
-                  {article.annotation.algorithm} · {t('m4c_label_' + article.annotation.label)}
+                  {article.annotation.algorithm} · {t(newsLabelKey(article))}
                 </Descriptions.Item>
                 <Descriptions.Item label={t('m4cMatched')}>
                   {article.annotation.matched_terms.join(', ') || '—'} / {article.annotation.coverage.matched_occurrences}{' '}
@@ -1876,7 +1928,15 @@ export function NewsAlertsPage() {
                     render: (_v: string, s) => (
                       <div>
                         <strong>{s.source_id}</strong>
-                        <div className="qa-mono qa-small qa-dim">{s.canonical_uri}</div>
+                        <div className="qa-mono qa-small qa-dim">
+                          {s.canonical_uri.startsWith('https://') ? (
+                            <a href={s.canonical_uri} target="_blank" rel="noopener noreferrer nofollow">
+                              {s.canonical_uri}
+                            </a>
+                          ) : (
+                            s.canonical_uri
+                          )}
+                        </div>
                       </div>
                     ),
                   },

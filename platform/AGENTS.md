@@ -118,3 +118,10 @@ M3-A已在本机合成探索范围验收。用户已明确要求按docs/CLAUDE-M
 ## 正式前端按原型结构开发（2026-12-15 用户要求）
 
 用户明确「需要按原型进行开发」，并确认全量 16 模块逐页对齐原型、无后端能力的页面保留并标注「未接入」。正式入口 `/`（`index.html`、`workspace.html`）使用 `src/formal/`：壳层、16 个一级菜单、路由路径与页面布局以原型 `src/layout/AppLayout.tsx`、`src/App.tsx`、`src/pages/*` 为基线，复用原型设计 token 与双语词条；业务组件沿用 `src/identity/` 的真实 API 逻辑。正式页面不引入 `src/mock`、不展示演示数据；未接入页面必须明确标注，不得用 Mock 填充。原型 `/prototype.html#/dashboard` 仅作交互参考保留。执行入口与逐页状态见 `docs/FRONTEND-PROTOTYPE-REMAINING.md`。
+
+## baostock、实时行情、DeepSeek 与公开资讯（2026-12-16 用户授权，D-049）
+
+- baostock 估值历史与上市/退市日接入时点数据集，在 Qlib 环境子进程运行。
+- 智兔免费档实时行情按需单证券读取，不轮询、不自动重试。
+- DeepSeek 真实调用开启，每自然月 20 元硬上限；凭据仍只在 Git 忽略的 `backend/deepseek.env.local`。
+- 资讯：巨潮公告、东方财富个股新闻、财联社电报、华尔街见闻快讯手动导入，只存标题/摘要/链接，标注 `scraped_public_unlicensed` + `personal_only`。

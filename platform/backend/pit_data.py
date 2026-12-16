@@ -2,8 +2,9 @@
 
 Produces an immutable point-in-time dataset for a bounded A-share universe:
 raw daily bars (Tencent public scraping, full history, `available_at` = the
-bar's own close), Sina qfq/hfq adjustment factors, and Zhitu fundamentals
-(statements with `disclosed_at` = `plrq`). Authorized by D-047/D-048.
+bar's own close), Sina qfq/hfq adjustment factors, Zhitu fundamentals
+(statements with `disclosed_at` = `plrq`) and baostock daily valuations plus
+listing/delisting dates. Authorized by D-047/D-048/D-049.
 """
 from datetime import date, datetime
 from hashlib import sha256
@@ -37,6 +38,7 @@ RESTRICTIONS = [
     "universe_coverage_bounded",
     "observed_calendar_not_exchange_calendar",
 ]
+VALUATION_RESTRICTION = "valuation_ttm_disclosure_basis_unverified"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -167,37 +169,77 @@ def fundamentals(code, token, reserve):
     return rows
 
 
-def build(bars, fundamentals, universe_rows, start, end, factors, requests_used):
-    """Produce bars.parquet + fundamentals.parquet + manifest.json bytes."""
-    bar_out = pa.BufferOutputStream()
-    pq.write_table(pa.Table.from_pylist(bars), bar_out)
-    bar_data = bar_out.getvalue().to_pybytes()
+def valuations(codes, start, end, reserve, fetch=None):
+    """baostock daily valuations and listing/delisting dates for the universe (one session)."""
+    for _ in codes:
+        reserve()
+        reserve()
+    if fetch is None:
+        from engines import baostock_process
+        fetch = baostock_process.run
+    result = fetch(list(codes), start, end)
+    rows = []
+    for row in result["valuations"]:
+        instrument, _, _ = snapshots.zhitu_identity(row["code"])
+        rows.append(dict(instrument=instrument, date=row["date"], close=row["close"],
+                         pe_ttm=row["pe_ttm"], pb_mrq=row["pb_mrq"], ps_ttm=row["ps_ttm"],
+                         pcf_ncf_ttm=row["pcf_ncf_ttm"], turnover_pct=row["turnover_pct"],
+                         trading=row["trading"], is_st=row["is_st"],
+                         available_at=f"{row['date']}T15:00:00+08:00"))
+    basics = {}
+    for code, basic in result["basics"].items():
+        instrument, _, _ = snapshots.zhitu_identity(code)
+        basics[instrument] = dict(
+            name=basic["name"], listed=basic["listed"],
+            ipo_date=date.fromisoformat(basic["ipo_date"]) if basic["ipo_date"] else None,
+            out_date=date.fromisoformat(basic["out_date"]) if basic["out_date"] else None)
+    return rows, basics
 
-    fund_out = pa.BufferOutputStream()
-    pq.write_table(pa.Table.from_pylist(fundamentals), fund_out)
-    fund_data = fund_out.getvalue().to_pybytes()
+
+def _parquet(rows):
+    out = pa.BufferOutputStream()
+    pq.write_table(pa.Table.from_pylist(rows), out)
+    return out.getvalue().to_pybytes()
+
+
+def build(bars, fundamentals, universe_rows, start, end, factors, requests_used, valuation_rows=None):
+    """Produce bars/fundamentals/valuations parquet + manifest.json bytes."""
+    bar_data = _parquet(bars)
+    fund_data = _parquet(fundamentals)
+    val_data = _parquet(valuation_rows) if valuation_rows else None
+    files = dict(
+        bars=dict(sha256=sha256(bar_data).hexdigest(), size_bytes=len(bar_data)),
+        fundamentals=dict(sha256=sha256(fund_data).hexdigest(), size_bytes=len(fund_data)),
+    )
+    restrictions = list(RESTRICTIONS)
+    if val_data is not None:
+        files["valuations"] = dict(sha256=sha256(val_data).hexdigest(), size_bytes=len(val_data))
+        restrictions.append(VALUATION_RESTRICTION)
 
     manifest = dict(
-        schema_version=1, source_id=SOURCE_ID, currency="CNY",
+        schema_version=2 if val_data is not None else 1, source_id=SOURCE_ID, currency="CNY",
         price_basis=["raw"], volume_unit="shares", price_source="tencent_public_scraped",
         unit_evidence="declared",
         start_date=start.isoformat(), end_date=end.isoformat(),
         instrument_count=len(universe_rows), rows=len(bars), fundamental_rows=len(fundamentals),
-        backtest_allowed=True, restrictions=RESTRICTIONS,
+        backtest_allowed=True, restrictions=restrictions,
         adjust_factors=factors,
         provenance=dict(capture=dict(requests_used=requests_used)),
-        files=dict(
-            bars=dict(sha256=sha256(bar_data).hexdigest(), size_bytes=len(bar_data)),
-            fundamentals=dict(sha256=sha256(fund_data).hexdigest(), size_bytes=len(fund_data)),
-        ),
+        files=files,
         universe={row["instrument_id"]: (row["listing_date"].isoformat() if row.get("listing_date") else None)
                   for row in universe_rows},
     )
+    if val_data is not None:
+        manifest.update(valuation_rows=len(valuation_rows), valuation_source="baostock_public",
+                        delisting={row["instrument_id"]: (row["delisting_date"].isoformat()
+                                                          if row.get("delisting_date") else None)
+                                   for row in universe_rows})
     raw = snapshots.encode(manifest)
-    return bar_data, fund_data, raw
+    return bar_data, fund_data, raw, val_data
 
 
-def prepare(codes, start, end, token=None, reserve=None, with_listing=True):
+def prepare(codes, start, end, token=None, reserve=None, with_listing=True, with_valuations=True,
+            valuation_fetch=None):
     """Fetch + build a point-in-time dataset for a bounded universe. No DB writes."""
     if token is None:
         token = load_token()
@@ -212,6 +254,8 @@ def prepare(codes, start, end, token=None, reserve=None, with_listing=True):
         if budget["used"] > MAX_REQUESTS:
             raise snapshots.InvalidSample("ONLINE_REQUEST_BUDGET_EXCEEDED")
 
+    valuation_rows, basics = (valuations(codes, start, end, reserve, valuation_fetch)
+                              if with_valuations else (None, {}))
     bars, fund, universe_rows, factors = [], [], [], {}
     for code in codes:
         bars.extend(daily(code, start, end, reserve))
@@ -219,14 +263,15 @@ def prepare(codes, start, end, token=None, reserve=None, with_listing=True):
         instrument, _, _ = snapshots.zhitu_identity(code)
         factors[instrument] = adjust_factors(code, reserve)
         listing = listing_date(code, token, reserve) if with_listing else None
-        universe_rows.append(dict(instrument_id=instrument, listing_date=listing))
-    bar_data, fund_data, manifest_bytes = build(bars, fund, universe_rows, start, end, factors, budget["used"])
-    return bar_data, fund_data, manifest_bytes
+        basic = basics.get(instrument, {})
+        universe_rows.append(dict(instrument_id=instrument, listing_date=listing or basic.get("ipo_date"),
+                                  delisting_date=basic.get("out_date")))
+    return build(bars, fund, universe_rows, start, end, factors, budget["used"], valuation_rows)
 
 
 def store(db, space, prepared):
     """Persist a prepared PIT dataset under the artifact root and register tables."""
-    bar_data, fund_data, manifest_bytes = prepared
+    bar_data, fund_data, manifest_bytes, val_data = prepared
     manifest = json.loads(manifest_bytes)
     version = sha256(manifest_bytes).hexdigest()
     existing = db.execute(text("SELECT id FROM pit_datasets WHERE workspace_id=:space AND version=:version"),
@@ -236,8 +281,10 @@ def store(db, space, prepared):
     dataset_id = str(uuid4())
     folder = snapshots.ROOT / str(space) / "pit" / dataset_id
     folder.mkdir(parents=True, exist_ok=False)
-    for name, content in (("bars.parquet", bar_data), ("fundamentals.parquet", fund_data),
-                          ("manifest.json", manifest_bytes)):
+    files = [("bars.parquet", bar_data), ("fundamentals.parquet", fund_data), ("manifest.json", manifest_bytes)]
+    if val_data is not None:
+        files.insert(2, ("valuations.parquet", val_data))
+    for name, content in files:
         with (folder / name).open("xb") as stream:
             stream.write(content)
             stream.flush()
@@ -247,8 +294,7 @@ def store(db, space, prepared):
                                  start_date,end_date,requests_used)
         VALUES (:id,:space,:version,:size,:count,:start,:end,:requests)
     """), dict(id=dataset_id, space=space, version=version,
-               size=manifest["files"]["bars"]["size_bytes"] + manifest["files"]["fundamentals"]["size_bytes"]
-                    + len(manifest_bytes),
+               size=sum(entry["size_bytes"] for entry in manifest["files"].values()) + len(manifest_bytes),
                count=manifest["instrument_count"], start=manifest["start_date"], end=manifest["end_date"],
                requests=manifest["provenance"]["capture"]["requests_used"]))
     for instrument, listing in manifest["universe"].items():
@@ -293,5 +339,6 @@ def result(db, task, codes, start, end):
     manifest = json.loads(prepared[2])
     return dict(dataset_id=dataset_id, instrument_count=manifest["instrument_count"],
                 rows=manifest["rows"], fundamental_rows=manifest["fundamental_rows"],
+                valuation_rows=manifest.get("valuation_rows", 0),
                 start_date=manifest["start_date"], end_date=manifest["end_date"],
                 requests_used=manifest["provenance"]["capture"]["requests_used"])

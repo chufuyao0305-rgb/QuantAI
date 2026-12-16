@@ -8,3 +8,5 @@ lightgbm
 # Tracking/locking compatibility constraints noted in the Qlib reference baseline.
 mlflow<3.13
 filelock>=3.16,<3.30
+# D-049: baostock valuation history / delisting dates (needs pandas, hence this venv).
+baostock==0.9.4

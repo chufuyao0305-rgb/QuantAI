@@ -38,6 +38,7 @@
 
 - 日线：智兔 366 天限制 → **腾讯公开日线**（`astock_market.tencent_daily`，全历史分页、含退市股、不复权/qfq/hfq）。
 - 复权因子：新增新浪 qfq/hfq，随数据集 `adjust_factors` 字段保存。
-- 财报：仍智兔（`plrq` 披露日期主口径）；baostock 估值历史/退市日已验证可用但未接入（待加依赖）。
+- 财报：仍智兔（`plrq` 披露日期主口径）。
+- 估值与退市日（D-049 已接入）：baostock 在 Qlib 环境子进程中运行（`engines/baostock_process.py`），数据集 `schema_version=2` 增 `valuations.parquet`（PE/PB/PS/PCF TTM、换手、停牌/ST，`available_at` 取当日 15:00），宇宙行的上市日缺失时取 baostock `ipoDate`、退市日取 `outDate`，回测在退市日之后不再取该股行情。TTM 口径的披露基准未逐期核对，标注 `valuation_ttm_disclosure_basis_unverified`。旧 v1 数据集照常可读。
 - `cwzb` 无独立披露日期，依赖与财报报告期对齐，标注 `INDICATOR_DISCLOSURE_INFERRED_FROM_STATEMENTS`。
 - 上市日期来自 `/hs/instrument`，免费档是否含退市证券需核实，历史成分仅覆盖可查到的证券，标注 `UNIVERSE_COVERAGE_BOUNDED`。

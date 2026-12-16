@@ -556,6 +556,32 @@ def instrument_detail(req: Request, instrument_id: UUID):
     return authenticated(req, "instrument", task_handler=detail, permission="snapshots.manage")
 
 
+@app.get("/api/v1/instruments/{instrument_id}/realtime")
+def realtime_quote(req: Request, instrument_id: UUID):
+    import zhitu_realtime
+
+    def lookup(db, space, user):
+        if not sample_access(space):
+            return reply(req, status=403, code="forbidden")
+        rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
+        codes = [m["provider_symbol"] for row in rows for m in row["mappings"] if m["provider"] == "zhitu"]
+        if not codes:
+            return reply(req, status=404, code="REALTIME_UNAVAILABLE")
+        return codes[-1], space, user
+
+    found = authenticated(req, "realtime", task_handler=lookup, permission="snapshots.manage")
+    if not isinstance(found, tuple):
+        return found
+    provider_code, space, user = found
+    try:
+        data = zhitu_realtime.quote(provider_code)
+    except snapshots.InvalidSample as exc:
+        return reply(req, status=503 if str(exc) == "ONLINE_TOKEN_MISSING" else 502, code=str(exc))
+    with engine.begin() as db:
+        audit(db, req, "realtime_quote_read", user, space)
+    return reply(req, dict(data, instrument_id=str(instrument_id)))
+
+
 @app.get("/api/v1/calendars/{version_id}")
 def calendar_detail(req: Request, version_id: UUID, start_date: date | None = None,
                     end_date: date | None = None, as_of: datetime | None = None):
@@ -615,8 +641,7 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
                                 body.price_basis, body.start, body.end)
         except (ValueError, OSError, KeyError):
             return reply(req, status=409, code="ARTIFACT_INVALID")
-        if (not data or data["source_id"] != "zhitu" or data["local_symbol"].split(".")[0] != "000001"
-                or not 1 <= len(data["items"]) <= 8):
+        if not data or data["source_id"] != "zhitu" or not 1 <= len(data["items"]) <= 8:
             return reply(req, status=422, code="invalid")
 
         return data, space, user
@@ -2026,7 +2051,7 @@ def import_synthetic_news(req:Request,body:news_alerts.Import,idempotency_key:UU
 
 
 @app.get('/api/v1/news')
-def list_news(req:Request,as_of:datetime|None=None,instrument:Literal['SYNTH_0','SYNTH_1','SYNTH_2','SYNTH_3']|None=None,
+def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ):\d{6})$'),
               label:Literal['positive','negative','mixed','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
     return m4c_response(req,lambda db,s,u:(news_alerts.news(db,s,u,as_of,instrument,label,before,limit),200),news=True)
 
