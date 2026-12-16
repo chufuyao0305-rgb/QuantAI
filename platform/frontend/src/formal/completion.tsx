@@ -57,15 +57,13 @@ function isBuiltin(row: Workflow) {
 }
 
 function WorkflowEditor({
-  saved,
   versions,
   seed,
   onPublished,
 }: {
-  saved: () => void
   versions: Workflow[]
   seed?: Workflow | null
-  onPublished?: (id: string) => void
+  onPublished?: (created: Workflow) => void
 }) {
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
@@ -105,8 +103,7 @@ function WorkflowEditor({
     try {
       const created = await api('analysis-workflow-versions', { name: name.trim(), graph }) as Workflow
       setStatus('saved')
-      saved()
-      onPublished?.(created.id)
+      onPublished?.(created)
     } catch (reason) {
       if (reason === 'expired') onExpired()
       else setStatus('error')
@@ -177,8 +174,9 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
 
   useEffect(() => {
     if (!items.length) return
-    if (!items.some((row) => row.id === selectedId)) setSelectedId(items[0].id)
-  }, [items, selectedId])
+    if (!selectedId) setSelectedId(items[0].id)
+    else if (!items.some((row) => row.id === selectedId) && !workflows.loading) setSelectedId(items[0].id)
+  }, [items, selectedId, workflows.loading])
 
   async function publishDefault(workflowId: string) {
     setPublishing(true)
@@ -193,13 +191,25 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
     }
   }
 
+  function acceptPublished(created: Workflow) {
+    if (workflows.data) {
+      workflows.setData({
+        ...workflows.data,
+        items: [created, ...workflows.data.items.filter((item) => item.id !== created.id)],
+      })
+    }
+    setSelectedId(created.id)
+    setSeed(null)
+  }
+
   const title = tn(admin ? 'nav.aiAdminWorkflows' : 'nav.aiWorkflows')
   return <FormalPage title={title} desc={t(admin ? 'desc.aiAdminWorkflows' : 'desc.aiWorkflows')} status="live">
     <Guard perm={admin ? 'models.manage' : 'models.read'}>
       {admin && <Alert type="info" showIcon message={t('completion.workflowFrozen')} />}
       {error && <Alert type="error" showIcon message={t('completion.publishError')} />}
-      <Loadable {...workflows}>
-        <div className="qa-split" data-testid="workflow-catalog" style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 12 }}>
+      {workflows.error ? <Loadable {...workflows}><></></Loadable>
+        : workflows.loading && !workflows.data ? <div className="formal-loading"><span className="qa-dim">…</span></div>
+        : <div className="qa-split" data-testid="workflow-catalog" style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 12 }}>
           <Panel title={t('workflow.catalog')} flush>
             <div style={{ padding: 8 }}>
               {items.map((row) => {
@@ -265,14 +275,12 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
             </Panel>
 
             {admin && <WorkflowEditor
-              saved={workflows.reload}
               versions={editableVersions}
               seed={seed}
-              onPublished={(id) => { setSelectedId(id); setSeed(null) }}
+              onPublished={acceptPublished}
             />}
           </div> : null}
-        </div>
-      </Loadable>
+        </div>}
     </Guard>
   </FormalPage>
 }

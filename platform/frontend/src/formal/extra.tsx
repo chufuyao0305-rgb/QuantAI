@@ -2608,7 +2608,11 @@ export function BacktestNewPage() {
                 value={engine}
                 onChange={(v) => {
                   setEngine(v)
-                  setStrategyId('')
+                  const current = (strategies.data?.items ?? []).find((s) => s.id === strategyId)
+                  const compatible = current && (v === 'pit'
+                    ? current.kind === 'close_momentum' || current.kind === 'valuation_value'
+                    : current.kind === 'close_momentum')
+                  if (!compatible) setStrategyId('')
                 }}
                 aria-label={t('backtestEngine')}
                 options={[
