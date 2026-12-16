@@ -32,6 +32,7 @@ references/
 
 # 临时导出
 platform/.tmp/
+platform/m5a-maintenance-*/
 __pycache__/
 *.pyc
 .venv-m0-qlib/
