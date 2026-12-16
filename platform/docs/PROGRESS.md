@@ -680,3 +680,6 @@ Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取
 本机隔离冒烟（临时 PostgreSQL/Redis，不碰常驻库）：实时行情、四源资讯抓取+导入、带估值时点数据集、DeepSeek 证据报告全部通过。DeepSeek 结算约 0.012 元。修复：输出上限 768→1536，接受 finish_reason=length（标注 truncated）；调用失败时释放未结算预留，避免占满月预算。
 2026-12-16 估值价值因子（D-050）：策略类型 `valuation_value`（pe/pb/ps/pcf、top_n、hold_days），仅时点引擎；信号禁止同日估值泄漏；迁移 042；离线契约 8 项（含泄漏拒绝）与前端类型检查通过。
 本机隔离闭环（临时库，含迁移 042）：准备 2 证券 45 日时点数据集（64 bar + 64 估值）→ 创建 valuation_value(pe_ttm/top1/hold5) → 拒绝 baseline → PIT 回测成功（32 会话/13 单/收益约 1.66%，valuation_signal 含两市标的）。
+2026-12-16 通用任务调度扩类型（D-051）：迁移 043 增加 kind/params；可调度 news_import、online_sync、pit_prepare；by-kind API；前端参数编辑。隔离调度测试 6 passed、迁移 043↔042 往返、前端 typecheck 通过。
+2026-12-16 工作流页面对齐原型（D-052）：`/ai-admin/workflows` 与 `/ai-research/workflows` 改为侧栏+详情；管理端强化提示词编辑与从版本新建；不改后端。前端 typecheck 通过。
+2026-12-16 备份页可用化（D-053）：备份页始终展示应用/演练能力状态与操作入口；列表回传 configured/operator_ok；修正「仅 CLI」文案；不默认接常驻库。前端 typecheck 与未配置列表断言通过。

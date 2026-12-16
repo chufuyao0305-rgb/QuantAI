@@ -27,12 +27,12 @@ test('prototype alignment: formal pages and original reference routes', async ({
   await prototype.close()
 
   await open(page, '/ai-admin/workflows')
-  const candidate = panel(page, 'workflow-catalog').getByRole('row').filter({ hasText: 'offline-evidence-v1' })
-  await candidate.getByRole('button', { name: '设为默认工作流' }).click()
+  await panel(page, 'workflow-catalog').getByTestId('workflow-item-offline-evidence-v1').click()
+  await panel(page, 'workflow-detail').getByRole('button', { name: '设为默认工作流' }).click()
   await page.locator('.ant-popconfirm').getByRole('button', { name: '确定' }).click()
-  await expect(candidate).toContainText('当前默认')
+  await expect(panel(page, 'workflow-catalog').getByTestId('workflow-item-offline-evidence-v1')).toContainText('当前默认')
   await open(page, '/ai-research/workflows')
-  await expect(panel(page, 'workflow-catalog').getByRole('row').filter({ hasText: 'offline-evidence-v1' })).toContainText('当前默认')
+  await expect(panel(page, 'workflow-catalog').getByTestId('workflow-item-offline-evidence-v1')).toContainText('当前默认')
 
   await open(page, '/tasks/schedules')
   const fixture = panel(page, 'task-schedule-list').getByRole('switch', { name: '导入本地合成行情' })

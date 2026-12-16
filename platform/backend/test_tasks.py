@@ -80,7 +80,7 @@ def test_fixture_schedule_respects_disabled_source_and_submits_once(client):
         db.execute(text("""INSERT INTO source_settings (workspace_id, source_id, enabled, version)
                            VALUES (:space, 'fixture', false, 1)"""), params)
         due = text("UPDATE login_summary_schedules SET next_run_at=now()-interval '1 minute' "
-                   "WHERE workspace_id=:space AND days=0")
+                   "WHERE workspace_id=:space AND kind='fixture_import'")
         count = text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
                         WHERE t.workspace_id=:space AND t.operation='data_sync' AND t.source_id='fixture'""")
         db.execute(due, params)
@@ -91,6 +91,65 @@ def test_fixture_schedule_respects_disabled_source_and_submits_once(client):
         dispatch_due(db)
         dispatch_due(db)
         assert db.scalar(count, params) == 1
+
+
+def _due(kind):
+    return text("UPDATE login_summary_schedules SET next_run_at=now()-interval '1 minute' "
+                "WHERE workspace_id=:space AND kind=:kind")
+
+
+def test_schedule_list_includes_new_kinds(client):
+    sign_in(client)
+    items = client.get('/api/v1/task-schedules').json()['data']['items']
+    kinds = {(row['kind'], row['days']) for row in items}
+    assert ('login_summary', 7) in kinds and ('fixture_import', 0) in kinds
+    assert ('news_import', 0) in kinds and ('online_sync', 0) in kinds and ('pit_prepare', 0) in kinds
+
+
+def test_news_import_schedule_dispatches_once(client):
+    from task_schedules import dispatch_due
+    space, _ = sign_in(client)
+    body = dict(enabled=True, params=dict(source='cls', limit=5))
+    assert client.put('/api/v1/task-schedules/by-kind/news_import', json=body).status_code == 200
+    assert client.put('/api/v1/task-schedules/by-kind/news_import',
+                      json=dict(enabled=True, params=dict(source='cninfo'))).status_code == 422
+    with engine.begin() as db:
+        params = dict(space=space, kind='news_import')
+        db.execute(_due('news_import'), params)
+        dispatch_due(db)
+        dispatch_due(db)
+        assert db.scalar(text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+            WHERE t.workspace_id=:space AND t.operation='news_import'"""), params) == 1
+
+
+def test_online_sync_schedule_dispatches_once(client):
+    from task_schedules import dispatch_due
+    space, _ = sign_in(client)
+    assert client.put('/api/v1/task-schedules/by-kind/online_sync', json=dict(enabled=True, params={})).status_code == 200
+    with engine.begin() as db:
+        params = dict(space=space)
+        db.execute(_due('online_sync'), dict(space=space, kind='online_sync'))
+        dispatch_due(db)
+        dispatch_due(db)
+        assert db.scalar(text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+            JOIN online_syncs s ON s.task_id=t.id
+            WHERE t.workspace_id=:space AND t.operation='data_sync' AND t.source_id='zhitu'"""), params) == 1
+
+
+def test_pit_prepare_schedule_dispatches_once(client):
+    from task_schedules import dispatch_due
+    space, _ = sign_in(client)
+    body = dict(enabled=True, params=dict(codes=['000001.SZ'], lookback_days=30))
+    assert client.put('/api/v1/task-schedules/by-kind/pit_prepare', json=body).status_code == 200
+    assert client.put('/api/v1/task-schedules/by-kind/pit_prepare',
+                      json=dict(enabled=True, params=dict(codes=[], lookback_days=30))).status_code == 422
+    with engine.begin() as db:
+        params = dict(space=space)
+        db.execute(_due('pit_prepare'), dict(space=space, kind='pit_prepare'))
+        dispatch_due(db)
+        dispatch_due(db)
+        assert db.scalar(text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+            WHERE t.workspace_id=:space AND t.operation='pit_prepare'"""), params) == 1
 
 
 def expire(db, task):

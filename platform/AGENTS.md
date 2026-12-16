@@ -129,3 +129,18 @@ M3-A已在本机合成探索范围验收。用户已明确要求按docs/CLAUDE-M
 ## 估值价值因子（2026-12-16 用户授权，D-050）
 
 - 策略类型 `valuation_value`（pe_ttm/pb_mrq/ps_ttm/pcf_ncf_ttm、top_n、hold_days）仅可在时点回测引擎运行，信号用上一交易日可得估值，跳过停牌/ST/非正值。
+
+## 通用任务调度扩类型（2026-12-16 用户授权，D-051）
+
+- 调度表以 `kind`+`params` 区分任务；可调度 login_summary、fixture_import、news_import、online_sync、pit_prepare。
+- 旧 `PUT /task-schedules/{days}` 兼容；新类型走 `PUT /task-schedules/by-kind/{kind}`。UTC 日/周、漏跑只补一次、派发需 admin。
+
+## 工作流页面对齐原型（2026-12-16 用户授权，D-052）
+
+- 管理端/研究端工作流为侧栏版本列表 + 右侧详情；管理端可从当前版本新建图工作流并强化提示词编辑。
+- 不新增节点类型；工作区默认仍仅内置 offline-evidence-v1/v2。
+
+## 备份页可用化（2026-12-16 用户授权，D-053）
+
+- `/settings/backups` 展示应用备份与演练启用状态及浏览器操作入口；未配置时说明所需环境变量与容器标签。
+- 不默认对接常驻库；恢复写入新库/新目录。隔离启用仍由 `check.ps1` 注入。

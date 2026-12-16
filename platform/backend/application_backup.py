@@ -28,8 +28,20 @@ def settings():
 
 
 def authorized(db, user):
-    configured = settings()
-    return bool(configured and db.scalar(text("SELECT login FROM users WHERE id=:id"), {"id": user}) == configured[3])
+    return status(db, user)["enabled"]
+
+
+def status(db, user):
+    """Read-only enablement for the backups page. Never returns the operator login."""
+    try:
+        configured_settings = settings()
+    except ValueError:
+        return dict(configured=False, operator_ok=False, enabled=False)
+    if not configured_settings:
+        return dict(configured=False, operator_ok=False, enabled=False)
+    login = db.scalar(text("SELECT login FROM users WHERE id=:id"), {"id": user})
+    operator_ok = login == configured_settings[3]
+    return dict(configured=True, operator_ok=operator_ok, enabled=operator_ok)
 
 
 def psql(container, database, query):

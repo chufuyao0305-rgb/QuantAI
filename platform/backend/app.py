@@ -273,11 +273,44 @@ class ScheduleState(BaseModel, extra="forbid"):
     iso_weekday: int | None = Field(default=None, ge=0, le=7)
 
 
+class ScheduleKindState(BaseModel, extra="forbid"):
+    enabled: bool
+    utc_minute: int | None = Field(default=None, ge=0, le=1439)
+    iso_weekday: int | None = Field(default=None, ge=0, le=7)
+    days: int | None = Field(default=None, ge=0, le=30)
+    params: dict = Field(default_factory=dict)
+
+
 @app.get("/api/v1/task-schedules")
 def list_task_schedules(req: Request):
     import task_schedules
     return authenticated(req, "schedule_read", task_handler=lambda db, space, user: reply(
-        req, {"items": task_schedules.list_for_owner(db, space, user)}))
+        req, {"items": task_schedules.list_for_owner(db, space, user)}), permission="audit.summary")
+
+
+@app.put("/api/v1/task-schedules/by-kind/{kind}")
+def set_task_schedule_kind(req: Request, kind: str, body: ScheduleKindState):
+    import task_schedules
+    if kind not in task_schedules.KINDS:
+        return reply(req, status=422, code="SCHEDULE_KIND_INVALID")
+
+    def save(db, space, user):
+        needed = task_schedules.permission_for(kind)
+        role = db.scalar(text(
+            "SELECT role FROM memberships WHERE workspace_id=:space AND user_id=:user AND active"),
+            dict(space=space, user=user))
+        allowed = set(db.scalars(text("SELECT permission FROM role_permissions WHERE role=:role"),
+                                  dict(role=role)))
+        if needed not in allowed:
+            return reply(req, status=403, code="forbidden")
+        try:
+            task_schedules.set_kind(db, space, user, kind, body.enabled, body.utc_minute, body.iso_weekday,
+                                    body.params, body.days)
+        except ValueError as error:
+            return reply(req, status=422, code=str(error))
+        audit(db, req, "schedule_update", user, space)
+        return reply(req, {"items": task_schedules.list_for_owner(db, space, user)})
+    return authenticated(req, "schedule_kind_update", task_handler=save, permission="audit.summary")
 
 
 @app.put("/api/v1/task-schedules/{days}")
@@ -288,10 +321,13 @@ def set_task_schedule(req: Request, days: int, body: ScheduleState):
         return reply(req, status=422, code="invalid")
 
     def save(db, space, user):
-        task_schedules.set_enabled(db, space, user, days, body.enabled, body.utc_minute, body.iso_weekday)
+        try:
+            task_schedules.set_enabled(db, space, user, days, body.enabled, body.utc_minute, body.iso_weekday)
+        except ValueError as error:
+            return reply(req, status=422, code=str(error))
         audit(db, req, "schedule_update", user, space)
         return reply(req, {"items": task_schedules.list_for_owner(db, space, user)})
-    return authenticated(req, "schedule_update", task_handler=save)
+    return authenticated(req, "schedule_update", task_handler=save, permission="audit.summary")
 
 
 @app.get("/api/v1/tasks")
@@ -1119,11 +1155,14 @@ def list_maintenance_backups(req: Request):
 @app.get('/api/v1/maintenance/backup-rehearsals')
 def list_backup_rehearsals(req: Request):
     import backup_rehearsal
-    return authenticated(req, 'backup_rehearsal_list', permission='members.manage',
-                         task_handler=lambda db, space, user: reply(req, {
-                             "enabled": bool(backup_rehearsal.configured_container()),
-                             "items": backup_rehearsal.list_bundles(space),
-                         }))
+    def list_items(db, space, user):
+        configured = bool(backup_rehearsal.configured_container())
+        return reply(req, {
+            "configured": configured,
+            "enabled": configured,
+            "items": backup_rehearsal.list_bundles(space),
+        })
+    return authenticated(req, 'backup_rehearsal_list', permission='members.manage', task_handler=list_items)
 
 
 def run_backup_rehearsal(req, action, handler):
@@ -1164,10 +1203,13 @@ def application_backup_request(req, action, handler, mutation=True):
 
     def execute(db, space, user):
         try:
-            permitted = application_backup.authorized(db, user)
+            state = application_backup.status(db, user)
             if not mutation:
-                return reply(req, {"enabled": permitted, "items": application_backup.list_bundles() if permitted else []})
-            if not permitted:
+                return reply(req, {
+                    **state,
+                    "items": application_backup.list_bundles() if state["enabled"] else [],
+                })
+            if not state["enabled"]:
                 return reply(req, status=403, code="forbidden")
             if not db.scalar(text("SELECT pg_try_advisory_xact_lock(5141572206)")):
                 return reply(req, status=409, code="BACKUP_APPLICATION_BUSY")

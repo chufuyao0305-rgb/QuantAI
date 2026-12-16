@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Input, Popconfirm, Select, Switch, Table, Tag } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
@@ -16,7 +16,57 @@ const initialGraph: GraphNode[] = [
   { id: 'model', kind: 'model', dependencies: ['prompt'] },
 ]
 
-function WorkflowEditor({ saved, versions }: { saved: () => void; versions: Workflow[] }) {
+function workflowLabel(row: Workflow) {
+  return row.name ?? row.id
+}
+
+function workflowNodeCount(row: Workflow) {
+  return row.graph?.length ?? row.nodes?.length ?? 0
+}
+
+function graphFromWorkflow(version: Workflow): GraphNode[] {
+  if (version.graph?.length) {
+    return version.graph.map((node) => ({ ...node, dependencies: [...node.dependencies], prompt: node.prompt ?? null }))
+  }
+  if (version.nodes?.length) {
+    return version.nodes.map((kind, index) => ({
+      id: kind,
+      kind,
+      dependencies: index === 0 ? [] : [version.nodes![index - 1]],
+      ...(kind === 'prompt' ? { prompt: version.prompt ?? '' } : {}),
+    }))
+  }
+  return initialGraph.map((node) => node.kind === 'prompt' ? { ...node, prompt: version.prompt ?? '' } : { ...node })
+}
+
+function displayNodes(row: Workflow): GraphNode[] {
+  if (row.graph?.length) return row.graph
+  if (row.nodes?.length) {
+    return row.nodes.map((kind, index) => ({
+      id: kind,
+      kind,
+      dependencies: index === 0 ? [] : [row.nodes![index - 1]],
+      ...(kind === 'prompt' ? { prompt: row.prompt ?? '' } : {}),
+    }))
+  }
+  return []
+}
+
+function isBuiltin(row: Workflow) {
+  return !row.nodes && !row.graph
+}
+
+function WorkflowEditor({
+  saved,
+  versions,
+  seed,
+  onPublished,
+}: {
+  saved: () => void
+  versions: Workflow[]
+  seed?: Workflow | null
+  onPublished?: (id: string) => void
+}) {
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
   const [name, setName] = useState('')
@@ -24,6 +74,13 @@ function WorkflowEditor({ saved, versions }: { saved: () => void; versions: Work
   const [kind, setKind] = useState<WorkflowNode>('limitations')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<'saved' | 'error'>()
+
+  useEffect(() => {
+    if (!seed) return
+    setName(seed.name ?? '')
+    setGraph(graphFromWorkflow(seed))
+    setStatus(undefined)
+  }, [seed])
 
   function update(id: string, patch: Partial<GraphNode>) {
     setGraph((nodes) => nodes.map((node) => node.id === id ? { ...node, ...patch } : node))
@@ -34,13 +91,22 @@ function WorkflowEditor({ saved, versions }: { saved: () => void; versions: Work
       ...(kind === 'prompt' ? { prompt: '' } : {}) }])
   }
 
+  function loadVersion(id: string) {
+    const version = versions.find((entry) => entry.id === id)
+    if (!version) return
+    setName(version.name ?? '')
+    setGraph(graphFromWorkflow(version))
+    setStatus(undefined)
+  }
+
   async function publish() {
     setBusy(true)
     setStatus(undefined)
     try {
-      await api('analysis-workflow-versions', { name: name.trim(), graph })
+      const created = await api('analysis-workflow-versions', { name: name.trim(), graph }) as Workflow
       setStatus('saved')
       saved()
+      onPublished?.(created.id)
     } catch (reason) {
       if (reason === 'expired') onExpired()
       else setStatus('error')
@@ -49,18 +115,14 @@ function WorkflowEditor({ saved, versions }: { saved: () => void; versions: Work
     }
   }
 
+  const prompts = graph.filter((node) => node.kind === 'prompt')
+
   return <Panel title={t('workflow.newVersion')} testId="workflow-editor">
     <div className="formal-toolbar">
       {!!versions.length && <Select
         aria-label={t('workflow.loadVersion')} placeholder={t('workflow.loadVersion')} value={undefined}
-        options={versions.map((version) => ({ value: version.id, label: version.name + ' · v' + version.version }))}
-        onChange={(id) => {
-          const version = versions.find((entry) => entry.id === id)
-          if (!version) return
-          setName(version.name ?? '')
-          setGraph(version.graph ?? initialGraph.map((node) => node.kind === 'prompt' ? { ...node, prompt: version.prompt ?? '' } : node))
-          setStatus(undefined)
-        }}
+        options={versions.map((version) => ({ value: version.id, label: workflowLabel(version) + ' · v' + version.version }))}
+        onChange={loadVersion}
       />}
       <Input aria-label={t('workflow.name')} placeholder={t('workflow.name')} maxLength={80} value={name} onChange={(e) => setName(e.target.value)} />
     </div>
@@ -72,13 +134,21 @@ function WorkflowEditor({ saved, versions }: { saved: () => void; versions: Work
         options={graph.filter((other) => other.id !== node.id && (node.kind !== 'model' || other.kind === 'prompt'))
           .map((other) => ({value: other.id, label: other.id}))}
         onChange={(dependencies) => update(node.id, { dependencies })} />}
-      {node.kind === 'prompt' && <Input.TextArea aria-label={t('workflow.prompt')} placeholder={t('workflow.prompt')} rows={3}
-        maxLength={2000} value={node.prompt ?? ''} onChange={(e) => update(node.id, { prompt: e.target.value })} />}
       <Button size="small" onClick={() => setGraph((nodes) => nodes.filter((other) => other.id !== node.id)
         .map((other) => ({ ...other, dependencies: other.dependencies.filter((dependency) => dependency !== node.id) })))}>
         {t('workflow.remove')}
       </Button>
     </div>)}
+    <Panel title={t('workflow.prompt')}>
+      {prompts.length === 0 && <div className="qa-dim">{t('workflow.noPrompt')}</div>}
+      {prompts.map((node) => (
+        <div key={node.id} className="qa-mb12" data-testid={'workflow-node-prompt-' + node.id}>
+          <div className="qa-dim qa-mb8">{node.id}</div>
+          <Input.TextArea aria-label={t('workflow.prompt')} placeholder={t('workflow.prompt')} rows={8}
+            maxLength={2000} showCount value={node.prompt ?? ''} onChange={(e) => update(node.id, { prompt: e.target.value })} />
+        </div>
+      ))}
+    </Panel>
     <div className="formal-toolbar">
       <Select value={kind} onChange={setKind} aria-label={t('workflow.nodeType')}
         options={nodeKinds.map((value) => ({ value, label: t('workflow.node.' + value) }))} />
@@ -94,9 +164,23 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
   const workflows = useLoad<{ items: Workflow[]; active: string }>('analysis-workflows')
+  const [selectedId, setSelectedId] = useState('')
+  const [seed, setSeed] = useState<Workflow | null>(null)
   const [publishing, setPublishing] = useState(false)
   const [error, setError] = useState(false)
-  async function publish(workflowId: string) {
+
+  const items = workflows.data?.items ?? []
+  const activeId = workflows.data?.active
+  const selected = items.find((row) => row.id === selectedId) ?? items[0]
+  const nodes = selected ? displayNodes(selected) : []
+  const editableVersions = items.filter((item) => item.nodes || item.graph)
+
+  useEffect(() => {
+    if (!items.length) return
+    if (!items.some((row) => row.id === selectedId)) setSelectedId(items[0].id)
+  }, [items, selectedId])
+
+  async function publishDefault(workflowId: string) {
     setPublishing(true)
     setError(false)
     try {
@@ -108,36 +192,87 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
       setPublishing(false)
     }
   }
+
   const title = tn(admin ? 'nav.aiAdminWorkflows' : 'nav.aiWorkflows')
   return <FormalPage title={title} desc={t(admin ? 'desc.aiAdminWorkflows' : 'desc.aiWorkflows')} status="live">
     <Guard perm={admin ? 'models.manage' : 'models.read'}>
-      <Panel title={title} testId="workflow-catalog">
-        {admin && <Alert type="info" showIcon message={t('completion.workflowFrozen')} />}
-        {error && <Alert type="error" showIcon message={t('completion.publishError')} />}
-        <Loadable {...workflows}>
-          <Table<Workflow> size="small" rowKey="id" pagination={false} dataSource={workflows.data?.items} columns={[
-            { title: t('ui.id'), render: (_, row) => row.name ?? row.id },
-            { title: t('completion.version'), render: (_, row) => <>
-              <Tag>v{row.version}</Tag>
-              {row.id === workflows.data?.active && <Tag color="success">{t('completion.activeWorkflow')}</Tag>}
-            </> },
-            { title: t('completion.engine'), dataIndex: 'engine' },
-            { title: t('completion.modes'), render: (_, row) => row.modes.join(' · ') },
-            { title: t('ui.actions'), render: (_, row) => <div className="formal-toolbar">
-              <Link to={'/ai-research/new?workflow=' + row.id}>{tn('nav.aiNew')}</Link>
-              {admin && !row.nodes && !row.graph && row.id !== workflows.data?.active && <Popconfirm
-                title={t('completion.publishWorkflow')}
-                onConfirm={() => publish(row.id)}
-              ><Button size="small" disabled={publishing}>{t('completion.publishWorkflow')}</Button></Popconfirm>}
-            </div> },
-          ]} expandable={{ rowExpandable: (row) => !!(row.nodes || row.graph), expandedRowRender: (row) => <>
-            <p>{row.nodes?.map((node) => t('workflow.node.' + node)).join(' → ')}</p>
-            {row.graph?.map((node) => <p key={node.id}>{node.id} · {t('workflow.node.' + node.kind)} {node.dependencies.join(', ')} {node.prompt}</p>)}
-            <pre style={{ whiteSpace: 'pre-wrap' }}>{row.prompt}</pre>
-          </> }} />
-        </Loadable>
-      </Panel>
-      {admin && <WorkflowEditor saved={workflows.reload} versions={(workflows.data?.items ?? []).filter((item) => item.nodes || item.graph)} />}
+      {admin && <Alert type="info" showIcon message={t('completion.workflowFrozen')} />}
+      {error && <Alert type="error" showIcon message={t('completion.publishError')} />}
+      <Loadable {...workflows}>
+        <div className="qa-split" data-testid="workflow-catalog" style={{ display: 'grid', gridTemplateColumns: '320px minmax(0, 1fr)', gap: 12 }}>
+          <Panel title={t('workflow.catalog')} flush>
+            <div style={{ padding: 8 }}>
+              {items.map((row) => {
+                const active = selected?.id === row.id
+                return <button
+                  key={row.id}
+                  type="button"
+                  className={'qa-list-item' + (active ? ' active' : '')}
+                  data-testid={'workflow-item-' + row.id}
+                  onClick={() => { setSelectedId(row.id); setSeed(null) }}
+                >
+                  <div className="qa-flex-between">
+                    <span style={{ fontWeight: 600 }}>{workflowLabel(row)}</span>
+                    {row.id === activeId && <Tag color="success">{t('completion.activeWorkflow')}</Tag>}
+                  </div>
+                  <div className="qa-dim" style={{ fontSize: 10.5, marginTop: 3 }}>
+                    {row.id} · v{row.version} · {workflowNodeCount(row)} {t('workflow.nodeCount')}
+                  </div>
+                </button>
+              })}
+            </div>
+          </Panel>
+
+          {selected ? <div className="qa-col">
+            <Panel
+              title={workflowLabel(selected) + ' · v' + selected.version}
+              testId="workflow-detail"
+              extra={<div className="formal-toolbar">
+                {selected.id === activeId && <Tag color="success">{t('completion.activeWorkflow')}</Tag>}
+                <Link to={'/ai-research/new?workflow=' + selected.id}>{tn('nav.aiNew')}</Link>
+                {admin && isBuiltin(selected) && selected.id !== activeId && <Popconfirm
+                  title={t('completion.publishWorkflow')}
+                  onConfirm={() => void publishDefault(selected.id)}
+                ><Button size="small" disabled={publishing}>{t('completion.publishWorkflow')}</Button></Popconfirm>}
+                {admin && <Button size="small" onClick={() => setSeed({ ...selected })}>{t('workflow.forkVersion')}</Button>}
+              </div>}
+            >
+              <div className="qa-dim">
+                {t('completion.engine')}: {selected.engine}
+                {' · '}
+                {t('completion.modes')}: {selected.modes.join(' · ')}
+              </div>
+              {isBuiltin(selected) && <Alert className="qa-mt12" type="info" showIcon message={t('workflow.builtinReadonly')} />}
+            </Panel>
+
+            <Panel title={t('workflow.nodes')} flush>
+              <Table<GraphNode> size="small" rowKey="id" pagination={false} dataSource={nodes} locale={{ emptyText: t('workflow.noNodes') }} columns={[
+                { title: '#', width: 46, render: (_, __, index) => index + 1 },
+                { title: t('ui.id'), dataIndex: 'id' },
+                { title: t('workflow.nodeType'), render: (_, row) => t('workflow.node.' + row.kind) },
+                { title: t('workflow.dependencies'), render: (_, row) => row.dependencies.join(', ') || '—' },
+              ]} />
+              {nodes.filter((node) => node.kind === 'prompt' && node.prompt).map((node) => (
+                <div key={node.id} className="qa-panel-body">
+                  <div className="qa-dim qa-mb8">{t('workflow.prompt')} · {node.id}</div>
+                  <Input.TextArea readOnly rows={8} value={node.prompt ?? ''} aria-label={t('workflow.prompt') + ' ' + node.id} />
+                </div>
+              ))}
+              {!nodes.length && selected.prompt && <div className="qa-panel-body">
+                <div className="qa-dim qa-mb8">{t('workflow.prompt')}</div>
+                <Input.TextArea readOnly rows={8} value={selected.prompt} aria-label={t('workflow.prompt')} />
+              </div>}
+            </Panel>
+
+            {admin && <WorkflowEditor
+              saved={workflows.reload}
+              versions={editableVersions}
+              seed={seed}
+              onPublished={(id) => { setSelectedId(id); setSeed(null) }}
+            />}
+          </div> : null}
+        </div>
+      </Loadable>
     </Guard>
   </FormalPage>
 }
@@ -198,10 +333,24 @@ export function NewsTopicsPage() {
   </FormalPage>
 }
 
-type Schedule = { days: number; enabled: boolean; utc_minute: number; iso_weekday: number; last_run_at: string | null; next_run_at: string | null }
+type ScheduleKind = 'login_summary' | 'fixture_import' | 'news_import' | 'online_sync' | 'pit_prepare'
+type Schedule = {
+  kind: ScheduleKind
+  days: number
+  enabled: boolean
+  utc_minute: number
+  iso_weekday: number
+  params: Record<string, unknown>
+  last_run_at: string | null
+  next_run_at: string | null
+}
 
 function scheduleTime(minutes: number) {
   return [Math.floor(minutes / 60), minutes % 60].map((value) => String(value).padStart(2, '0')).join(':')
+}
+
+function scheduleKey(row: Schedule) {
+  return row.kind + ':' + row.days
 }
 
 export function TaskSchedulesPage() {
@@ -209,18 +358,42 @@ export function TaskSchedulesPage() {
   const { t, i18n } = useTranslation('formal')
   const { api, onExpired } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules')
-  const [saving, setSaving] = useState<number>()
+  const [saving, setSaving] = useState<string>()
+  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
   const title = tn('nav.tasksSchedules')
 
-  const scheduleLabel = (days: number) =>
-    days ? t('completion.summary', { days }) : t('completion.fixtureSchedule')
+  const scheduleLabel = (row: Schedule) => {
+    if (row.kind === 'login_summary') return t('completion.summary', { days: row.days })
+    return t('completion.schedule.' + row.kind)
+  }
 
-  async function toggle(days: number, enabled: boolean, utcMinute?: number, isoWeekday?: number) {
-    setSaving(days)
+  const paramsOf = (row: Schedule) => drafts[scheduleKey(row)] ?? row.params
+
+  async function save(row: Schedule, patch: {
+    enabled?: boolean
+    utc_minute?: number
+    iso_weekday?: number
+    params?: Record<string, unknown>
+  }) {
+    const key = scheduleKey(row)
+    setSaving(key)
     setError(false)
+    const params = patch.params ?? paramsOf(row)
     try {
-      schedules.setData(await api('task-schedules/' + days, { enabled, utc_minute: utcMinute, iso_weekday: isoWeekday }, undefined, 'PUT'))
+      const body = {
+        enabled: patch.enabled ?? row.enabled,
+        utc_minute: patch.utc_minute ?? row.utc_minute,
+        iso_weekday: patch.iso_weekday ?? row.iso_weekday,
+        params,
+        ...(row.kind === 'login_summary' ? { days: row.days } : {}),
+      }
+      schedules.setData(await api('task-schedules/by-kind/' + row.kind, body, undefined, 'PUT'))
+      setDrafts((current) => {
+        const next = { ...current }
+        delete next[key]
+        return next
+      })
     } catch (reason) {
       if (reason === 'expired') onExpired()
       else setError(true)
@@ -229,29 +402,84 @@ export function TaskSchedulesPage() {
     }
   }
 
+  function setParam(row: Schedule, field: string, value: unknown) {
+    const key = scheduleKey(row)
+    setDrafts((current) => ({ ...current, [key]: { ...paramsOf(row), [field]: value } }))
+  }
+
   return <FormalPage title={title} desc={t('desc.taskSchedules')} status="live">
     <Guard perm="audit.summary">
       <KpiRow><KpiCard label={tn('tasks.enabled')} value={schedules.data?.items.filter((row) => row.enabled).length ?? '—'} /></KpiRow>
       {error && <Alert type="error" showIcon message={t('completion.scheduleError')} />}
       <Panel title={title} testId="task-schedule-list" extra={<Link to="/tasks">{tn('nav.tasks')}</Link>}>
         <Loadable {...schedules}>
-          <Table<Schedule> size="small" rowKey="days" pagination={false} dataSource={schedules.data?.items} columns={[
-            { title: tn('tasks.scheduleName'), render: (_, row) => scheduleLabel(row.days) },
+          <Table<Schedule> size="small" rowKey={scheduleKey} pagination={false} dataSource={schedules.data?.items} columns={[
+            { title: tn('tasks.scheduleName'), width: 200, render: (_, row) => scheduleLabel(row) },
+            { title: t('completion.scheduleParams'), width: 320, render: (_, row) => {
+              const params = paramsOf(row)
+              if (row.kind === 'news_import') {
+                const source = String(params.source ?? 'cls')
+                const perStock = source === 'cninfo' || source === 'eastmoney'
+                return <div className="formal-toolbar">
+                  <Select style={{ width: 130 }} value={source} disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.newsSource')}
+                    onChange={(value) => {
+                      const key = scheduleKey(row)
+                      const next: Record<string, unknown> = { ...paramsOf(row), source: value }
+                      if (value !== 'cninfo' && value !== 'eastmoney') delete next.code
+                      setDrafts((current) => ({ ...current, [key]: next }))
+                    }}
+                    options={['cls', 'wallstreetcn', 'cninfo', 'eastmoney'].map((value) => ({ value, label: value }))} />
+                  {perStock && <Input style={{ width: 110 }} placeholder="600519.SH" disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.newsCode')}
+                    value={String(params.code ?? '')}
+                    onChange={(e) => setParam(row, 'code', e.target.value.trim().toUpperCase() || undefined)} />}
+                  <Input style={{ width: 70 }} type="number" min={1} max={50} disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.newsLimit')}
+                    value={Number(params.limit ?? 20)}
+                    onChange={(e) => setParam(row, 'limit', Number(e.target.value) || 20)} />
+                  <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>{t('completion.scheduleSaveParams')}</Button>
+                </div>
+              }
+              if (row.kind === 'online_sync') {
+                return <div className="formal-toolbar">
+                  <Input style={{ width: 140 }} placeholder="000001.SZ" disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.onlineCode')}
+                    value={String(params.provider_code ?? '')}
+                    onChange={(e) => setParam(row, 'provider_code', e.target.value.trim().toUpperCase() || undefined)} />
+                  <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>{t('completion.scheduleSaveParams')}</Button>
+                </div>
+              }
+              if (row.kind === 'pit_prepare') {
+                return <div className="formal-toolbar">
+                  <Input style={{ width: 180 }} placeholder="000001.SZ,600519.SH" disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.pitCodes')}
+                    value={Array.isArray(params.codes) ? (params.codes as string[]).join(',') : ''}
+                    onChange={(e) => setParam(row, 'codes', e.target.value.split(/[\s,，]+/).map((s) => s.trim().toUpperCase()).filter(Boolean))} />
+                  <Input style={{ width: 90 }} type="number" min={7} max={365} disabled={saving !== undefined}
+                    aria-label={t('completion.schedule.pitLookback')}
+                    value={Number(params.lookback_days ?? 45)}
+                    onChange={(e) => setParam(row, 'lookback_days', Number(e.target.value) || 45)} />
+                  <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>{t('completion.scheduleSaveParams')}</Button>
+                </div>
+              }
+              return <span className="qa-dim">—</span>
+            } },
             { title: tn('tasks.cron'), render: (_, row) => <Input
               key={row.utc_minute} type="time" defaultValue={scheduleTime(row.utc_minute)}
-              aria-label={scheduleLabel(row.days) + ' UTC'}
+              aria-label={scheduleLabel(row) + ' UTC'}
               disabled={saving !== undefined}
               onBlur={(event) => {
                 const [hour, minute] = event.currentTarget.value.split(':').map(Number)
                 const time = hour * 60 + minute
-                if (Number.isInteger(time) && time !== row.utc_minute) void toggle(row.days, row.enabled, time)
+                if (Number.isInteger(time) && time !== row.utc_minute) void save(row, { utc_minute: time })
                 else event.currentTarget.value = scheduleTime(row.utc_minute)
               }}
             /> },
             { title: t('completion.frequency'), render: (_, row) => <Select
-              aria-label={t('completion.frequency') + ' · ' + scheduleLabel(row.days)}
+              aria-label={t('completion.frequency') + ' · ' + scheduleLabel(row)}
               value={row.iso_weekday} disabled={saving !== undefined}
-              onChange={(weekday) => void toggle(row.days, row.enabled, undefined, weekday)}
+              onChange={(weekday) => void save(row, { iso_weekday: weekday })}
               options={[
                 { value: 0, label: t('completion.daily') },
                 ...Array.from({ length: 7 }, (_, index) => ({
@@ -261,14 +489,14 @@ export function TaskSchedulesPage() {
                 })),
               ]}
             /> },
-            { title: tn('tasks.timezone'), render: () => 'UTC' },
-            { title: tn('tasks.missedPolicy'), render: () => tn('tasks.runOnce') },
+            { title: tn('tasks.timezone'), width: 70, render: () => 'UTC' },
+            { title: tn('tasks.missedPolicy'), width: 100, render: () => tn('tasks.runOnce') },
             { title: tn('tasks.lastRun'), dataIndex: 'last_run_at', render: timestamp },
             { title: tn('tasks.nextRun'), dataIndex: 'next_run_at', render: timestamp },
             { title: tn('tasks.enabled'), render: (_, row) => <Switch
-              aria-label={scheduleLabel(row.days)}
-              checked={row.enabled} loading={saving === row.days} disabled={saving !== undefined}
-              onChange={(enabled) => void toggle(row.days, enabled)}
+              aria-label={scheduleLabel(row)}
+              checked={row.enabled} loading={saving === scheduleKey(row)} disabled={saving !== undefined}
+              onChange={(enabled) => void save(row, { enabled })}
             /> },
           ]} />
         </Loadable>
@@ -282,17 +510,34 @@ function timestamp(value: string | null) {
 }
 
 type Backup = { release_id: string; source_revision: string; target_revision: string; backup_manifest_sha256: string; applied_at: string }
+type ApplicationBackupList = {
+  enabled: boolean
+  configured: boolean
+  operator_ok: boolean
+  items: { id: string }[]
+}
+type RehearsalBackupList = { enabled: boolean; configured: boolean; items: { id: string }[] }
 
-function ApplicationBackups() {
+function applicationStatusKey(data: ApplicationBackupList | undefined) {
+  if (!data) return '—'
+  if (data.enabled) return 'appBackup.statusEnabled'
+  if (!data.configured) return 'appBackup.statusUnconfigured'
+  if (!data.operator_ok) return 'appBackup.statusOperator'
+  return 'appBackup.statusUnconfigured'
+}
+
+function ApplicationBackups({ backups }: {
+  backups: { data?: ApplicationBackupList; loading: boolean; error: string; reload: () => void; setData: (value: ApplicationBackupList) => void }
+}) {
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
-  const backups = useLoad<{ enabled: boolean; items: { id: string }[] }>('maintenance/application-backups')
   const [id, setId] = useState('')
   const [busy, setBusy] = useState(false)
   const [created, setCreated] = useState(false)
   const [restored, setRestored] = useState<{ database: string; workspace_count: number; task_count: number }>()
   const [failed, setFailed] = useState(false)
   const endpoint = 'maintenance/application-backups'
+  const enabled = !!backups.data?.enabled
 
   async function run(operation: 'create' | 'restore') {
     setBusy(true)
@@ -316,20 +561,21 @@ function ApplicationBackups() {
     }
   }
 
-  if (!backups.data?.enabled) return null
-
   return <Panel title={t('appBackup.title')} testId="application-backup">
-    <div className="formal-toolbar">
-      <Popconfirm title={t('appBackup.createConfirm')} onConfirm={() => void run('create')}>
-        <Button disabled={busy}>{t('appBackup.create')}</Button>
-      </Popconfirm>
-      <Select value={id || undefined} onChange={setId} disabled={busy} style={{ minWidth: 300 }}
-        aria-label={t('appBackup.select')} placeholder={t('appBackup.select')}
-        options={backups.data.items.map((item) => ({ label: item.id, value: item.id }))} />
-      <Popconfirm title={t('appBackup.restoreConfirm')} onConfirm={() => void run('restore')}>
-        <Button disabled={!id || busy || backups.loading}>{t('appBackup.restore')}</Button>
-      </Popconfirm>
-    </div>
+    <Loadable {...backups}>
+      {enabled ? <div className="formal-toolbar">
+        <Popconfirm title={t('appBackup.createConfirm')} onConfirm={() => void run('create')}>
+          <Button disabled={busy}>{t('appBackup.create')}</Button>
+        </Popconfirm>
+        <Select value={id || undefined} onChange={setId} disabled={busy} style={{ minWidth: 300 }}
+          aria-label={t('appBackup.select')} placeholder={t('appBackup.select')}
+          options={(backups.data?.items ?? []).map((item) => ({ label: item.id, value: item.id }))} />
+        <Popconfirm title={t('appBackup.restoreConfirm')} onConfirm={() => void run('restore')}>
+          <Button disabled={!id || busy || backups.loading}>{t('appBackup.restore')}</Button>
+        </Popconfirm>
+      </div> : <Alert type="info" showIcon message={t(applicationStatusKey(backups.data))}
+        description={t('appBackup.setupHint')} />}
+    </Loadable>
     {created && <Alert type="success" showIcon message={t('appBackup.created')} />}
     {restored && <Alert type="success" showIcon message={t('appBackup.restored', restored)} />}
     {failed && <Alert type="error" showIcon message={t('appBackup.failed')} />}
@@ -340,7 +586,8 @@ export function SettingsBackupsPage() {
   const { t: tn } = useTranslation('translation')
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
-  const rehearsals = useLoad<{ enabled: boolean; items: { id: string }[] }>('maintenance/backup-rehearsals')
+  const application = useLoad<ApplicationBackupList>('maintenance/application-backups')
+  const rehearsals = useLoad<RehearsalBackupList>('maintenance/backup-rehearsals')
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState('')
   const [outcome, setOutcome] = useState<{ files_verified: number; rows_verified: number }>()
@@ -369,10 +616,17 @@ export function SettingsBackupsPage() {
   }
   const backups = useLoad<{ items: Backup[] }>('maintenance/backups')
   const title = tn('nav.settingsBackups')
+  const appStatus = applicationStatusKey(application.data)
+  const rehearsalStatus = !rehearsals.data ? '—'
+    : rehearsals.data.enabled ? t('backup.statusEnabled') : t('backup.statusUnconfigured')
   return <FormalPage title={title} desc={t('desc.settingsBackups')} status="live">
     <Guard perm="members.manage">
-      <ApplicationBackups />
       <Alert type="info" showIcon message={t('completion.backupScope')} />
+      <KpiRow>
+        <KpiCard label={t('appBackup.title')} value={appStatus === '—' ? '—' : t(appStatus)} />
+        <KpiCard label={t('backup.rehearsal')} value={rehearsalStatus} />
+      </KpiRow>
+      <ApplicationBackups backups={application} />
       <Panel title={t('backup.rehearsal')} testId="backup-rehearsal">
         <Loadable {...rehearsals}>
           {rehearsals.data?.enabled ? <div className="formal-toolbar">
@@ -386,7 +640,7 @@ export function SettingsBackupsPage() {
             <Popconfirm title={t('backup.confirm')} onConfirm={() => void runRehearsal('restore')}>
               <Button disabled={!selected || busy || rehearsals.loading}>{t('backup.restore')}</Button>
             </Popconfirm>
-          </div> : <Alert type="info" showIcon message={t('backup.disabled')} />}
+          </div> : <Alert type="info" showIcon message={t('backup.disabled')} description={t('backup.setupHint')} />}
         </Loadable>
         {created && <Alert type="success" showIcon message={t('backup.created')} />}
         {outcome && <Alert type="success" showIcon message={t('backup.success', outcome)} />}

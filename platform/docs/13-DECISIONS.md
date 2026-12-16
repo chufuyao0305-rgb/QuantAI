@@ -388,3 +388,38 @@ M3-C草稿只是离线配置来源，SYNTH_4需显式排除，合成字符串映
 - 迁移 042 扩展 `strategies_kind_check`。
 
 边界：TTM 披露基准仍标注 `valuation_ttm_disclosure_basis_unverified`；不构成投资建议。
+
+## D-051：通用任务调度扩类型（2026-12-16）
+
+状态：已确认（用户选择原型剩余 #1「通用任务调度扩类型」）。
+
+决策：
+- 表 `login_summary_schedules` 增加 `kind` + `params`；主键改为 `(workspace_id, owner_id, kind, days)`。迁移 043。
+- 可调度类型：`login_summary`（days∈{1,7,30}）、`fixture_import`、`news_import`、`online_sync`、`pit_prepare`；后四类 `days=0`。
+- 保留 `PUT /task-schedules/{days}`；新增 `PUT /task-schedules/by-kind/{kind}`（须先于 `{days}` 注册）。
+- 约束不变：UTC 时刻 + 日/周、漏跑只补一次、不自动重试外部调用、派发仍要求 admin。
+- 启用权限：列表仍 `audit.summary`；`news_import`→`news.manage`，`online_sync`→`snapshots.manage`，`pit_prepare`→`pit.manage`。
+
+边界：不做任意 cron / catch-up 多跑；工作流页面对齐与备份运维启用另议。
+
+## D-052：工作流页面对齐原型（2026-12-16）
+
+状态：已确认（用户选择原型剩余 #2「工作流页面对齐原型」）。
+
+决策：
+- 正式 `/ai-admin/workflows` 与 `/ai-research/workflows` 改为侧栏选版本 + 右侧详情（元信息、节点表、大号只读提示词）。
+- 管理端在详情区保留「从当前版本新建」与页内图编辑器；提示词独立大号编辑区；节点类型仍限 evidence/prompt/model/limitations。
+- 工作区默认仍仅内置 `offline-evidence-v1/v2`；不改 API、不迁库、不新开任意节点类型。
+
+边界：无可视化连线画布；自定义 graph 版本不可设为工作区默认；浏览器备份页另议。
+
+## D-053：备份页可用化（2026-12-16）
+
+状态：已确认（用户选择原型剩余 #3「备份页可用化」）。
+
+决策：
+- `/settings/backups` 始终展示应用备份与隔离演练能力状态；未启用时给出分原因提示与所需环境变量/容器标签，不再整块隐藏。
+- 列表 API 回传 `configured` / `operator_ok`（应用）与 `configured`（演练）；恢复仍写入新库/新目录，不切换当前连接。
+- 不在 `local-env.ps1` 默认注入应用备份变量，不自动给常驻 PostgreSQL 打标签；隔离验收仍由 `check.ps1` 注入。
+
+边界：不做浏览器切流到恢复库、生产加密离机/留存/RPO、自动备份调度。
