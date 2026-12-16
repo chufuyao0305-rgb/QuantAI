@@ -125,3 +125,7 @@ M3-A已在本机合成探索范围验收。用户已明确要求按docs/CLAUDE-M
 - 智兔免费档实时行情按需单证券读取，不轮询、不自动重试。
 - DeepSeek 真实调用开启，每自然月 20 元硬上限；凭据仍只在 Git 忽略的 `backend/deepseek.env.local`。
 - 资讯：巨潮公告、东方财富个股新闻、财联社电报、华尔街见闻快讯手动导入，只存标题/摘要/链接，标注 `scraped_public_unlicensed` + `personal_only`。
+
+## 估值价值因子（2026-12-16 用户授权，D-050）
+
+- 策略类型 `valuation_value`（pe_ttm/pb_mrq/ps_ttm/pcf_ncf_ttm、top_n、hold_days）仅可在时点回测引擎运行，信号用上一交易日可得估值，跳过停牌/ST/非正值。

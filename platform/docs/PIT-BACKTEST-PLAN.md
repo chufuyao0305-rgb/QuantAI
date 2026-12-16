@@ -42,3 +42,9 @@
 - 估值与退市日（D-049 已接入）：baostock 在 Qlib 环境子进程中运行（`engines/baostock_process.py`），数据集 `schema_version=2` 增 `valuations.parquet`（PE/PB/PS/PCF TTM、换手、停牌/ST，`available_at` 取当日 15:00），宇宙行的上市日缺失时取 baostock `ipoDate`、退市日取 `outDate`，回测在退市日之后不再取该股行情。TTM 口径的披露基准未逐期核对，标注 `valuation_ttm_disclosure_basis_unverified`。旧 v1 数据集照常可读。
 - `cwzb` 无独立披露日期，依赖与财报报告期对齐，标注 `INDICATOR_DISCLOSURE_INFERRED_FROM_STATEMENTS`。
 - 上市日期来自 `/hs/instrument`，免费档是否含退市证券需核实，历史成分仅覆盖可查到的证券，标注 `UNIVERSE_COVERAGE_BOUNDED`。
+
+## 估值价值因子（D-050，2026-12-16）
+
+- 策略 `valuation_value`：上一交易日 baostock 估值横截面，低值优先，等权 top_n，每 hold_days 调仓；仅 PIT 引擎。
+- `pit_backtest.valuation_as_of` / `run_valuation`；结果含 `valuation_signal` 快照。
+- 前端策略页可创建估值策略；回测页在 `engine=pit` 时可选。

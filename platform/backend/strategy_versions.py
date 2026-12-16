@@ -21,9 +21,14 @@ class Version(BaseModel,extra='forbid'):
 
     @model_validator(mode='after')
     def valid(self):
+        if not self.params:
+            return self
         if 'window' in self.params:
             if set(self.params)!={'window'} or type(self.params['window']) is not int or not 1<=self.params['window']<=30:
                 raise ValueError('invalid window')
+        elif 'field' in self.params or 'top_n' in self.params or 'hold_days' in self.params:
+            from strategies import valuation_params
+            self.params=valuation_params(self.params)
         else:
             if set(self.params)-{'topk','n_drop'}: raise ValueError('unsupported strategy parameter')
             topk,drop=self.params.get('topk',2),self.params.get('n_drop',1)
@@ -81,8 +86,12 @@ def create(db,space,user,family,key,body):
     if config['kind']=='close_momentum':
         if body.prediction_id or set(body.params)-{'window'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
         config['params']=body.params or dict(config['params'])
+    elif config['kind']=='valuation_value':
+        if body.prediction_id or set(body.params)-{'field','top_n','hold_days'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        from strategies import valuation_params
+        config['params']=valuation_params(body.params or config['params'])
     else:
-        if 'window' in body.params: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        if 'window' in body.params or 'field' in body.params: raise ValueError('STRATEGY_PARAMETERS_INVALID')
         config['params']={**config['params'],**body.params}
         config['provenance']=prediction_source(db,space,body.prediction_id or config['provenance']['prediction_id'])
         if config['params']['topk']>config['provenance']['securities']: raise ValueError('STRATEGY_PARAMETERS_INVALID')

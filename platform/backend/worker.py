@@ -249,9 +249,12 @@ def execute(self, task_id, attempt):
             else:
                 with engine.begin() as db:
                     tasks.finish(db, task, attempt, token, publish=lambda: backtests.result(db, task))
-        except (ValueError, OSError, SQLAlchemyError):
+        except (ValueError, OSError, SQLAlchemyError) as error:
+            code = (str(error) if isinstance(error, ValueError)
+                    and str(error).startswith(('PIT_', 'STRATEGY_', 'BACKTEST_', 'QLIB_'))
+                    else 'BACKTEST_FAILED')
             with engine.begin() as db:
-                tasks.finish(db, task, attempt, token, error='BACKTEST_FAILED')
+                tasks.finish(db, task, attempt, token, error=code)
         return
     if operation == 'screen':
         import screens

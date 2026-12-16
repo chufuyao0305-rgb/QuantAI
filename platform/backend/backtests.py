@@ -13,7 +13,11 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
                      dict(space=space, id=strategy_id)).first()
     if row is None:
         raise ValueError('STRATEGY_MISSING')
-    if row.kind!='close_momentum': raise ValueError('STRATEGY_VERSION_REQUIRED')
+    if row.kind == 'valuation_value':
+        if engine != 'pit':
+            raise ValueError('PIT_ENGINE_REQUIRED')
+    elif row.kind != 'close_momentum':
+        raise ValueError('STRATEGY_VERSION_REQUIRED')
     if engine == 'pit':
         if pit_dataset_id is None:
             raise ValueError('PIT_DATASET_REQUIRED')

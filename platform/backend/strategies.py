@@ -9,10 +9,28 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 
+VALUATION_FIELDS = ('pe_ttm', 'pb_mrq', 'ps_ttm', 'pcf_ncf_ttm')
+
+
+def valuation_params(value):
+    if set(value) - {'field', 'top_n', 'hold_days'}:
+        raise ValueError('unsupported strategy parameter')
+    field = value.get('field', 'pe_ttm')
+    top_n = value.get('top_n', 1)
+    hold_days = value.get('hold_days', 5)
+    if field not in VALUATION_FIELDS:
+        raise ValueError('invalid valuation field')
+    if type(top_n) is not int or not 1 <= top_n <= 20:
+        raise ValueError('top_n must be an integer between 1 and 20')
+    if type(hold_days) is not int or not 1 <= hold_days <= 20:
+        raise ValueError('hold_days must be an integer between 1 and 20')
+    return dict(field=field, top_n=top_n, hold_days=hold_days)
+
+
 class Strategy(BaseModel, extra='forbid'):
     source_report_id: UUID | None = None
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal['close_momentum','prediction_topk_dropout'] = 'close_momentum'
+    kind: Literal['close_momentum', 'prediction_topk_dropout', 'valuation_value'] = 'close_momentum'
     prediction_id: UUID | None = None
     params: dict = Field(default_factory=lambda: {'window': 1})
 
@@ -30,8 +48,11 @@ class Strategy(BaseModel, extra='forbid'):
         if 'topk' in value or 'n_drop' in value:
             from strategy_versions import Version
             Version(params=value)
-            return dict(topk=value.get('topk',2),n_drop=value.get('n_drop',1))
-        if set(value)-{'window'}: raise ValueError('unsupported strategy parameter')
+            return dict(topk=value.get('topk', 2), n_drop=value.get('n_drop', 1))
+        if 'field' in value or 'top_n' in value or 'hold_days' in value:
+            return valuation_params(value)
+        if set(value) - {'window'}:
+            raise ValueError('unsupported strategy parameter')
         window = value.get('window', 1)
         if type(window) is not int or not 1 <= window <= 30:
             raise ValueError('window must be an integer between 1 and 30')
@@ -39,11 +60,20 @@ class Strategy(BaseModel, extra='forbid'):
 
     @model_validator(mode='after')
     def mode_params(self):
-        if self.kind=='prediction_topk_dropout':
-            if self.prediction_id is None or self.source_report_id is not None: raise ValueError('prediction source required')
-            if 'params' not in self.model_fields_set: self.params=dict(topk=2,n_drop=1)
-            if set(self.params)!={'topk','n_drop'}: raise ValueError('invalid rank parameters')
-        elif self.prediction_id is not None or set(self.params)!={'window'}:
+        if self.kind == 'prediction_topk_dropout':
+            if self.prediction_id is None or self.source_report_id is not None:
+                raise ValueError('prediction source required')
+            if 'params' not in self.model_fields_set:
+                self.params = dict(topk=2, n_drop=1)
+            if set(self.params) != {'topk', 'n_drop'}:
+                raise ValueError('invalid rank parameters')
+        elif self.kind == 'valuation_value':
+            if self.prediction_id is not None or self.source_report_id is not None:
+                raise ValueError('valuation strategies do not bind reports')
+            if 'params' not in self.model_fields_set:
+                self.params = dict(field='pe_ttm', top_n=1, hold_days=5)
+            self.params = valuation_params(self.params)
+        elif self.prediction_id is not None or set(self.params) != {'window'}:
             raise ValueError('invalid rule parameters')
         return self
 

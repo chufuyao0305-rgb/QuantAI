@@ -376,3 +376,15 @@ M3-C草稿只是离线配置来源，SYNTH_4需显式排除，合成字符串映
 - 资讯：巨潮公告、东方财富个股新闻、财联社电报、华尔街见闻 7×24 快讯作为公开接口手动导入，只保存标题、摘要和原文链接，不保存全文。
 
 边界：资讯四源与 baostock 均为公开接口、无上游授权，标注 `scraped_public_unlicensed` + `personal_only`，仅限本机个人评估，不分发、不商用。资讯导入为手动任务，不定时抓取；情绪标签为固定中文关键词字典，不是真实情绪判断。不购买付费服务，凭据不进入前端、源码、日志或提交。
+
+## D-050：时点回测估值价值因子（2026-12-16）
+
+状态：已确认（用户选择「估值因子」作为 D-049 后续）。
+
+决策：
+- 新增策略类型 `valuation_value`，参数 `field`（pe_ttm/pb_mrq/ps_ttm/pcf_ncf_ttm）、`top_n`、`hold_days`。
+- 仅允许 `engine=pit`；信号取上一交易日收盘可得估值（`date < 交易日`），跳过停牌、ST、非正值，按字段升序取 top_n 等权持有，每 hold_days 个交易日调仓。
+- 数据集须含 `valuations.parquet`（schema v2）；旧 v1 数据集不可跑该策略。
+- 迁移 042 扩展 `strategies_kind_check`。
+
+边界：TTM 披露基准仍标注 `valuation_ttm_disclosure_basis_unverified`；不构成投资建议。
