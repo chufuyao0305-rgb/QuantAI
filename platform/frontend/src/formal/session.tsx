@@ -13,6 +13,9 @@ import { formalRoutes } from './routes'
 
 const PREFS_KEY = 'qa.formal.prefs'
 
+const TIMEZONES = new Set(['Asia/Shanghai', 'Asia/Hong_Kong', 'UTC', 'America/New_York', 'Europe/London'])
+const RANGES = new Set(['1m', '3m', '6m', '1y'])
+
 function loadPrefs(): Prefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY)
@@ -22,12 +25,26 @@ function loadPrefs(): Prefs {
         theme: p.theme === 'dark' ? 'dark' : 'light',
         locale: p.locale === 'en' ? 'en' : 'zh',
         convention: p.convention === 'intl' ? 'intl' : 'cn',
+        timezone: typeof p.timezone === 'string' && TIMEZONES.has(p.timezone) ? p.timezone : 'Asia/Shanghai',
+        defaultMarket: 'CN',
+        defaultDateRange: typeof p.defaultDateRange === 'string' && RANGES.has(p.defaultDateRange)
+          ? (p.defaultDateRange as Prefs['defaultDateRange'])
+          : '6m',
+        density: p.density === 'comfortable' ? 'comfortable' : 'compact',
       }
     }
   } catch {
     /* Storage may be disabled. */
   }
-  return { theme: 'light', locale: defaultLocale(), convention: 'cn' }
+  return {
+    theme: 'light',
+    locale: defaultLocale(),
+    convention: 'cn',
+    timezone: 'Asia/Shanghai',
+    defaultMarket: 'CN',
+    defaultDateRange: '6m',
+    density: 'compact',
+  }
 }
 
 function savePrefs(prefs: Prefs): void {

@@ -227,6 +227,39 @@ def test_member_add_remove_and_reactivation(client):
     assert client.delete('/api/v1/members/'+str(uuid4())).status_code == 404
 
 
+def test_local_user_create_is_audited_and_password_is_never_echoed(client):
+    space, _ = sign_in(client)
+    login = 'local-' + uuid4().hex
+    body = dict(login=login, password=password, role='researcher')
+    created = client.post('/api/v1/users', json=body)
+    assert created.status_code == 201, created.text
+    data = created.json()['data']
+    assert data['login'] == login and data['role'] == 'researcher'
+    assert password not in created.text and 'password' not in created.json()['data']
+    # Duplicate login is refused; the existing add-member path remains for already-created accounts.
+    assert client.post('/api/v1/users', json=body).status_code == 409
+    assert client.post('/api/v1/users', json=dict(login=login, password='short')).status_code == 422
+    members = {row['login']: row['role'] for row in client.get('/api/v1/members').json()['data']['items']}
+    assert members[login] == 'researcher'
+    with engine.begin() as db:
+        actions = [row.action for row in db.execute(text(
+            "SELECT action FROM audit_events WHERE workspace_id=:space ORDER BY created_at"), dict(space=space))]
+        assert 'local_user_created' in actions
+        assert password not in str(db.execute(text("SELECT * FROM audit_events WHERE workspace_id=:space"),
+                                              dict(space=space)).all())
+    # The new account can sign in and is limited to this workspace membership.
+    other = TestClient(app, base_url='https://testserver', client=('local-user', 50000))
+    other.headers.update({'Origin': origin, 'X-CSRF-Token': other.get('/api/v1/auth/csrf').json()['data']['csrf']})
+    assert other.post('/api/v1/auth/login', json=dict(login=login, password=password)).status_code == 200
+    me = other.get('/api/v1/auth/me').json()['data']
+    assert me['workspace_id'] == space and me['user']['login'] == login
+    # Researchers cannot create accounts.
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space AND user_id=:user"),
+                   dict(space=space, user=client.get('/api/v1/auth/me').json()['data']['user']['id']))
+    assert client.post('/api/v1/users', json=dict(login='x'+uuid4().hex, password=password)).status_code == 403
+
+
 def test_health_and_configuration(client,monkeypatch,tmp_path):
     import operations
     import snapshots

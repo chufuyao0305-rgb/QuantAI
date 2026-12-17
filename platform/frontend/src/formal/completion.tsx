@@ -415,7 +415,7 @@ function scheduleKey(row: Schedule) {
 export function TaskSchedulesPage() {
   const { t: tn } = useTranslation('translation')
   const { t, i18n } = useTranslation('formal')
-  const { api, onExpired } = useFormal()
+  const { api, onExpired, prefs } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules')
   const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts')
   const [saving, setSaving] = useState<string>()
@@ -486,6 +486,7 @@ export function TaskSchedulesPage() {
   return <FormalPage title={title} desc={t('desc.taskSchedules')} status="live">
     <Guard perm="audit.summary">
       <KpiRow><KpiCard label={tn('tasks.enabled')} value={schedules.data?.items.filter((row) => row.enabled).length ?? '—'} /></KpiRow>
+      <Alert type="info" showIcon message={t('ui.prefTimezoneNote')} />
       {error && <Alert type="error" showIcon message={t('completion.scheduleError')} />}
       <Panel title={title} testId="task-schedule-list" extra={<Link to="/tasks">{tn('nav.tasks')}</Link>}>
         <Loadable {...schedules}>
@@ -581,8 +582,8 @@ export function TaskSchedulesPage() {
             /> },
             { title: tn('tasks.timezone'), width: 70, render: () => 'UTC' },
             { title: tn('tasks.missedPolicy'), width: 100, render: () => tn('tasks.runOnce') },
-            { title: tn('tasks.lastRun'), dataIndex: 'last_run_at', render: timestamp },
-            { title: tn('tasks.nextRun'), dataIndex: 'next_run_at', render: timestamp },
+            { title: tn('tasks.lastRun'), dataIndex: 'last_run_at', render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
+            { title: tn('tasks.nextRun'), dataIndex: 'next_run_at', render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
             { title: tn('tasks.enabled'), render: (_, row) => <Switch
               aria-label={scheduleLabel(row)}
               checked={row.enabled} loading={saving === scheduleKey(row)} disabled={saving !== undefined}
@@ -595,8 +596,10 @@ export function TaskSchedulesPage() {
   </FormalPage>
 }
 
-function timestamp(value: string | null) {
-  return value ? new Date(value).toLocaleString() : '—'
+function timestamp(value: string | null, timeZone = 'Asia/Shanghai', locale: 'zh' | 'en' = 'zh') {
+  return value
+    ? new Date(value).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', { timeZone, hour12: false })
+    : '—'
 }
 
 type Backup = { release_id: string; source_revision: string; target_revision: string; backup_manifest_sha256: string; applied_at: string }
@@ -744,7 +747,7 @@ export function SettingsBackupsPage() {
             { title: t('completion.sourceRevision'), dataIndex: 'source_revision' },
             { title: t('completion.targetRevision'), dataIndex: 'target_revision' },
             { title: t('completion.manifest'), dataIndex: 'backup_manifest_sha256', render: (value: string) => <code>{value}</code> },
-            { title: t('completion.appliedAt'), dataIndex: 'applied_at', render: timestamp },
+            { title: t('completion.appliedAt'), dataIndex: 'applied_at', render: (value: string | null) => timestamp(value) },
           ]} />
         </Loadable>
       </Panel>

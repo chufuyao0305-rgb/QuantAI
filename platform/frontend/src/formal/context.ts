@@ -9,7 +9,15 @@ export type Session = {
   permissions: string[]
   workspaces: { id: string; name: string; role: string }[]
 }
-export type Prefs = { theme: ThemeMode; locale: 'zh' | 'en'; convention: ColorConvention }
+export type Prefs = {
+  theme: ThemeMode
+  locale: 'zh' | 'en'
+  convention: ColorConvention
+  timezone: string
+  defaultMarket: 'CN'
+  defaultDateRange: '1m' | '3m' | '6m' | '1y'
+  density: 'compact' | 'comfortable'
+}
 
 export type FormalContextValue = {
   api: Api

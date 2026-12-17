@@ -393,7 +393,10 @@ export function FormalShell() {
             {prefs.locale === 'zh' ? '偏好' : 'Prefs'}
           </Button>
         </header>
-        <main className="qa-content dense" data-testid="page-content">
+        <main
+          className={`qa-content ${prefs.density === 'comfortable' ? 'comfortable' : 'dense'}`}
+          data-testid="page-content"
+        >
           <div key={space} className="formal-outlet">
             <Outlet />
           </div>

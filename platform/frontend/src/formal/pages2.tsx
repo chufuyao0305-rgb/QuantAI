@@ -1777,6 +1777,9 @@ export function SettingsMembersPage() {
   const { tn, tf, t } = useLabels()
   const { data, loading, error, reload } = useLoad<{ workspace_id: string; items: Person[] }>('members')
   const [login, setLogin] = useState('')
+  const [createLogin, setCreateLogin] = useState('')
+  const [createPassword, setCreatePassword] = useState('')
+  const [createRole, setCreateRole] = useState<'admin' | 'researcher' | 'viewer'>('viewer')
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const manage = can('members.manage')
@@ -1810,6 +1813,55 @@ export function SettingsMembersPage() {
       }
     >
       <Guard perm="members.read">
+        {manage && (
+          <Panel title={t('memberCreate')} testId="member-create-panel">
+            <p className="qa-dim formal-note formal-inner-note">{t('memberCreateHint')}</p>
+            <div className="formal-toolbar">
+              <Input
+                aria-label={t('account')}
+                placeholder={t('account')}
+                value={createLogin}
+                disabled={busy}
+                onChange={(e) => setCreateLogin(e.target.value)}
+                style={{ width: 180 }}
+              />
+              <Input.Password
+                aria-label={t('memberPassword')}
+                placeholder={t('memberPassword')}
+                value={createPassword}
+                disabled={busy}
+                onChange={(e) => setCreatePassword(e.target.value)}
+                style={{ width: 240 }}
+              />
+              <Select
+                style={{ width: 140 }}
+                aria-label={t('memberRole')}
+                value={createRole}
+                disabled={busy}
+                onChange={setCreateRole}
+                options={['admin', 'researcher', 'viewer'].map((role) => ({ value: role, label: t(role) }))}
+              />
+              <Button
+                type="primary"
+                disabled={busy || !createLogin.trim() || createPassword.length < 12}
+                onClick={() =>
+                  void act(async () => {
+                    await api('users', {
+                      login: createLogin.trim(),
+                      password: createPassword,
+                      role: createRole,
+                    })
+                    setCreateLogin('')
+                    setCreatePassword('')
+                    setCreateRole('viewer')
+                  })
+                }
+              >
+                {t('memberCreate')}
+              </Button>
+            </div>
+          </Panel>
+        )}
         {manage && (
           <Panel title={t('memberAdd')} testId="member-add-panel">
             <div className="formal-toolbar">

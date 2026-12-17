@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 import tasks
 import snapshots
 import pit_data
@@ -947,6 +947,33 @@ def add_member(req: Request, body: MemberAdd):
         audit(db,req,"member_added",user,space)
         return reply(req,dict(id=str(member),role=body.role))
     return authenticated(req,"member_add",task_handler=change,permission="members.manage")
+
+
+class LocalUser(BaseModel):
+    """Create a local account and add it to the current workspace. No email invite."""
+    login: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=12, max_length=256)
+    role: Literal["admin", "researcher", "viewer"] = "viewer"
+
+
+@app.post("/api/v1/users")
+def create_local_user(req: Request, body: LocalUser):
+    def change(db, space, user):
+        login = body.login.strip()
+        if not login or any(ord(c) < 32 for c in login):
+            return reply(req, status=422, code="LOGIN_INVALID")
+        if db.scalar(text("SELECT 1 FROM users WHERE login=:login"), dict(login=login)):
+            return reply(req, status=409, code="LOGIN_EXISTS")
+        try:
+            member = db.scalar(text("INSERT INTO users(login,password_hash) VALUES (:login,:pw) RETURNING id"),
+                               dict(login=login, pw=hasher.hash(body.password)))
+        except IntegrityError:
+            return reply(req, status=409, code="LOGIN_EXISTS")
+        db.execute(text("INSERT INTO memberships(user_id,workspace_id,role) VALUES (:member,:space,:role)"),
+                   dict(member=member, space=space, role=body.role))
+        audit(db, req, "local_user_created", user, space)
+        return reply(req, dict(id=str(member), login=login, role=body.role), 201)
+    return authenticated(req, "user_create", task_handler=change, permission="members.manage")
 
 
 @app.delete("/api/v1/members/{member_id}")
