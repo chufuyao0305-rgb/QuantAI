@@ -42,8 +42,9 @@ def run(check_live, config, *, timeout_seconds=300):
                     raise ValueError('TRAIN_INVALID_RESULT')
                 payload = artifact.read_bytes()
                 result = json.loads(payload)
-                if (result.get('engine') != 'Qlib' or result.get('synthetic') is not True
-                        or result.get('external_calls') != 0 or result.get('mode') != 'exploratory'
+                if (result.get('engine') != 'Qlib' or type(result.get('synthetic')) is not bool
+                        or result.get('external_calls') != 0
+                        or result.get('mode') not in ('exploratory', 'point_in_time')
                         or result.get('replay_runs') != 2 or not result.get('windows')):
                     raise ValueError('TRAIN_INVALID_RESULT')
                 for window in result['windows']:

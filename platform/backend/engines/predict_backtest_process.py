@@ -42,7 +42,7 @@ def run(check_live, config, *, timeout_seconds=180):
                     raise ValueError('PREDICT_BACKTEST_INVALID_RESULT')
                 payload = artifact.read_bytes()
                 result = json.loads(payload)
-                if (result.get('engine') != 'Qlib' or result.get('synthetic') is not True
+                if (result.get('engine') != 'Qlib' or type(result.get('synthetic')) is not bool
                         or result.get('external_calls') != 0 or not result.get('equity')
                         or not result.get('orders')):
                     raise ValueError('PREDICT_BACKTEST_INVALID_RESULT')

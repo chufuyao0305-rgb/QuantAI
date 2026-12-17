@@ -26,6 +26,22 @@ FEATURES = m0.FEATURES
 LABEL = m0.LABEL
 
 
+def to_qlib_symbol(symbol: str) -> str:
+    """Convert canonical `CN:SZ:000001` to NTFS/Qlib-safe `SZ000001` (synthetic IDs unchanged)."""
+    parts = str(symbol).split(':')
+    if len(parts) == 3 and parts[0] == 'CN' and parts[1] in ('SH', 'SZ', 'BJ') and len(parts[2]) == 6:
+        return parts[1] + parts[2]
+    return str(symbol)
+
+
+def from_qlib_symbol(symbol: str) -> str:
+    """Convert Qlib `SZ000001` back to canonical `CN:SZ:000001` (synthetic IDs unchanged)."""
+    s = str(symbol)
+    if len(s) == 8 and s[:2] in ('SH', 'SZ', 'BJ') and s[2:].isdigit():
+        return f'CN:{s[:2]}:{s[2:]}'
+    return s
+
+
 def validate_selected(features, label_dates, cal, segments, selected):
     """Independent guard against a regressed splitter admitting crossing labels."""
     days = features.index.get_level_values('datetime')
@@ -140,9 +156,11 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
                              actual_boost_rounds=actual_rounds))
         if attempt == 1:
             flat = predicted.reset_index()
+            flat['instrument'] = flat['instrument'].map(from_qlib_symbol)
             flat['datetime'] = flat['datetime'].dt.strftime('%Y-%m-%d')
             flat['available_at'] = flat['available_at'].astype(str)
             eval_flat = evaluation.reset_index()
+            eval_flat['instrument'] = eval_flat['instrument'].map(from_qlib_symbol)
             eval_flat['datetime'] = eval_flat['datetime'].dt.strftime('%Y-%m-%d')
             artifacts = dict(
                 # Preserve Windows CRLF bytes: the prediction references the file
@@ -175,8 +193,15 @@ def run(output, config):
     params = config['params']
     if config.get('factor_version', FACTOR_VERSION) != FACTOR_VERSION or FEATURES != CONTRACT_FEATURES:
         raise ValueError('FACTOR_VERSION_UNSUPPORTED')
-    frame = make_fixture(securities, sessions, seed)
-    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame)
+    bars_rows = config.get('bars_rows')
+    is_pit_real = bool(bars_rows)
+    if is_pit_real:
+        frame = pd.DataFrame(bars_rows)
+        frame['instrument_id'] = frame['instrument_id'].map(to_qlib_symbol)
+        frame['date'] = pd.to_datetime(frame['date'])
+    else:
+        frame = make_fixture(securities, sessions, seed)
+    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame, allow_cn=is_pit_real)
     features, targets, label_dates = m0.build_inputs(bars, cal)
     feature_version = _digest(encoded(list(FEATURES.items()))).hexdigest()
     version = manifest['version']
@@ -184,12 +209,17 @@ def run(output, config):
                            params, output, segment_idx, i) for i, segment_idx in enumerate(config['segments'])]
     pipeline.verify_snapshot(snapshot)
     frozen_bars = pd.read_parquet(snapshot / 'bars.parquet')
+    frozen_bars['instrument_id'] = frozen_bars['instrument_id'].map(from_qlib_symbol)
     frozen_bars['date'] = frozen_bars['date'].dt.strftime('%Y-%m-%d')
     input_snapshot = dict(manifest=manifest, bars=json.loads(frozen_bars.to_json(orient='records', double_precision=15)))
     import importlib.metadata
     import platform
-    summary = dict(engine='Qlib', mode='exploratory', synthetic=True, external_calls=0,
-                   schema_version=1, data_kind='synthetic_ohlcv',
+    summary = dict(engine='Qlib',
+                   mode='point_in_time' if is_pit_real else 'exploratory',
+                   synthetic=not is_pit_real,
+                   external_calls=0,
+                   schema_version=1,
+                   data_kind='pit_real_ohlcv' if is_pit_real else 'synthetic_ohlcv',
                    snapshot_version=version, snapshot_manifest_sha256=sha256(snapshot / 'manifest.json'),
                    input_snapshot=input_snapshot,
                    feature_version=feature_version, features=FEATURES, label=LABEL,
@@ -198,14 +228,14 @@ def run(output, config):
                    preprocessing='StandardScaler fit on train',
                    score_semantics='regression output for ranking, not a probability',
                    replay_runs=2,
-                   execution=dict(signal_available='15:00 Asia/Shanghai on synthetic session',
-                                  fill_at='09:30 Asia/Shanghai on next synthetic session'),
+                   execution=dict(signal_available='15:00 Asia/Shanghai on trading session' if is_pit_real else '15:00 Asia/Shanghai on synthetic session',
+                                  fill_at='09:30 Asia/Shanghai on next trading session' if is_pit_real else '09:30 Asia/Shanghai on next synthetic session'),
                    dependency_lock_sha256=pipeline.runtime_lock_sha256(),
                    adapter_sha256=sha256(Path(__file__)),
                    packages={name: importlib.metadata.version(name) for name in
                              ('pyqlib', 'lightgbm', 'pandas', 'scikit-learn')},
                    python=platform.python_version(),
-                   risks=['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'],
+                   risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'] if is_pit_real else ['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'],
                    uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],
                    windows=[dict(index=w['index'], segments=w['segments'],
                                  rows={name: int(len(w['selected'][name])) for name in ('train', 'valid', 'test')},

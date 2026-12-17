@@ -293,7 +293,7 @@ def test_configuration_errors_are_redacted(monkeypatch,tmp_path):
 
 
 def test_ready_database_failure_is_redacted(client,monkeypatch):
-    import app as service
+    import routers.ops_routes as service
     from sqlalchemy.exc import SQLAlchemyError
     def fail(*args,**kwargs): raise SQLAlchemyError('private-database-detail')
     monkeypatch.setattr(service,'authenticated',fail)

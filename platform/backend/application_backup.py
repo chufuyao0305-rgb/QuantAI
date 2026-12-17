@@ -74,26 +74,31 @@ def list_bundles():
 
 def create(db):
     container, root, artifacts, database = configured_source(db)
-    db.execute(text("SET LOCAL lock_timeout = '5s'"))
-    # SHARE stops database writers while permitting pg_dump to take its snapshot.
-    tables = db.scalars(text("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).all()
-    quote = db.dialect.identifier_preparer.quote
-    db.execute(text("LOCK TABLE " + ", ".join("public." + quote(table) for table in tables) + " IN SHARE MODE"))
-    metadata = {
-        "kind": "application",
-        "revision": db.scalar(text("SELECT version_num FROM alembic_version")),
-        "workspace_count": db.scalar(text("SELECT count(*) FROM workspaces")),
-        "task_count": db.scalar(text("SELECT count(*) FROM tasks")),
-    }
     identifier = uuid4().hex
+    # Use a lock-free PostgreSQL REPEATABLE READ MVCC snapshot exported to pg_dump
+    # so metadata counts and the dump share an exact consistent point-in-time view
+    # without blocking concurrent business writers via LOCK TABLE IN SHARE MODE.
+    bind = getattr(db, "engine", None) or db.get_bind()
+    with bind.connect().execution_options(isolation_level="REPEATABLE READ") as snap:
+        snapshot_id = snap.scalar(text("SELECT pg_export_snapshot()"))
+        metadata = {
+            "kind": "application",
+            "snapshot_mode": "mvcc_repeatable_read",
+            "revision": snap.scalar(text("SELECT version_num FROM alembic_version")),
+            "workspace_count": snap.scalar(text("SELECT count(*) FROM workspaces")),
+            "task_count": snap.scalar(text("SELECT count(*) FROM tasks")),
+        }
 
-    def dump(stream):
-        subprocess.run(["docker", "exec", container, "pg_dump", "-U", "postgres", "-d", database, "-Fc"],
-                       stdout=stream, stderr=subprocess.PIPE, check=True, timeout=60,
-                       creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        def dump(stream):
+            subprocess.run(
+                ["docker", "exec", container, "pg_dump", "-U", "postgres", "-d", database,
+                 "-Fc", f"--snapshot={snapshot_id}"],
+                stdout=stream, stderr=subprocess.PIPE, check=True, timeout=60,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
 
-    staging = root / ("." + identifier)
-    backup.create(staging, artifacts, dump, metadata=metadata)
+        staging = root / ("." + identifier)
+        backup.create(staging, artifacts, dump, metadata=metadata)
     staging.rename(root / identifier)
     return {"id": identifier}
 

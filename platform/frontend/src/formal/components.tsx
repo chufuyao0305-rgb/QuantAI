@@ -3,13 +3,14 @@ import { Alert, Tag } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from './context'
 
-export type ConnectStatus = 'live' | 'partial'
+export type ConnectStatus = 'live' | 'partial' | 'synthetic'
 
 export function StatusTag({ status }: { status: ConnectStatus }) {
   const { t } = useTranslation('formal')
   const meta: Record<ConnectStatus, { label: string; color?: string }> = {
     live: { label: t('ui.badgeLive'), color: 'success' },
     partial: { label: t('ui.badgePartial'), color: 'gold' },
+    synthetic: { label: t('ui.badgeSynthetic'), color: 'orange' },
   }
   return (
     <Tag color={meta[status].color} style={{ fontWeight: 500, marginInlineStart: 4 }} data-testid="connect-status">

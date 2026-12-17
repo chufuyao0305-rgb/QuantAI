@@ -2,42 +2,46 @@ import { NewsTopicsPage, SettingsBackupsPage, TaskSchedulesPage, WorkflowsPage }
 import { Navigate } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import { NotFoundPage, SettingsPreferencesPage, WatchlistsPage } from './pages'
-import { BacktestComparePage, JointScreensPage, PortfolioRebalancePage, PortfoliosPage } from './pages3'
-import { NewsAlertsPage, PaperAccountsPage, TasksPage } from './pages4'
-import {
-  AiAdminModelsPage,
-  AiAdminUsagePage,
-  AiNewPage,
-  AiRunsPage,
-  BacktestsPage,
-  DataSourcesPage,
-  QuantExperimentsPage,
-  QuantModelsPage,
-  ScreeningRulesPage,
-  SettingsAuditPage,
-  SettingsMembersPage,
-} from './pages2'
-import {
-  AiRunDetailPage,
-  BacktestDetailPage,
-  BacktestNewPage,
-  DashboardPage,
-  DataSnapshotsPage,
-  DataSyncsPage,
-  MarketQuotesPage,
-  PaperLedgerPage,
-  PaperOrdersPage,
-  PortfolioDetailPage,
-  QuantDatasetsTablePage,
-  QuantFactorsPage,
-  ReportDetailPage,
-  ReportsListPage,
-  StrategiesListPage,
-  ScreenRunDetailPage,
-  StockDetailPage,
-  StrategyDetailPage,
-  TaskDetailPage,
-} from './extra'
+import { BacktestComparePage } from './features/backtests/compare'
+import { JointScreensPage } from './features/screening/joint'
+import { PortfolioRebalancePage } from './features/portfolio/rebalance'
+import { PortfoliosPage } from './features/portfolio/list'
+import { NewsAlertsPage } from './features/news/alerts'
+import { PaperAccountsPage } from './features/paper/accounts'
+import { TasksPage } from './features/tasks/list'
+import { AiAdminModelsPage } from './features/ai-admin/models'
+import { AiAdminUsagePage } from './features/ai-admin/usage'
+import { AiNewPage } from './features/ai-research/new'
+import { AiRunsPage } from './features/ai-research/runs'
+import { BacktestsPage } from './features/backtests/list'
+import { DataSourcesPage } from './features/data/sources'
+import { QuantExperimentsPage } from './features/quant/experiments'
+import { QuantModelsPage } from './features/quant/models'
+import { ScreeningRulesPage } from './features/screening/rules'
+import { SettingsAuditPage } from './features/settings/audit'
+import { SettingsMembersPage } from './features/settings/members'
+import { AiRunDetailPage } from './features/ai-research/run-detail'
+import { BacktestDetailPage } from './features/backtests/detail'
+import { BacktestNewPage } from './features/quant/backtest-new'
+import { DashboardPage } from './features/dashboard/overview'
+import { DataSnapshotsPage } from './features/data/snapshots'
+import { DataSyncsPage } from './features/data/syncs'
+import { MarketQuotesPage } from './features/market/quotes'
+import { PaperLedgerPage } from './features/paper/ledger'
+import { PaperOrdersPage } from './features/paper/orders'
+import { PortfolioDetailPage } from './features/portfolio/detail'
+import { QuantDatasetsTablePage } from './features/quant/datasets'
+import { QuantFactorsPage } from './features/quant/factors'
+import { ReportDetailPage } from './features/reports/detail'
+import { ReportsListPage } from './features/reports/list'
+import { StrategiesListPage } from './features/strategies/list'
+import { ScreenRunDetailPage } from './features/screening/run-detail'
+import { StockDetailPage } from './features/market/stock-detail'
+import { StrategyDetailPage } from './features/strategies/detail'
+import { TaskDetailPage } from './features/tasks/detail'
+
+
+
 
 export type FormalRoute = { path: string; element: ReactNode }
 

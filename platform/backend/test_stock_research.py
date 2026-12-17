@@ -27,8 +27,13 @@ def dataset(universe, fundamentals, source='zhitu'):
 def test_research_key_only_accepts_a_share_codes():
     assert stock_research.research_key('000001.SZ') == 'CN:SZ:000001'
     assert stock_research.research_key('688001.SH') == 'CN:SH:688001'
+    assert stock_research.research_key('000001', 'XSHE') == 'CN:SZ:000001'
+    assert stock_research.research_key('600519', 'XSHG') == 'CN:SH:600519'
+    assert stock_research.research_key('000001', 'SZ') == 'CN:SZ:000001'
     assert stock_research.research_key('SYNTH_01') is None
+    assert stock_research.research_key('SYNTH_01', 'SYNTH') is None
     assert stock_research.research_key('000001.HK') is None
+    assert stock_research.research_key('000001', 'XHKG') is None
 
 
 def test_select_disclosures_filters_security_orders_newest_and_limits():
@@ -89,3 +94,20 @@ def test_api_never_borrows_fixture_results_for_synthetic_instruments(client, mon
     assert client.post('/api/v1/auth/workspace', json=dict(workspace_id=other)).status_code == 200
     foreign = client.get(url)
     assert foreign.status_code in (403, 404) and 'items' not in foreign.json().get('data', {})
+
+
+def test_pit_datasets_enforce_workspace_authorization_and_source_toggle(client, monkeypatch):
+    space, _ = sign_in(client)
+    monkeypatch.delenv('QUANTAI_ZHITU_WORKSPACE', raising=False)
+    body = dict(codes=['000001.SZ'], start_date='2024-01-02', end_date='2024-01-10')
+    denied = client.post('/api/v1/pit-datasets', json=body, headers={'Idempotency-Key': str(uuid4())})
+    assert denied.status_code == 403 and denied.json()['error']['code'] == 'forbidden'
+
+    monkeypatch.setenv('QUANTAI_ZHITU_WORKSPACE', str(space))
+    assert client.put('/api/v1/data-sources/zhitu', json=dict(enabled=False, expected_version=0)).status_code == 200
+    disabled = client.post('/api/v1/pit-datasets', json=body, headers={'Idempotency-Key': str(uuid4())})
+    assert disabled.status_code == 409 and disabled.json()['error']['code'] == 'SOURCE_DISABLED'
+
+    assert client.put('/api/v1/data-sources/zhitu', json=dict(enabled=True, expected_version=1)).status_code == 200
+    allowed = client.post('/api/v1/pit-datasets', json=body, headers={'Idempotency-Key': str(uuid4())})
+    assert allowed.status_code == 202 and allowed.json()['data']['task_id']

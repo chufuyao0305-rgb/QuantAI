@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -22,12 +23,14 @@ import pyarrow.parquet as pq
 
 import snapshots
 import astock_market
+import pit_lake
 import zhitu_fundamentals
 
 MAX_BYTES = 4 * 1024 * 1024
-MAX_UNIVERSE = 200
-MAX_REQUESTS = 2000
+MAX_UNIVERSE = 6000
+MAX_REQUESTS = 50000
 MAX_PIT_DAYS = 7300  # ~20 years, bounded full-history window
+DEFAULT_BATCH_SIZE = 50
 SOURCE_ID = "zhitu_pit"
 
 RESTRICTIONS = [
@@ -202,7 +205,7 @@ def _parquet(rows):
     return out.getvalue().to_pybytes()
 
 
-def build(bars, fundamentals, universe_rows, start, end, factors, requests_used, valuation_rows=None):
+def build(bars, fundamentals, universe_rows, start, end, factors, requests_used, valuation_rows=None, cache_hits=0):
     """Produce bars/fundamentals/valuations parquet + manifest.json bytes."""
     bar_data = _parquet(bars)
     fund_data = _parquet(fundamentals)
@@ -216,6 +219,10 @@ def build(bars, fundamentals, universe_rows, start, end, factors, requests_used,
         files["valuations"] = dict(sha256=sha256(val_data).hexdigest(), size_bytes=len(val_data))
         restrictions.append(VALUATION_RESTRICTION)
 
+    capture = dict(requests_used=requests_used)
+    if cache_hits:
+        capture["cache_hits"] = cache_hits
+
     manifest = dict(
         schema_version=2 if val_data is not None else 1, source_id=SOURCE_ID, currency="CNY",
         price_basis=["raw"], volume_unit="shares", price_source="tencent_public_scraped",
@@ -224,7 +231,7 @@ def build(bars, fundamentals, universe_rows, start, end, factors, requests_used,
         instrument_count=len(universe_rows), rows=len(bars), fundamental_rows=len(fundamentals),
         backtest_allowed=True, restrictions=restrictions,
         adjust_factors=factors,
-        provenance=dict(capture=dict(requests_used=requests_used)),
+        provenance=dict(capture=capture),
         files=files,
         universe={row["instrument_id"]: (row["listing_date"].isoformat() if row.get("listing_date") else None)
                   for row in universe_rows},
@@ -239,34 +246,138 @@ def build(bars, fundamentals, universe_rows, start, end, factors, requests_used,
 
 
 def prepare(codes, start, end, token=None, reserve=None, with_listing=True, with_valuations=True,
-            valuation_fetch=None):
-    """Fetch + build a point-in-time dataset for a bounded universe. No DB writes."""
-    if token is None:
-        token = load_token()
+            valuation_fetch=None, check_live=None, use_lake=True, with_fundamentals=True,
+            batch_size=DEFAULT_BATCH_SIZE, batch_pause=0.0):
+    """Fetch + build a point-in-time dataset for a bounded or full-market universe. No DB writes.
+
+    When `use_lake=True` (default), reuses and incrementally updates the local Parquet
+    PIT lake (`pit_lake.py`) per instrument so large universes (CSI300/CSI500/full A-share)
+    sync in paced batches and resume cleanly across retries with zero wasted network calls.
+    """
+    codes = list(dict.fromkeys(codes or []))
     if not codes or len(codes) > MAX_UNIVERSE:
         raise snapshots.InvalidSample("PIT_UNIVERSE_SIZE_INVALID")
     if not 0 <= (end - start).days < MAX_PIT_DAYS:
         raise snapshots.InvalidSample("PIT_WINDOW_INVALID")
-    budget = dict(used=0)
+    if token is None and (with_fundamentals or with_listing):
+        token = load_token()
+    budget = dict(used=0, cache_hits=0)
+    custom_reserve = reserve
 
-    def reserve():
+    def _ensure_live():
+        if check_live is not None and not check_live():
+            raise ValueError("PIT_PREPARE_STOPPED")
+
+    def _reserve():
         budget["used"] += 1
         if budget["used"] > MAX_REQUESTS:
             raise snapshots.InvalidSample("ONLINE_REQUEST_BUDGET_EXCEEDED")
+        if custom_reserve is not None:
+            custom_reserve()
 
-    valuation_rows, basics = (valuations(codes, start, end, reserve, valuation_fetch)
-                              if with_valuations else (None, {}))
+    _ensure_live()
+
+    # 1. Valuations & listing/delisting basics (cache-first, batched by `batch_size`)
+    valuation_rows = [] if with_valuations else None
+    basics = {}
+    if with_valuations:
+        missing_val_codes = []
+        for code in codes:
+            instrument, _, _ = snapshots.zhitu_identity(code)
+            cached = pit_lake.load_valuations(instrument, start, end) if use_lake else None
+            if cached is not None:
+                v_rows, v_basic = cached
+                valuation_rows.extend(v_rows)
+                basics[instrument] = v_basic
+                budget["cache_hits"] += 1
+            else:
+                missing_val_codes.append(code)
+        step = max(1, int(batch_size or DEFAULT_BATCH_SIZE))
+        for offset in range(0, len(missing_val_codes), step):
+            _ensure_live()
+            chunk = missing_val_codes[offset:offset + step]
+            chunk_rows, chunk_basics = valuations(chunk, start, end, _reserve, valuation_fetch)
+            valuation_rows.extend(chunk_rows)
+            basics.update(chunk_basics)
+            if use_lake:
+                by_inst = {}
+                for r in chunk_rows:
+                    by_inst.setdefault(r["instrument"], []).append(r)
+                for c in chunk:
+                    inst, _, _ = snapshots.zhitu_identity(c)
+                    pit_lake.merge_valuations(inst, by_inst.get(inst, []), start, end, chunk_basics.get(inst))
+            if batch_pause > 0 and offset + step < len(missing_val_codes):
+                time.sleep(batch_pause)
+
+    # 2. Per-instrument bars, adjustment factors, fundamentals, listing dates (incremental lake)
     bars, fund, universe_rows, factors = [], [], [], {}
-    for code in codes:
-        bars.extend(daily(code, start, end, reserve))
-        fund.extend(fundamentals(code, token, reserve))
+    step = max(1, int(batch_size or DEFAULT_BATCH_SIZE))
+    s_iso, e_iso = start.isoformat(), end.isoformat()
+    for idx, code in enumerate(codes):
+        _ensure_live()
         instrument, _, _ = snapshots.zhitu_identity(code)
-        factors[instrument] = adjust_factors(code, reserve)
-        listing = listing_date(code, token, reserve) if with_listing else None
+
+        # Daily bars (incremental gap-fill when lake enabled)
+        cached_bars = pit_lake.load_bars(instrument, start, end) if use_lake else None
+        if cached_bars is not None:
+            bars.extend(cached_bars)
+            budget["cache_hits"] += 1
+        elif use_lake:
+            meta = pit_lake.read_meta(instrument)
+            gaps = pit_lake.missing_ranges(meta.get("bars_min"), meta.get("bars_max"), start, end)
+            fetched_rows = []
+            for gap_s, gap_e in gaps:
+                fetched_rows.extend(daily(code, gap_s, gap_e, _reserve))
+            merged = pit_lake.merge_bars(instrument, fetched_rows, start, end)
+            bars.extend([r for r in merged if s_iso <= str(r["date"])[:10] <= e_iso])
+        else:
+            bars.extend(daily(code, start, end, _reserve))
+
+        # Fundamentals (PIT statements + indicators)
+        if with_fundamentals:
+            cached_fund = pit_lake.load_fundamentals(instrument, end) if use_lake else None
+            if cached_fund is not None:
+                fund.extend(cached_fund)
+                budget["cache_hits"] += 1
+            else:
+                fetched_fund = fundamentals(code, token, _reserve)
+                if use_lake:
+                    fetched_fund = pit_lake.merge_fundamentals(instrument, fetched_fund, end)
+                fund.extend(fetched_fund)
+
+        # Sina adjustment factors (qfq/hfq)
+        cached_factors = pit_lake.load_factors(instrument, end) if use_lake else None
+        if cached_factors is not None:
+            factors[instrument] = cached_factors
+            budget["cache_hits"] += 1
+        else:
+            fetched_factors = adjust_factors(code, _reserve)
+            if use_lake:
+                pit_lake.save_factors(instrument, fetched_factors, end)
+            factors[instrument] = fetched_factors
+
+        # Listing date
+        listing = None
+        if with_listing:
+            if use_lake:
+                hit, cached_ld = pit_lake.load_listing_date(instrument)
+                if hit:
+                    listing = cached_ld
+                    budget["cache_hits"] += 1
+                else:
+                    listing = listing_date(code, token, _reserve)
+                    pit_lake.save_listing_date(instrument, listing)
+            else:
+                listing = listing_date(code, token, _reserve)
+
         basic = basics.get(instrument, {})
         universe_rows.append(dict(instrument_id=instrument, listing_date=listing or basic.get("ipo_date"),
                                   delisting_date=basic.get("out_date")))
-    return build(bars, fund, universe_rows, start, end, factors, budget["used"], valuation_rows)
+        if batch_pause > 0 and (idx + 1) % step == 0 and idx + 1 < len(codes):
+            time.sleep(batch_pause)
+
+    return build(bars, fund, universe_rows, start, end, factors, budget["used"], valuation_rows,
+                 cache_hits=budget["cache_hits"])
 
 
 def store(db, space, prepared):
@@ -331,10 +442,9 @@ def submit(db, space, user, key, codes, start, end):
     return str(task), True
 
 
-def result(db, task, codes, start, end):
-    """Fetch, build and store a point-in-time dataset; return its summary."""
+def store_result(db, task, prepared):
+    """Persist an already-prepared PIT dataset inside a short DB transaction."""
     space = db.scalar(text("SELECT workspace_id FROM tasks WHERE id=:id"), dict(id=task))
-    prepared = prepare(codes, start, end)
     dataset_id = store(db, space, prepared)
     manifest = json.loads(prepared[2])
     return dict(dataset_id=dataset_id, instrument_count=manifest["instrument_count"],
@@ -342,3 +452,9 @@ def result(db, task, codes, start, end):
                 valuation_rows=manifest.get("valuation_rows", 0),
                 start_date=manifest["start_date"], end_date=manifest["end_date"],
                 requests_used=manifest["provenance"]["capture"]["requests_used"])
+
+
+def result(db, task, codes, start, end):
+    """Fetch, build and store a point-in-time dataset; return its summary."""
+    prepared = prepare(codes, start, end)
+    return store_result(db, task, prepared)

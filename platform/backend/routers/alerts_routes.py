@@ -1,0 +1,173 @@
+"""alerts routes (split out of app.py)."""
+from fastapi import APIRouter
+from api_core import *  # noqa: F401,F403
+from api_core import _webhook_response  # private helper: star import does not export underscore names
+
+router = APIRouter()
+
+
+@router.post('/api/v1/news-imports')
+def import_synthetic_news(req:Request,body:news_alerts.Import,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.submit_import(db,s,u,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True,True)
+
+@router.get('/api/v1/news')
+def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ):\d{6})$'),
+              label:Literal['positive','negative','mixed','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    return m4c_response(req,lambda db,s,u:(news_alerts.news(db,s,u,as_of,instrument,label,before,limit),200),news=True)
+
+@router.get('/api/v1/news/topics')
+def list_news_topics(req: Request, as_of: datetime | None = None):
+    return m4c_response(req, lambda db, space, user: (
+        news_alerts.topics(db, space, user, as_of), 200), news=True)
+
+@router.get('/api/v1/news/{item_id}')
+def read_news(req:Request,item_id:UUID,as_of:datetime|None=None):
+    return m4c_response(req,lambda db,s,u:(news_alerts.item(db,s,u,item_id,as_of),200),news=True)
+
+@router.get('/api/v1/news/{item_id}/export')
+def export_news(req:Request,item_id:UUID,as_of:datetime|None=None):
+    return m4c_response(req,lambda db,s,u:(news_alerts.item(db,s,u,item_id,as_of),200),news=True,download=True)
+
+@router.post('/api/v1/alert-rules')
+def create_alert_rule(req:Request,body:news_alerts.NewRule,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=news_alerts.create_rule(db,s,u,idempotency_key,body)
+        return result,201 if created else 200
+    return m4c_response(req,save,True)
+
+@router.get('/api/v1/alert-rules')
+def list_alert_rules(req:Request):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id,name FROM alert_rules WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC,id LIMIT 20'),dict(s=s,u=u)):
+            try: value=news_alerts.describe_rule(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),name=row.name,rule=value,integrity_valid=valid))
+        return dict(items=items),200
+    return m4c_response(req,query)
+
+@router.get('/api/v1/alert-rules/{rule_id}')
+def read_alert_rule(req:Request,rule_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.describe_rule(db,s,u,rule_id),200))
+
+@router.post('/api/v1/alert-rules/{rule_id}/versions')
+def create_alert_version(req:Request,rule_id:UUID,body:news_alerts.Version,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        result,created=news_alerts.create_version(db,s,u,rule_id,idempotency_key,body)
+        return result,201 if created else 200
+    return m4c_response(req,save,True)
+
+@router.put('/api/v1/alert-rules/{rule_id}/control')
+def control_alert_rule(req:Request,rule_id:UUID,body:news_alerts.Control):
+    return m4c_response(req,lambda db,s,u:(news_alerts.control(db,s,u,rule_id,body),200),True)
+
+@router.post('/api/v1/alert-evaluations')
+def create_alert_evaluation(req:Request,body:news_alerts.Evaluation,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.submit_evaluation(db,s,u,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True)
+
+@router.get('/api/v1/alert-evaluations')
+def list_alert_evaluations(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT t.id,t.status FROM tasks t JOIN alert_evaluations e ON e.task_id=t.id WHERE t.workspace_id=:s AND t.owner_id=:u AND (CAST(:b AS uuid) IS NULL OR t.id<:b) ORDER BY t.id DESC LIMIT :limit'),dict(s=s,u=u,b=before,limit=limit)):
+            try: news_alerts.read_evaluation(db,s,u,row.id);valid=True
+            except (ValueError,OSError): valid=False
+            items.append(dict(task_id=str(row.id),status=row.status,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['task_id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+@router.get('/api/v1/alert-evaluations/{task_id}')
+def read_alert_evaluation(req:Request,task_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_evaluation(db,s,u,task_id),200))
+
+@router.get('/api/v1/alert-evaluations/{task_id}/export')
+def export_alert_evaluation(req:Request,task_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_evaluation(db,s,u,task_id),200),download=True)
+
+@router.get('/api/v1/alerts')
+def list_alerts(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50),unacknowledged:bool=False):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id FROM alerts WHERE workspace_id=:s AND owner_id=:u AND (NOT :unread OR acknowledged_at IS NULL) AND (CAST(:b AS uuid) IS NULL OR id<:b) ORDER BY id DESC LIMIT :limit'),dict(s=s,u=u,unread=unacknowledged,b=before,limit=limit)):
+            try: value=news_alerts.read_alert(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),alert=value,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+@router.get('/api/v1/alerts/{alert_id}')
+def read_alert(req:Request,alert_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_alert(db,s,u,alert_id),200))
+
+@router.post('/api/v1/alerts/{alert_id}/acknowledge')
+def acknowledge_alert(req:Request,alert_id:UUID,body:M4CEmpty):
+    return m4c_response(req,lambda db,s,u:(news_alerts.acknowledge(db,s,u,alert_id),200),True)
+
+@router.post('/api/v1/notification-deliveries/{delivery_id}/retry')
+def retry_notification(req:Request,delivery_id:UUID,body:news_alerts.Retry,idempotency_key:UUID=Header()):
+    def save(db,s,u):
+        task,created=news_alerts.retry_delivery(db,s,u,delivery_id,idempotency_key,body)
+        return dict(task_id=task),202 if created else 200
+    return m4c_response(req,save,True)
+
+@router.get('/api/v1/notifications')
+def list_notifications(req:Request,before:UUID|None=None,limit:int=Query(20,ge=1,le=50),unread:bool=False):
+    def query(db,s,u):
+        items=[]
+        for row in db.execute(text('SELECT id FROM notifications WHERE workspace_id=:s AND owner_id=:u AND (NOT :unread OR read_at IS NULL) AND (CAST(:b AS uuid) IS NULL OR id<:b) ORDER BY id DESC LIMIT :limit'),dict(s=s,u=u,unread=unread,b=before,limit=limit)):
+            try: value=news_alerts.read_notification(db,s,u,row.id);valid=True
+            except (ValueError,OSError): value=None;valid=False
+            items.append(dict(id=str(row.id),notification=value,integrity_valid=valid))
+        return dict(items=items,next_cursor=items[-1]['id'] if len(items)==limit else None),200
+    return m4c_response(req,query)
+
+@router.get('/api/v1/notifications/{notification_id}')
+def read_notification(req:Request,notification_id:UUID):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_notification(db,s,u,notification_id),200))
+
+@router.post('/api/v1/notifications/{notification_id}/read')
+def mark_notification_read(req:Request,notification_id:UUID,body:M4CEmpty):
+    return m4c_response(req,lambda db,s,u:(news_alerts.read_notification(db,s,u,notification_id,True),200),True)
+
+@router.get('/api/v1/alert-webhooks')
+def list_alert_webhooks(req: Request):
+    import alert_webhooks
+    return _webhook_response(req, lambda db, s, u: (dict(items=alert_webhooks.list_webhooks(db, s)), 200))
+
+@router.post('/api/v1/alert-webhooks')
+def create_alert_webhook(req: Request, body: dict):
+    import alert_webhooks
+    try:
+        parsed = alert_webhooks.CreateWebhook(**body)
+    except Exception:
+        return reply(req, status=422, code='WEBHOOK_INVALID_PAYLOAD')
+    return _webhook_response(req, lambda db, s, u: (alert_webhooks.create_webhook(db, s, u, parsed), 201), write=True)
+
+@router.patch('/api/v1/alert-webhooks/{webhook_id}')
+@router.put('/api/v1/alert-webhooks/{webhook_id}')
+def toggle_alert_webhook(req: Request, webhook_id: UUID, body: dict):
+    import alert_webhooks
+    try:
+        parsed = alert_webhooks.ToggleWebhook(**body)
+    except Exception:
+        return reply(req, status=422, code='WEBHOOK_INVALID_PAYLOAD')
+    return _webhook_response(req, lambda db, s, u: (alert_webhooks.toggle_webhook(db, s, webhook_id, parsed), 200), write=True)
+
+@router.delete('/api/v1/alert-webhooks/{webhook_id}')
+def delete_alert_webhook(req: Request, webhook_id: UUID):
+    import alert_webhooks
+    def do_del(db, s, u):
+        alert_webhooks.delete_webhook(db, s, webhook_id)
+        return dict(deleted=True, id=str(webhook_id)), 200
+    return _webhook_response(req, do_del, write=True)
+
+@router.post('/api/v1/alert-webhooks/{webhook_id}/test')
+def test_alert_webhook(req: Request, webhook_id: UUID):
+    import alert_webhooks
+    return _webhook_response(req, lambda db, s, u: (alert_webhooks.send_test(db, s, webhook_id), 200), write=True)

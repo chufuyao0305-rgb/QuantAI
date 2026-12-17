@@ -1,0 +1,264 @@
+"""quant routes (split out of app.py)."""
+from fastapi import APIRouter
+from api_core import *  # noqa: F401,F403
+
+router = APIRouter()
+
+
+@router.get('/api/v1/strategies')
+def list_strategies(req: Request):
+    import strategies
+    def lookup(db, space, user):
+        return reply(req, dict(items=strategies.read(db, space)))
+    return authenticated(req, 'strategy_read', task_handler=lookup, permission='strategies.read')
+
+@router.post('/api/v1/strategies')
+def create_strategy(req: Request, body: strategies.Strategy):
+    import strategies
+    def save(db, space, user):
+        try:
+            row, created = strategies.create(db, space, user, body)
+        except ValueError as error:
+            return reply(req,status=422 if str(error)=='STRATEGY_PARAMETERS_INVALID' else (404 if str(error)=='PREDICTION_MISSING' else 409),code=str(error))
+        if created: audit(db, req, 'strategy_created', user, space)
+        return reply(req, row, 201 if created else 200)
+    return authenticated(req, 'strategy_create', task_handler=save, permission='strategies.manage')
+
+@router.post('/api/v1/backtests')
+def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = Header()):
+    import backtests
+    def submit(db, space, user):
+        try:
+            if body.strategy_version_id:
+                if strategy_versions.get(db,space,body.strategy_version_id)['config']['kind']!='close_momentum':
+                    return reply(req,status=422,code='STRATEGY_TYPE_MISMATCH')
+                task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,body.engine)
+            else:
+                task, created = backtests.submit(db, space, user, idempotency_key, body.strategy_id, body.engine, body.pit_dataset_id)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) in ('STRATEGY_MISSING','STRATEGY_VERSION_MISSING') else 409, code=str(error))
+        if created: audit(db, req, 'backtest_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'backtest_submit', task_handler=submit, permission='backtests.submit')
+
+@router.get('/api/v1/backtests')
+def list_backtests(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='backtest')))
+    return authenticated(req, 'backtest_list', task_handler=lookup, permission='backtests.submit')
+
+@router.post('/api/v1/screens')
+def submit_screen(req: Request, body: screens.Screen, idempotency_key: UUID = Header()):
+    import screens as screens_mod
+    def submit(db, space, user):
+        try:
+            task, created = screens_mod.submit(db, space, user, idempotency_key, body)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        if created: audit(db, req, 'screen_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'screen_submit', task_handler=submit, permission='screens.submit')
+
+@router.get('/api/v1/screens')
+def list_screens(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='screen')))
+    return authenticated(req, 'screen_list', task_handler=lookup, permission='screens.submit')
+
+@router.get('/api/v1/datasets')
+def list_datasets(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=datasets.read(db, space)))
+    return authenticated(req, 'dataset_read', task_handler=lookup, permission='datasets.read')
+
+@router.post('/api/v1/datasets')
+def create_dataset(req: Request, body: datasets.Dataset):
+    def save(db, space, user):
+        try:
+            row, created = datasets.create(db, space, user, body)
+        except ValueError as error:
+            code = str(error)
+            status = 404 if code == 'PIT_DATASET_MISSING' else 422 if code == 'PIT_DATASET_TOO_SMALL' else 409
+            return reply(req, status=status, code=code)
+        if created: audit(db, req, 'dataset_created', user, space)
+        return reply(req, row, 201 if created else 200)
+    return authenticated(req, 'dataset_create', task_handler=save, permission='datasets.manage')
+
+@router.post('/api/v1/datasets/{dataset_id}/factor-eval')
+def evaluate_dataset_factors(req: Request, dataset_id: UUID, body: dict | None = None):
+    import factor_eval
+    try:
+        parsed = factor_eval.FactorEvalRequest(**(body or {}))
+    except Exception as error:
+        return reply(req, status=422, code='INVALID_FACTOR_EVAL_REQUEST')
+    def run_eval(db, space, user):
+        try:
+            result = factor_eval.evaluate_dataset(
+                db, space, str(dataset_id), horizon=parsed.horizon, quantiles=parsed.quantiles)
+        except ValueError as error:
+            code = str(error)
+            status = 404 if code in ('DATASET_MISSING', 'PIT_DATASET_MISSING') else 422
+            return reply(req, status=status, code=code)
+        return reply(req, result)
+    return authenticated(req, 'factor_eval', task_handler=run_eval, permission='datasets.read')
+
+@router.post('/api/v1/trainings')
+def submit_training(req: Request, body: trainings.Training, idempotency_key: UUID = Header()):
+    def submit(db, space, user):
+        try:
+            task, created = trainings.submit(db, space, user, idempotency_key, body)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) == 'DATASET_MISSING' else 409, code=str(error))
+        if created: audit(db, req, 'training_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'training_submit', task_handler=submit, permission='trainings.submit')
+
+@router.get('/api/v1/trainings')
+def list_trainings(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='train')))
+    return authenticated(req, 'training_list', task_handler=lookup, permission='trainings.submit')
+
+@router.post('/api/v1/trainings/{task_id}/cancel')
+def cancel_training(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db, space, user):
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='train'"),
+                        dict(id=task_id, space=space, user=user))
+        if not row:
+            return reply(req, status=404, code='missing')
+        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        if outcome == 'terminal':
+            return reply(req, status=409, code='TASK_TERMINAL')
+        audit(db, req, 'training_cancel', user, space)
+        return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
+    return authenticated(req, 'training_cancel', task_handler=cancel, permission='trainings.submit')
+
+@router.get('/api/v1/models')
+def list_models(req: Request):
+    def lookup(db, space, user):
+        try:
+            return reply(req, dict(items=trainings.list_models(db, space)))
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+    return authenticated(req, 'model_list', task_handler=lookup, permission='ml_models.read')
+
+@router.get('/api/v1/predictions')
+def list_predictions(req: Request):
+    def lookup(db, space, user):
+        try:
+            return reply(req, dict(items=trainings.list_predictions(db, space)))
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+    return authenticated(req, 'prediction_list', task_handler=lookup, permission='ml_predictions.read')
+
+@router.post('/api/v1/prediction-backtests')
+def submit_prediction_backtest(req: Request, body: PredictionBacktestSubmit, idempotency_key: UUID = Header()):
+    import prediction_backtests
+    def submit(db, space, user):
+        try:
+            if body.strategy_version_id:
+                version=strategy_versions.get(db,space,body.strategy_version_id)
+                if version['config']['kind']!='prediction_topk_dropout': raise ValueError('STRATEGY_TYPE_MISMATCH')
+                task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,'qlib')
+            else:
+                task, created = prediction_backtests.submit(db, space, user, idempotency_key, body.prediction_id)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) in ('PREDICTION_MISSING','STRATEGY_VERSION_MISSING') else 409, code=str(error))
+        if created: audit(db, req, 'prediction_backtest_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'prediction_backtest_submit', task_handler=submit, permission='prediction_backtests.submit')
+
+@router.get('/api/v1/prediction-backtests')
+def list_prediction_backtests(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='predict_backtest')))
+    return authenticated(req, 'prediction_backtest_list', task_handler=lookup, permission='prediction_backtests.submit')
+
+@router.post('/api/v1/prediction-backtests/{task_id}/cancel')
+def cancel_prediction_backtest(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db, space, user):
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='predict_backtest'"),
+                        dict(id=task_id, space=space, user=user))
+        if not row:
+            return reply(req, status=404, code='missing')
+        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        if outcome == 'terminal':
+            return reply(req, status=409, code='TASK_TERMINAL')
+        audit(db, req, 'prediction_backtest_cancel', user, space)
+        return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
+    return authenticated(req, 'prediction_backtest_cancel', task_handler=cancel, permission='prediction_backtests.submit')
+
+@router.get('/api/v1/strategies/{family_id}/versions')
+def list_strategy_versions(req: Request,family_id: UUID):
+    def lookup(db,space,user):
+        if strategies.get(db,space,family_id) is None: return reply(req,status=404,code='STRATEGY_MISSING')
+        try: return reply(req,dict(items=strategy_versions.read(db,space,family_id)))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'strategy_versions_read',task_handler=lookup,permission='strategies.read')
+
+@router.post('/api/v1/strategies/{family_id}/versions')
+def create_strategy_version(req: Request,family_id: UUID,body: strategy_versions.Version,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        try: version,created=strategy_versions.create(db,space,user,family_id,idempotency_key,body)
+        except ValueError as error: return m3b_error(req,error)
+        if created: audit(db,req,'strategy_version_created',user,space)
+        return reply(req,version,201 if created else 200)
+    return authenticated(req,'strategy_version_create',task_handler=save,permission='strategies.manage')
+
+@router.get('/api/v1/strategy-versions/{version_id}')
+def strategy_version(req: Request,version_id: UUID):
+    def lookup(db,space,user):
+        try: return reply(req,strategy_versions.get(db,space,version_id))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'strategy_version_read',task_handler=lookup,permission='strategies.read')
+
+@router.get('/api/v1/backtests/{run_id}')
+def backtest_run(req: Request,run_id: UUID):
+    return read_backtest_run(req,run_id,'backtest')
+
+@router.get('/api/v1/prediction-backtests/{run_id}')
+def prediction_backtest_run(req: Request,run_id: UUID):
+    return read_backtest_run(req,run_id,'prediction_backtest')
+
+@router.post('/api/v1/backtests/{run_id}/reproductions')
+def reproduce_backtest(req: Request,run_id: UUID,body: Reproduction,idempotency_key: UUID=Header()):
+    return reproduce_run(req,run_id,'backtest',idempotency_key)
+
+@router.post('/api/v1/prediction-backtests/{run_id}/reproductions')
+def reproduce_prediction_backtest(req: Request,run_id: UUID,body: Reproduction,idempotency_key: UUID=Header()):
+    return reproduce_run(req,run_id,'prediction_backtest',idempotency_key)
+
+@router.post('/api/v1/backtests/{run_id}/cancel')
+def cancel_versioned_backtest(req: Request,run_id: UUID,body: Cancel):
+    def save(db,space,user):
+        try: versioned_runs.read(db,space,user,run_id,'backtest')
+        except ValueError as error: return m3b_error(req,error)
+        outcome=tasks.cancel(db,space,user,run_id,body.reason)
+        if outcome=='terminal': return reply(req,status=409,code='TASK_TERMINAL')
+        audit(db,req,'backtest_cancelled',user,space)
+        return reply(req,dict(status=outcome),202 if outcome in ('cancel_requested','pending') else 200)
+    return authenticated(req,'backtest_cancel',task_handler=save,permission='backtests.submit')
+
+@router.post('/api/v1/backtest-comparisons')
+def create_comparison(req: Request,body: backtest_comparisons.Comparison,idempotency_key: UUID=Header()):
+    def save(db,space,user):
+        try: payload,created=backtest_comparisons.create(db,space,user,idempotency_key,body)
+        except ValueError as error: return m3b_error(req,error)
+        if created: audit(db,req,'comparison_created',user,space)
+        return reply(req,payload,201 if created else 200)
+    return authenticated(req,'comparison_create',task_handler=save,permission='comparisons.manage')
+
+@router.get('/api/v1/backtest-comparisons')
+def list_comparisons(req: Request,before: UUID | None=None,limit: int=Query(20,ge=1,le=50)):
+    def lookup(db,space,user):
+        try: return reply(req,backtest_comparisons.listing(db,space,user,before,limit))
+        except ValueError as error: return m3b_error(req,error)
+    return authenticated(req,'comparison_list',task_handler=lookup,permission='comparisons.manage')
+
+@router.get('/api/v1/backtest-comparisons/{comparison_id}')
+def read_comparison(req: Request,comparison_id: UUID):
+    return access_comparison(req,comparison_id)
+
+@router.get('/api/v1/backtest-comparisons/{comparison_id}/export')
+def export_comparison(req: Request,comparison_id: UUID):
+    return access_comparison(req,comparison_id,True)

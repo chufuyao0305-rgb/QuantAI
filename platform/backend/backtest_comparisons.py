@@ -58,11 +58,19 @@ def create(db,space,user,key,body):
                             original_metrics=result.get('metrics'),
                             strategy_version_id=result.get('strategy_version_id'),reproduced_from=result.get('reproduced_from'),
                             metrics=metrics,reason=None if manifest else 'LEGACY_MANIFEST_UNAVAILABLE'))
+    all_real = bool(members) and all(
+        (m.get('manifest') or {}).get('mode') == 'point_in_time' for m in members
+    )
+    restrictions = (
+        ['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE']
+        if all_real
+        else ['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE', 'NOT_INVESTMENT_ADVICE']
+    )
     identifier=str(uuid4())
     payload=dict(schema_version=1,comparison_id=identifier,members=members,
                  created_by=str(user),workspace_id=str(space),created_at=datetime.now(timezone.utc).isoformat(),
                  metric_schema=backtest_metrics.SCHEMA,comparability=comparability(members),
-                 restrictions=['SYNTHETIC_ONLY','STRICT_UNAVAILABLE','NOT_INVESTMENT_ADVICE'])
+                 restrictions=restrictions)
     db.execute(text('INSERT INTO backtest_comparisons(id,workspace_id,owner_id,idempotency_key,input_hash,payload,sha256) VALUES (:id,:space,:user,:key,:input,CAST(:payload AS jsonb),:hash)'),
                dict(id=identifier,space=space,user=user,key=key,input=fingerprint,payload=encoded(payload),hash=digest(payload)))
     return payload,True

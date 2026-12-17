@@ -129,3 +129,20 @@ def test_schedule_save_requires_an_owned_account_and_valid_params(client):
     assert missing.status_code == 422 and missing.json()['error']['code'] == 'PAPER_ACCOUNT_MISSING'
     assert schedule(client, a['id']).status_code == 200
     assert schedule_row(client)['params'] == dict(account_id=a['id'])
+
+
+def test_researcher_permitted_schedule_dispatches_and_viewer_is_blocked(client):
+    space, a = paper_setup(client)
+    rule(client, a)
+    assert schedule(client, a['id']).status_code == 200
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space"), dict(space=space))
+    make_due(space)
+    dispatch()
+    assert len(evaluation_ids(space)) == 1
+    # Demoting to viewer revokes alerts.manage and stops further dispatches.
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='viewer' WHERE workspace_id=:space"), dict(space=space))
+    make_due(space)
+    dispatch()
+    assert len(evaluation_ids(space)) == 1

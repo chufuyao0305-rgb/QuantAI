@@ -1,0 +1,244 @@
+import { useTranslation } from 'react-i18next'
+import { useFormal } from '../../context'
+import { useNavigate, useSearchParams, Link } from 'react-router-dom'
+import { useLoad, Loadable, Panel } from '../../kit'
+import { useState } from 'react'
+import { FormalPage, Guard } from '../../components'
+import { Button, Table, Space, Input, Select, Alert } from 'antd'
+import { ReloadOutlined } from '@ant-design/icons'
+import { Strategy, short, term } from '../shared'
+
+function useLabels() {
+  const { t: tn } = useTranslation('translation')
+  const { t: tf } = useTranslation('formal')
+  const { t } = useTranslation()
+  return { tn, tf, t }
+}
+
+/* ------------------------------------------------------------------ */
+/* 原型表格化：策略中心 / 研究报告 / 量化数据集                          */
+/* ------------------------------------------------------------------ */
+export function StrategiesListPage() {
+  const { api, onExpired, can } = useFormal()
+  const { tn, tf, t } = useLabels()
+  const navigate = useNavigate()
+  const [search] = useSearchParams()
+  const { data, loading, error, reload } = useLoad<{ items: Strategy[] }>('strategies')
+  const [name, setName] = useState('')
+  const [kind, setKind] = useState<'close_momentum' | 'valuation_value'>('close_momentum')
+  const [window_, setWindow] = useState('1')
+  const [field, setField] = useState('pe_ttm')
+  const [topN, setTopN] = useState('1')
+  const [holdDays, setHoldDays] = useState('5')
+  const [source, setSource] = useState(search.get('source') ?? '')
+  const [busy, setBusy] = useState(false)
+  const [actionError, setActionError] = useState('')
+
+  async function create() {
+    setBusy(true)
+    setActionError('')
+    try {
+      const body =
+        kind === 'valuation_value'
+          ? {
+              name: name.trim(),
+              kind,
+              params: {
+                field,
+                top_n: Number(topN) || 1,
+                hold_days: Number(holdDays) || 5,
+              },
+            }
+          : {
+              name: name.trim(),
+              kind: 'close_momentum' as const,
+              params: { window: Number(window_) || 1 },
+              ...(source.trim() ? { source_report_id: source.trim() } : {}),
+            }
+      await api('strategies', body)
+      setName('')
+      setSource('')
+      reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setActionError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <FormalPage
+      title={tn('nav.strategies')}
+      desc={tf('desc.strategies')}
+      status="live"
+      actions={
+        <Button size="small" icon={<ReloadOutlined />} onClick={reload}>
+          {t('reload')}
+        </Button>
+      }
+    >
+      <Guard perm="strategies.read">
+        <Loadable loading={loading} error={error} reload={reload}>
+          <Panel title={t('strategiesTitle')} flush testId="strategies-panel">
+            <p className="qa-dim formal-note formal-inner-note">{t('strategiesHint')}</p>
+            <Table<Strategy>
+              className="qa-table"
+              rowKey="id"
+              size="small"
+              dataSource={data?.items ?? []}
+              pagination={{ pageSize: 20, hideOnSinglePage: true }}
+              locale={{ emptyText: t('strategiesEmpty') }}
+              columns={[
+                {
+                  title: t('strategyName'),
+                  dataIndex: 'name',
+                  render: (_v, row) => (
+                    <Link to={'/strategies/' + row.id} className="qa-link">
+                      <strong>{row.name}</strong>
+                    </Link>
+                  ),
+                },
+                { title: t('strategyKind'), dataIndex: 'kind', width: 160 },
+                {
+                  title: t('strategyParams'),
+                  width: 220,
+                  render: (_v, row) =>
+                    row.kind === 'valuation_value'
+                      ? `${row.params.field} · top ${row.params.top_n} · hold ${row.params.hold_days}`
+                      : String(row.params.window ?? '—'),
+                },
+                {
+                  title: t('strategySource'),
+                  render: (_v, row) =>
+                    row.provenance?.report_id ? (
+                      <Link to={'/reports/' + row.provenance.report_id} className="qa-link qa-mono qa-small">
+                        {short(row.provenance.report_id, 8)}
+                      </Link>
+                    ) : (
+                      tf('ui.unknown')
+                    ),
+                },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                {
+                  title: tf('ui.actions'),
+                  width: 170,
+                  render: (_v, row) => (
+                    <Space size={10}>
+                      <Link to={'/strategies/' + row.id} className="qa-link">
+                        {tf('ui.view')}
+                      </Link>
+                      {can('backtests.submit') && (
+                        <a
+                          className="qa-link"
+                          onClick={() =>
+                            navigate(
+                              '/backtests/new?strategy=' +
+                                row.id +
+                                (row.kind === 'valuation_value' ? '&engine=pit' : ''),
+                            )
+                          }
+                        >
+                          {t('strategyBacktest')}
+                        </a>
+                      )}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Panel>
+        </Loadable>
+        {can('strategies.manage') && (
+          <Panel title={t('strategyCreate')} testId="strategy-create-panel">
+            {source && kind === 'close_momentum' && (
+              <p className="qa-dim formal-note">
+                {t('strategySource')}: <span className="qa-mono qa-small">{source}</span>
+              </p>
+            )}
+            <div className="formal-toolbar">
+              <Input
+                placeholder={t('strategyName')}
+                aria-label={t('strategyName')}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                style={{ width: 200 }}
+              />
+              <Select
+                style={{ width: 170 }}
+                aria-label={t('strategyKind')}
+                value={kind}
+                onChange={setKind}
+                options={[
+                  { value: 'close_momentum', label: t('strategyKindMomentum') },
+                  { value: 'valuation_value', label: t('strategyKindValuation') },
+                ]}
+              />
+              {kind === 'close_momentum' ? (
+                <>
+                  <Input
+                    placeholder={t('strategyWindow')}
+                    aria-label={t('strategyWindow')}
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={window_}
+                    onChange={(e) => setWindow(e.target.value)}
+                    style={{ width: 120 }}
+                  />
+                  <Input
+                    placeholder={t('strategySource')}
+                    aria-label={t('strategySource')}
+                    value={source}
+                    onChange={(e) => setSource(e.target.value)}
+                    style={{ width: 280 }}
+                  />
+                </>
+              ) : (
+                <>
+                  <Select
+                    style={{ width: 130 }}
+                    aria-label={t('strategyValuationField')}
+                    value={field}
+                    onChange={setField}
+                    options={['pe_ttm', 'pb_mrq', 'ps_ttm', 'pcf_ncf_ttm'].map((f) => ({
+                      value: f,
+                      label: f,
+                    }))}
+                  />
+                  <Input
+                    placeholder={t('strategyTopN')}
+                    aria-label={t('strategyTopN')}
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={topN}
+                    onChange={(e) => setTopN(e.target.value)}
+                    style={{ width: 100 }}
+                  />
+                  <Input
+                    placeholder={t('strategyHoldDays')}
+                    aria-label={t('strategyHoldDays')}
+                    type="number"
+                    min={1}
+                    max={20}
+                    value={holdDays}
+                    onChange={(e) => setHoldDays(e.target.value)}
+                    style={{ width: 110 }}
+                  />
+                </>
+              )}
+              <Button type="primary" disabled={busy || !name.trim()} onClick={() => void create()}>
+                {t('strategyCreate')}
+              </Button>
+            </div>
+            {kind === 'valuation_value' && (
+              <p className="qa-dim formal-note">{t('strategyValuationNote')}</p>
+            )}
+            {actionError && <Alert type="error" showIcon message={term(t, actionError)} />}
+          </Panel>
+        )}
+      </Guard>
+    </FormalPage>
+  )
+}

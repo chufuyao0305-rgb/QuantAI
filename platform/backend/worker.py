@@ -35,10 +35,15 @@ def run_live(task, check_live, output_limit, evidence):
         raise ValueError('ANALYSIS_STOPPED')
     with engine.begin() as db:
         live_budget.reserve(db, task, output_limit)
-    result = run(check_live, output_limit, evidence=evidence, live=True)
-    with engine.begin() as db:
-        result['estimated_peak_amount'] = live_budget.settle(db, task, result['usage'], output_limit)
-    return result
+    try:
+        result = run(check_live, output_limit, evidence=evidence, live=True)
+        with engine.begin() as db:
+            result['estimated_peak_amount'] = live_budget.settle(db, task, result['usage'], output_limit)
+        return result
+    except Exception:
+        with engine.begin() as db:
+            live_budget.release(db, task)
+        raise
 
 
 @worker_ready.connect
@@ -176,10 +181,14 @@ def execute(self, task_id, attempt):
         try:
             with engine.connect() as db:
                 params = db.execute(text("SELECT codes,start_date,end_date FROM pit_prepares WHERE task_id=:id"), dict(id=task)).one()
+            def check_live():
+                with engine.begin() as db:
+                    return tasks.live(db, task, attempt, token, renew=True)
+            prepared = pit_data.prepare(params.codes, params.start_date, params.end_date, check_live=check_live)
             with engine.begin() as db:
                 tasks.finish(db, task, attempt, token,
-                             publish=lambda: pit_data.result(db, task, params.codes, params.start_date, params.end_date))
-        except (ValueError, OSError, SQLAlchemyError):
+                             publish=lambda: pit_data.store_result(db, task, prepared))
+        except (ValueError, OSError, TimeoutError, SQLAlchemyError):
             with engine.begin() as db:
                 tasks.finish(db, task, attempt, token, error='PIT_PREPARE_FAILED')
         return
@@ -207,15 +216,17 @@ def execute(self, task_id, attempt):
                 output_limit=inputs.get('output_token_limit',512)
                 if inputs['mode']==live_budget.LIVE_MODE:
                     import bars
+                    import research_evidence
                     from datetime import date
                     with engine.connect() as db:
                         space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
                         history=bars.history(db,space,True,inputs['instrument_id'],inputs['dataset_version_id'],
                                              'raw',None,date.fromisoformat(inputs['as_of']))
-                    if not history or history['artifact_sha256']!=inputs['dataset_sha256'] or not history['items']:
-                        raise ValueError('ANALYSIS_SOURCE_CHANGED')
-                    evidence=dict(kind='single_stock',language=inputs['language'],instrument=history['provider_symbol'],
-                                  price_basis=history['price_basis'],as_of=inputs['as_of'],bars=history['items'])
+                        if not history or history['artifact_sha256']!=inputs['dataset_sha256'] or not history['items']:
+                            raise ValueError('ANALYSIS_SOURCE_CHANGED')
+                        evidence, _ = research_evidence.enrich_single_stock_evidence(
+                            db, space, inputs['instrument_id'], history, inputs['as_of'])
+                    evidence['language'] = inputs['language']
                     progress('step.started', {'node_id': 'engine', 'kind': 'model'})
                     engine_result=run_live(task,check_live,output_limit,evidence)
                     progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
@@ -281,6 +292,8 @@ def execute(self, task_id, attempt):
             with engine.connect() as db:
                 row = db.execute(text("SELECT t.workspace_id,tr.dataset_id,tr.config FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"), dict(id=task)).one()
                 dataset = datasets.get(db, row.workspace_id, row.dataset_id)
+                bars_rows = (datasets.load_pit_bars_for_training(db, row.workspace_id, dataset)
+                             if dataset['kind'] == 'pit_real' else None)
             from engines.train_process import run
             def check_live():
                 with engine.begin() as db:
@@ -290,6 +303,8 @@ def execute(self, task_id, attempt):
                           seed=dataset['config']['seed'],
                           factor_version=row.config.get('factor_version'),
                           segments=row.config['segments'], params=row.config['params'])
+            if bars_rows is not None:
+                config['bars_rows'] = bars_rows
             engine_result = run(check_live, config)
             with engine.begin() as db:
                 tasks.finish(db, task, attempt, token, publish=lambda: trainings.result(db, task, engine_result))

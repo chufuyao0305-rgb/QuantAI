@@ -25,13 +25,16 @@ def run(output, config):
     rows = config['predictions']
     if digest(json.dumps(rows, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest() != config['prediction_sha256']:
         raise ValueError('PREDICTION_INTEGRITY_FAILED')
+    is_synth = all(str(r.get('instrument', '')).startswith('SYNTH_') for r in rows)
+    qlib_rows = [dict(r, instrument=train_local.to_qlib_symbol(r['instrument'])) for r in rows]
     index = pd.MultiIndex.from_tuples(
-        [(pd.Timestamp(r['datetime']), r['instrument']) for r in rows],
+        [(pd.Timestamp(r['datetime']), r['instrument']) for r in qlib_rows],
         names=['datetime', 'instrument'])
-    score = pd.Series([float(r['score']) for r in rows], index=index).sort_index()
+    score = pd.Series([float(r['score']) for r in qlib_rows], index=index).sort_index()
     frame = pd.DataFrame(config['input_snapshot']['bars'])
+    frame['instrument_id'] = frame['instrument_id'].map(train_local.to_qlib_symbol)
     frame['date'] = pd.to_datetime(frame['date'])
-    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-predict-backtest', frame)
+    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-predict-backtest', frame, allow_cn=not is_synth)
     if manifest['version'] != config['snapshot_version']:
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
     if manifest['input_sha256'] != config['input_snapshot']['manifest']['input_sha256']:
@@ -45,7 +48,7 @@ def run(output, config):
     expected_index = selected['test']
     if index.has_duplicates or not index.equals(expected_index) or not np.isfinite(score.to_numpy()).all():
         raise ValueError('PREDICTION_COVERAGE_INVALID')
-    forecast = pd.DataFrame(rows)
+    forecast = pd.DataFrame(qlib_rows)
     forecast['datetime'] = pd.to_datetime(forecast['datetime'])
     forecast['available_at'] = pd.to_datetime(forecast['available_at'], utc=True).dt.tz_convert('Asia/Shanghai')
     forecast = forecast.set_index(['datetime', 'instrument'])
@@ -65,9 +68,12 @@ def run(output, config):
         raise ValueError('STRATEGY_PARAMETERS_INVALID')
     curve, orders, equity = pipeline.run_backtest(SignalWCache(score), bars, cal, trade_days[0], trade_days[-1], repeats=2,strategy_params=strategy)
     pipeline.verify_snapshot(snapshot)
+    orders = [dict(o, instrument=train_local.from_qlib_symbol(o['instrument'])) for o in orders]
     source = bars.reset_index()
+    source['instrument'] = source['instrument'].map(train_local.from_qlib_symbol)
     source['datetime'] = source['datetime'].dt.strftime('%Y-%m-%d')
-    result = dict(engine='Qlib', mode='exploratory', synthetic=True, external_calls=0,
+    result = dict(engine='Qlib', mode='exploratory' if is_synth else 'point_in_time',
+                  synthetic=is_synth, external_calls=0,
                   kind='prediction_backtest', prediction_sha256=config['prediction_sha256'],
                   snapshot_version=manifest['version'], feature_version=config['feature_version'],
                   model_sha256=config['model_sha256'],

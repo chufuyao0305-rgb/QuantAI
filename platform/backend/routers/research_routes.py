@@ -1,0 +1,175 @@
+"""research routes (split out of app.py)."""
+from fastapi import APIRouter
+from api_core import *  # noqa: F401,F403
+
+router = APIRouter()
+
+
+@router.post("/api/v1/deepseek-evidence")
+def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
+    import deepseek_evidence
+    import live_model_budget
+
+    def load_evidence(db, space, user):
+        if not sample_access(space) or body.start > body.end:
+            return reply(req, status=403, code="forbidden")
+        try:
+            data = bars.history(db, space, True, body.instrument_id, body.snapshot_id,
+                                body.price_basis, body.start, body.end)
+        except (ValueError, OSError, KeyError):
+            return reply(req, status=409, code="ARTIFACT_INVALID")
+        if not data or data["source_id"] != "zhitu" or not 1 <= len(data["items"]) <= 8:
+            return reply(req, status=422, code="invalid")
+
+        return data, space, user
+
+    evidence = authenticated(req, "deepseek_evidence", task_handler=load_evidence, permission="snapshots.manage")
+    if not isinstance(evidence, tuple):
+        return evidence
+    data, space, user = evidence
+    call_id = uuid4()
+    try:
+        deepseek_evidence.require_enabled()
+        # Commit the reservation before sending data or incurring any charge.
+        with engine.begin() as budget_db:
+            live_model_budget.reserve(budget_db, call_id, deepseek_evidence.OUTPUT_LIMIT)
+        report = deepseek_evidence.analyze(data)
+        usage = report["usage"]
+        if not isinstance(usage, dict):
+            raise ValueError("LIVE_MODEL_INVALID_USAGE")
+        with engine.begin() as budget_db:
+            amount = live_model_budget.settle(budget_db, call_id, {
+                "inputTokens": usage.get("prompt_tokens"),
+                "outputTokens": usage.get("completion_tokens"),
+            }, deepseek_evidence.OUTPUT_LIMIT)
+    except ValueError as exc:
+        with engine.begin() as budget_db:
+            live_model_budget.release(budget_db, call_id)
+        code = str(exc)
+        status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
+        return reply(req, status=status, code=code)
+    report.update(estimated_peak_amount=amount, currency="CNY", price_version=live_model_budget.PRICE_VERSION)
+    with engine.begin() as db:
+        audit(db, req, "deepseek_evidence_analyzed", user, space)
+    return reply(req, report)
+
+@router.post('/api/v1/analyses/precheck')
+def analysis_precheck(req: Request, body: analysis_prechecks.Input):
+    def check(db,space,user):
+        try:
+            result=analysis_prechecks.precheck(db,space,user,body)
+        except (analysis_prechecks.AdmissionError,research_budgets.BudgetError) as error:
+            return reply(req,status=422,code=str(error))
+        except snapshots.InvalidSample:
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        audit(db,req,'analysis_prechecked',user,space)
+        return reply(req,result)
+    return authenticated(req,'analysis_precheck',task_handler=check,permission='analyses.submit')
+
+@router.post('/api/v1/analyses')
+def submit_analysis(req: Request, body: AnalysisSubmit, idempotency_key: UUID = Header(alias='Idempotency-Key')):
+    import analyses
+    def submit(db,space,user):
+        # Nested transaction ensures rejected admission cannot consume a token or budget.
+        try:
+            with db.begin_nested():
+                task,created=analyses.submit(db,space,user,idempotency_key,body.precheck_token,
+                    analysis_prechecks.Input(**body.model_dump(exclude={'precheck_token'})))
+        except (analysis_prechecks.AdmissionError,research_budgets.BudgetError) as error:
+            return reply(req,status=409 if str(error)=='IDEMPOTENCY_CONFLICT' else 422,code=str(error))
+        except snapshots.InvalidSample:
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        if created:
+            audit(db,req,'analysis_submitted',user,space)
+        return reply(req,dict(task_id=task,created=created),status=202)
+    return authenticated(req,'analysis_submit',task_handler=submit,permission='analyses.submit')
+
+@router.get('/api/v1/reports')
+def report_history(req: Request, cursor: str | None = Query(None,max_length=200),
+                   instrument_id: UUID | None = None):
+    import reports
+    before,after_id=None,None
+    if cursor is not None:
+        try:
+            stamp,identifier=cursor.split('|')
+            before,after_id=datetime.fromisoformat(stamp),UUID(identifier)
+            if before.utcoffset() is None:
+                raise ValueError()
+        except ValueError:
+            return reply(req,status=422,code='invalid')
+    def listing(db,space,user):
+        try:
+            rows=reports.read(db,space,user,before=before,after_id=after_id,instrument_id=instrument_id)
+        except reports.InvalidReport:
+            return reply(req,status=409,code='REPORT_INTEGRITY_FAILED')
+        more=len(rows)>20
+        rows=rows[:20]
+        next_cursor=f"{rows[-1]['created_at']}|{rows[-1]['id']}" if more else None
+        return reply(req,dict(items=[{k:v for k,v in r.items() if k!='report'} for r in rows],next_cursor=next_cursor))
+    return authenticated(req,'report_read',task_handler=listing,permission='models.read')
+
+@router.get('/api/v1/reports/{report_id}')
+def report_detail(req: Request, report_id: UUID):
+    return access_report(req,report_id)
+
+@router.get('/api/v1/reports/{report_id}/download')
+def report_download(req: Request, report_id: UUID):
+    return access_report(req,report_id,True)
+
+@router.get('/api/v1/research-inputs')
+def research_inputs(req: Request):
+    def lookup(db,space,user):
+        rows=db.execute(text(snapshots.QUERY+" AND (s.source_id='fixture' OR :authorized) AND h.snapshot_id=s.id ORDER BY s.created_at DESC LIMIT 20"),dict(space=space,authorized=sample_access(space))).all()
+        items=[]
+        for row in rows:
+            try:
+                manifest,_=snapshots.verified(row)
+            except (snapshots.InvalidSample,OSError):
+                continue
+            items.append(dict(id=str(row.id),source_id=row.source_id,instrument_id=str(row.instrument_id),manifest=manifest))
+        return reply(req,dict(items=items))
+    return authenticated(req,'research_inputs',task_handler=lookup,permission='analyses.submit')
+
+@router.get('/api/v1/analyses')
+def analysis_tasks(req: Request):
+    def lookup(db,space,user):
+        return reply(req,dict(items=tasks.read(db,space,user,operation='analysis')))
+    return authenticated(req,'analysis_tasks',task_handler=lookup,permission='analyses.submit')
+
+@router.post('/api/v1/analyses/{task_id}/cancel')
+def cancel_analysis(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db,space,user):
+        row=db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='analysis'"),dict(id=task_id,space=space,user=user))
+        if not row:
+            return reply(req,status=404,code='missing')
+        outcome=tasks.cancel(db,space,user,task_id,body.reason)
+        if outcome=='terminal':
+            return reply(req,status=409,code='TASK_TERMINAL')
+        audit(db,req,'analysis_cancel',user,space)
+        return reply(req,dict(status=outcome),status=202 if outcome in ('cancel_requested','pending') else 200)
+    return authenticated(req,'analysis_cancel',task_handler=cancel,permission='analyses.submit')
+
+@router.get('/api/v1/research-summary')
+def research_summary(req: Request):
+    def lookup(db,space,user):
+        rows=db.execute(text("""SELECT operation,count(*) AS total FROM tasks
+            WHERE workspace_id=:space AND owner_id=:user
+            AND operation IN ('analysis','backtest','screen') GROUP BY operation"""),dict(space=space,user=user))
+        totals={r.operation:r.total for r in rows}
+        reports=db.scalar(text("""SELECT count(*) FROM tasks t JOIN task_results r ON r.task_id=t.id
+            WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='analysis' AND t.status='succeeded'"""),dict(space=space,user=user))
+        return reply(req,dict(reports=reports,backtests=totals.get('backtest',0),screens=totals.get('screen',0),analyses=totals.get('analysis',0)))
+    return authenticated(req,'research_summary',task_handler=lookup,permission='analyses.submit')
+
+@router.get('/api/v1/research-evidence/{snapshot_id}')
+def research_evidence(req: Request,snapshot_id: UUID):
+    def lookup(db,space,user):
+        row=db.execute(text(snapshots.QUERY+" AND s.id=:id AND s.source_id='fixture'"),dict(space=space,id=snapshot_id)).first()
+        if row is None or row.instrument_id is None:
+            return reply(req,status=404,code='missing')
+        try:
+            data=bars.history(db,space,False,row.instrument_id,snapshot_id,'raw',None,None)
+        except (ValueError,OSError,KeyError):
+            return reply(req,status=409,code='ARTIFACT_INVALID')
+        return reply(req,data) if data else reply(req,status=404,code='missing')
+    return authenticated(req,'research_evidence',task_handler=lookup,permission='analyses.submit')

@@ -8,10 +8,25 @@ import snapshots
 MAX_DATASETS_SCANNED = 10
 
 
-def research_key(local_symbol):
-    """Canonical CN key (CN:SZ:000001) for A-share local symbols; None otherwise."""
+_EXCHANGE_SUFFIX = {
+    'SH': 'SH',
+    'SZ': 'SZ',
+    'XSHG': 'SH',
+    'XSHE': 'SZ',
+}
+
+
+def research_key(local_symbol, market=None):
+    """Canonical CN key (CN:SZ:000001) for A-share symbols (suffixed or bare+exchange); None otherwise."""
+    if not isinstance(local_symbol, str):
+        return None
+    candidate = local_symbol.strip().upper()
+    if '.' not in candidate and market:
+        suffix = _EXCHANGE_SUFFIX.get(str(market).strip().upper())
+        if suffix:
+            candidate = f'{candidate}.{suffix}'
     try:
-        return snapshots.zhitu_identity(local_symbol)[0]
+        return snapshots.zhitu_identity(candidate)[0]
     except snapshots.InvalidSample:
         return None
 
@@ -34,12 +49,12 @@ def select_disclosures(fundamentals, key, limit):
     return (dated + undated)[:limit]
 
 
-def fundamental_disclosures(db, space, local_symbol, limit, load):
+def fundamental_disclosures(db, space, local_symbol, limit, load, market=None):
     """Find the newest workspace PIT dataset that covers this security and return its disclosure rows.
 
     `load` is injected (pit_backtest.load) so the selection logic can be tested without files.
     """
-    key = research_key(local_symbol)
+    key = research_key(local_symbol, market)
     base = dict(research_key=key, dataset=None, items=[], reason=None)
     if key is None:
         return dict(base, reason='NOT_CN_LISTED')

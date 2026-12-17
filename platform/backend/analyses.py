@@ -27,9 +27,16 @@ def submit(db,space,user,key,token,body):
 
 
 def settle(db,task,succeeded):
-    row=db.execute(text('SELECT t.workspace_id,r.reservation_id FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).first()
+    row=db.execute(text('SELECT t.workspace_id,r.reservation_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).first()
     if row:
-        budgets.finish(db,row.workspace_id,row.reservation_id,'0' if succeeded else None)
+        actual = None
+        if succeeded:
+            if row.inputs.get('mode') == 'deepseek_live':
+                import live_model_budget as live_budget
+                actual = live_budget.actual_amount(db, task) or '0'
+            else:
+                actual = '0'
+        budgets.finish(db,row.workspace_id,row.reservation_id,actual)
     else:
         import joint_screens
         joint_screens.settle(db,task,succeeded)
@@ -48,12 +55,28 @@ def report(db,task,engine_result=None,workflow_execution=None):
     if body.mode=='deepseek_live':
         if not engine_result or engine_result.get('mode')!='deepseek_live':
             raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
-        return dict(kind='live_research_report',schema_version=1,synthetic=row.inputs['synthetic'],
-                    engine='TradingAgents',engine_result=engine_result,external_calls=1,currency='CNY',
-                    estimated_peak_amount=engine_result['estimated_peak_amount'],
-                    input_hash=expected,inputs=row.inputs,
-                    facts=[dict(code='DATA_REFERENCE',snapshot_id=str(body.dataset_version_id),sha256=row.inputs['dataset_sha256'])],
-                    inferences=[engine_result['answer']],risks=[],uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None)
+        import bars as bars_mod
+        import research_evidence
+        facts = [dict(code='DATA_REFERENCE',snapshot_id=str(body.dataset_version_id),sha256=row.inputs['dataset_sha256'])]
+        citation_audit = None
+        history = bars_mod.history(db, row.workspace_id, True, str(body.instrument_id),
+                                   str(body.dataset_version_id), 'raw', None, body.as_of)
+        if history and history.get('items'):
+            _, extra_facts = research_evidence.enrich_single_stock_evidence(
+                db, row.workspace_id, str(body.instrument_id), history, row.inputs['as_of'])
+            facts.extend(extra_facts)
+            valid_dates = [str(b.get('date') or b.get('trade_date'))[:10] for b in history['items']]
+            citation_audit = research_evidence.audit_citations(
+                engine_result.get('answer', ''), valid_dates, row.inputs['as_of'])
+        out = dict(kind='live_research_report',schema_version=1,synthetic=row.inputs['synthetic'],
+                   engine='TradingAgents',engine_result=engine_result,external_calls=1,currency='CNY',
+                   estimated_peak_amount=engine_result['estimated_peak_amount'],
+                   input_hash=expected,inputs=row.inputs,
+                   facts=facts,
+                   inferences=[engine_result['answer']],risks=[],uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None)
+        if citation_audit is not None:
+            out['citation_audit'] = citation_audit
+        return out
     workflow = row.inputs.get("workflow")
     report = dict(kind='offline_research_report',schema_version=1,synthetic=True,
       engine='TradingAgents' if engine_result else 'deterministic-contract-scaffold',engine_result=engine_result,external_calls=0,actual_amount='0',currency='CNY',

@@ -32,7 +32,7 @@ let answer='Synthetic contract fixture.';
 const live = process.argv[3] === 'deepseek';
 if(jointEvidence){
   assert.equal(evidence.schema_version,1);
-  assert.match(evidence.instrument,/^SYNTH_\d+$/);
+  assert.match(evidence.instrument,/^(SYNTH_\d+|CN:(SH|SZ|BJ):\d{6})$/);
   assert.ok(evidence.bars.length>=1 && evidence.bars.length<=4);
   assert.ok(evidence.bars.every(b=>b.instrument_id===evidence.instrument && b.date<=evidence.as_of));
   const last=evidence.bars.at(-1);
@@ -44,8 +44,8 @@ if(jointEvidence){
     citations:[{snapshot_version:evidence.snapshot_version,instrument:evidence.instrument,date:evidence.as_of,fields:['open','close'],evidence_sha256:evidenceHash}]});
 }
 const liveQuestion = jointEvidence
-  ? 'Analyze the supplied daily bars and return only JSON in this schema. Verify the session label using the final open and close. Preserve the reference fields. In assessment, write one concise observation supported by the supplied bars and mention its limitation. ' + JSON.stringify({...JSON.parse(answer), label: 'up_session | down_session | flat_session', assessment: '<evidence-based observation>'}) + '\nEvidence: ' + JSON.stringify(evidence)
-  : 'Analyze only the supplied daily bars. Distinguish observations, interpretations, risks, and uncertainties. Cite the dates you use. Do not invent market context or recommend trades. Reply in the requested language. ' + JSON.stringify(evidence);
+  ? 'Analyze the supplied daily bars and read-only quant_context (never alter quant numbers) and return only JSON in this schema. Verify the session label using the final open and close. Preserve the reference fields. Set ai_stance independently ("bullish", "bearish", or "neutral") and in assessment explain whether you agree or diverge with quant_context based strictly on the supplied evidence. ' + JSON.stringify({...JSON.parse(answer), label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', assessment: '<evidence-based observation noting agreement or divergence with quant_context>'}) + '\nEvidence: ' + JSON.stringify(evidence)
+  : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Reply in the requested language. ' + JSON.stringify(evidence);
 if (workflowPrompt !== null) {
   assert.ok(!live && typeof workflowPrompt === 'string' && Buffer.byteLength(workflowPrompt) <= 16000);
   answer = 'Offline model fixture. Prompt SHA-256: ' + createHash('sha256').update(workflowPrompt).digest('hex');

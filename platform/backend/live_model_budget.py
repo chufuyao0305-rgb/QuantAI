@@ -24,8 +24,10 @@ def maximum_cost(output_limit):
     return peak_cost(CONTEXT_TOKENS, output_limit)
 
 
-def check_available(db, output_limit):
-    amount = maximum_cost(output_limit)
+def check_available(db, output_limit, count=1):
+    if type(count) is not int or count < 1:
+        raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
+    amount = maximum_cost(output_limit) * count
     spent = db.scalar(text("""
         SELECT COALESCE(sum(amount), 0) FROM live_model_calls
         WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
@@ -70,3 +72,10 @@ def release(db, task):
     db.execute(text("SELECT pg_advisory_xact_lock(19472026, 10)"))
     db.execute(text("DELETE FROM live_model_calls WHERE task_id=:task AND input_tokens IS NULL"),
                dict(task=task))
+
+
+def actual_amount(db, task):
+    """Return settled live cost as a Decimal-compatible string, or None if not settled."""
+    amount = db.scalar(text("SELECT amount FROM live_model_calls WHERE task_id=:task AND input_tokens IS NOT NULL"),
+                       dict(task=task))
+    return str(amount) if amount is not None else None

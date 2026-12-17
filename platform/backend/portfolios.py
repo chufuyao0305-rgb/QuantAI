@@ -29,7 +29,7 @@ class Target(BaseModel,extra='forbid'):
     @field_validator('weights')
     @classmethod
     def valid_weights(cls,value):
-        if set(value)-set(SYMBOLS): raise ValueError('unsupported symbol')
+        if any(not paper.INSTRUMENT_PATTERN.fullmatch(k) for k in value): raise ValueError('unsupported symbol')
         if any(not v.is_finite() or v<=0 or v>1 or v.as_tuple().exponent < -6 for v in value.values()): raise ValueError('weight')
         if sum(value.values(),D(0))>1: raise ValueError('weight sum')
         return dict(sorted(value.items()))
@@ -37,7 +37,7 @@ class Target(BaseModel,extra='forbid'):
 
 class Proposal(BaseModel,extra='forbid'):
     target_version_id:UUID
-    expected_session:int=Field(ge=0,le=47,strict=True)
+    expected_session:int=Field(ge=0,le=5000,strict=True)
     expected_ledger_sha256:str=Field(pattern='^[0-9a-f]{64}$')
 
 
@@ -75,11 +75,12 @@ def describe(db,space,user,identifier):
     return dict(id=str(p.id),name=p.name,account_id=str(p.account_id),account_name=account['name'],latest_target_id=str(latest) if latest else None)
 
 
-def draft_source(db,space,user,body):
+def draft_source(db,space,user,body,account_symbols=None):
     if not body.source_draft_id:
         if body.excluded_instruments or body.acknowledge_cross_dataset: raise ValueError('PORTFOLIO_SOURCE_SELECTION_INVALID')
         return None
     draft=joint_screens.read_draft(db,space,user,body.source_draft_id)
+    supported=set(account_symbols) if account_symbols is not None else set(SYMBOLS)
     included=set(body.weights);omitted=set(draft['instruments'])-included
     if (not included or not included.issubset(draft['instruments']) or len(set(body.excluded_instruments))!=len(body.excluded_instruments)
         or set(body.excluded_instruments)!=omitted): raise ValueError('PORTFOLIO_SOURCE_SELECTION_INVALID')
@@ -88,7 +89,7 @@ def draft_source(db,space,user,body):
                 report_sha256=draft['report_sha256'],prediction_id=draft['prediction_id'],as_of=draft['as_of'],
                 mapping_sha256=draft['mapping']['sha256'],mapping_policy='synthetic_symbol_identity_v1',cross_dataset=True,
                 included=[dict(source=s,target=s) for s in draft['instruments'] if s in included],
-                excluded=[dict(instrument=s,reason='UNSUPPORTED_PAPER_SYMBOL' if s not in SYMBOLS else 'USER_EXCLUDED') for s in draft['instruments'] if s in omitted])
+                excluded=[dict(instrument=s,reason='UNSUPPORTED_PAPER_SYMBOL' if s not in supported else 'USER_EXCLUDED') for s in draft['instruments'] if s in omitted])
 
 
 def create_target(db,space,user,identifier,key,body):
@@ -98,14 +99,17 @@ def create_target(db,space,user,identifier,key,body):
     if old:
         if old.input_hash!=fingerprint: raise ValueError('IDEMPOTENCY_CONFLICT')
         return target(db,space,user,old.id),False
+    account=paper.read(db,space,user,p.account_id)
+    account_symbols={pos['instrument'] for pos in account['positions']}
+    if set(body.weights)-account_symbols: raise ValueError('PORTFOLIO_UNSUPPORTED_INSTRUMENT')
     latest=db.execute(text('SELECT id,ordinal FROM portfolio_targets WHERE portfolio_id=:p ORDER BY ordinal DESC LIMIT 1'),dict(p=p.id)).first()
     if (str(latest.id) if latest else None)!=(str(body.parent_version_id) if body.parent_version_id else None): raise ValueError('PORTFOLIO_PARENT_CONFLICT')
     if latest and latest.ordinal>=50: raise ValueError('PORTFOLIO_VERSION_LIMIT')
     if any(v>body.max_weight for v in body.weights.values()): raise ValueError('PORTFOLIO_WEIGHT_LIMIT')
     parent=target(db,space,user,latest.id) if latest else None
-    source=draft_source(db,space,user,body)
+    source=draft_source(db,space,user,body,account_symbols)
     config=dict(body.model_dump(mode='json'),algorithm=ALGORITHM,cash_weight=str(1-sum(body.weights.values(),D(0))),source=source,
-                parent_sha256=parent['sha256'] if parent else None,limitations=paper.LIMITATIONS+['NO_INDUSTRY_DATA','CROSS_DATASET_SIGNALS_REQUIRE_CUTOFF'])
+                parent_sha256=parent['sha256'] if parent else None,limitations=account['limitations']+['NO_INDUSTRY_DATA','CROSS_DATASET_SIGNALS_REQUIRE_CUTOFF'])
     identifier=db.scalar(text('INSERT INTO portfolio_targets(portfolio_id,ordinal,parent_id,config,sha256,idempotency_key,input_hash) VALUES (:p,:n,:parent,CAST(:c AS jsonb),:h,:k,:input) RETURNING id'),dict(p=p.id,n=latest.ordinal+1 if latest else 1,parent=body.parent_version_id,c=encoded(config),h=digest(config),k=key,input=fingerprint))
     return target(db,space,user,identifier),True
 
@@ -116,7 +120,9 @@ def target(db,space,user,identifier):
     p=get(db,space,user,row.portfolio_id)
     if digest(row.config)!=row.sha256: raise ValueError('PORTFOLIO_TARGET_INTEGRITY')
     body=Target(**{k:row.config[k] for k in Target.model_fields})
-    if digest(body.model_dump(mode='json'))!=row.input_hash or draft_source(db,space,user,body)!=row.config['source']: raise ValueError('PORTFOLIO_SOURCE_INTEGRITY')
+    account=paper.read(db,space,user,p.account_id)
+    account_symbols={pos['instrument'] for pos in account['positions']}
+    if digest(body.model_dump(mode='json'))!=row.input_hash or draft_source(db,space,user,body,account_symbols)!=row.config['source']: raise ValueError('PORTFOLIO_SOURCE_INTEGRITY')
     if row.parent_id:
         parent=db.execute(text('SELECT portfolio_id,ordinal,config,sha256 FROM portfolio_targets WHERE id=:id'),dict(id=row.parent_id)).first()
         if not parent or parent.portfolio_id!=p.id or parent.ordinal!=row.ordinal-1 or digest(parent.config)!=parent.sha256 or parent.sha256!=row.config['parent_sha256'] or str(row.parent_id)!=row.config['parent_version_id']:
@@ -132,8 +138,9 @@ def state(a):
 def build(inputs):
     a=inputs['account'];v=inputs['target'];cfg=v['config'];equity=D(a['equity']);weights=cfg['weights']
     marks={b['instrument_id']:D(str(b['close'])) for b in a['bars']};positions={p['instrument']:p for p in a['positions']}
+    symbols=sorted(marks.keys())
     orders=[];rows=[];violations=[];buy_reserve=D(0);turnover=D(0)
-    for symbol in SYMBOLS:
+    for symbol in symbols:
         weight=D(weights.get(symbol,'0'));position=positions[symbol]
         quantity=int((equity*weight/marks[symbol]/100).to_integral_value(rounding=ROUND_FLOOR))*100
         delta=quantity-position['quantity'];reserve=D(0)
@@ -153,11 +160,12 @@ def build(inputs):
     if a['total_orders']+len(orders)>200: violations.append('PORTFOLIO_ORDER_COUNT_LIMIT')
     if not a['can_advance']: violations.append('PAPER_END_OF_DATA')
     if cfg['source'] and cfg['source']['as_of']>a['as_of']: violations.append('PORTFOLIO_SOURCE_IN_FUTURE')
+    is_synth=bool(a.get('synthetic',True))
     return dict(kind='rebalance_proposal',algorithm=ALGORITHM,portfolio_id=v['portfolio_id'],target_version_id=v['id'],target_sha256=v['sha256'],
                 account=state(a),as_of=a['as_of'],equity=a['equity'],cash=a['cash'],available_cash=a['available_cash'],cash_weight=cfg['cash_weight'],
                 rows=rows,orders=orders,buy_reserve=paper.amount(buy_reserve),cash_after_reservation=paper.amount(D(a['available_cash'])-buy_reserve),
                 turnover_notional=paper.amount(turnover),turnover_ratio=paper.amount(ratio),violations=sorted(set(violations)),
-                executable=bool(orders) and not violations,source=cfg['source'],synthetic=True,virtual_money=True,
+                executable=bool(orders) and not violations,source=cfg['source'],synthetic=is_synth,virtual_money=True,
                 limitations=cfg['limitations']+['CURRENT_CLOSE_LIMIT_NOT_GUARANTEED_FILL','SELL_PROCEEDS_NOT_AVAILABLE_BEFORE_FILL'])
 
 
@@ -230,7 +238,8 @@ def confirm(db,space,user,identifier,key,body):
         submitted.append(dict(order_id=order,instrument=request['instrument']))
     account=paper.read(db,space,user,p.account_id)
     payload=dict(plan_id=str(row.id),plan_sha256=row.sha256,target_version_id=str(row.target_id),target_sha256=row.report['target_sha256'],
-                 account_id=str(p.account_id),before=row.report['account'],after=state(account),orders=submitted,synthetic=True,virtual_money=True)
+                 account_id=str(p.account_id),before=row.report['account'],after=state(account),orders=submitted,
+                 synthetic=bool(account.get('synthetic',True)),virtual_money=True)
     db.execute(text('INSERT INTO rebalance_confirmations(plan_id,workspace_id,owner_id,idempotency_key,payload,sha256) VALUES (:p,:s,:u,:k,CAST(:r AS jsonb),:h)'),dict(p=row.id,s=space,u=user,k=key,r=encoded(payload),h=digest(payload)))
     db.execute(text('INSERT INTO rebalance_confirmation_keys VALUES (:s,:u,:k,:p)'),dict(s=space,u=user,k=key,p=row.id))
     return payload,True

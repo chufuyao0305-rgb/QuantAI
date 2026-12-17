@@ -95,9 +95,10 @@ def result(db, task, engine_result):
                    date=o['executed_at'], price=o['price'], shares=o['filled'], fee=o['cost'],
                    signal_available_at=o['signal_available_at']) for o in engine_result['orders']]
     final = engine_result['equity'][-1]
-    return dict(kind='prediction_backtest', schema_version=1, synthetic=True, external_calls=0,
+    is_synth = bool(engine_result.get('synthetic', True))
+    return dict(kind='prediction_backtest', schema_version=1, synthetic=is_synth, external_calls=0,
                 report_id=str(task),
-                mode='exploratory', prediction_id=str(row.prediction_id),
+                mode=engine_result.get('mode', 'exploratory'), prediction_id=str(row.prediction_id),
                 prediction_sha256=engine_result['prediction_sha256'],
                 strategy=row.config.get('strategy', STRATEGY),
                 snapshot_version=engine_result['snapshot_version'],
@@ -110,5 +111,5 @@ def result(db, task, engine_result):
                              final_cash=final['cash'], final_equity=final['equity'],
                              return_rate=final['equity'] / 100000.0 - 1),
                 orders=orders, equity=engine_result['equity'],
-                risks=['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'],
+                risks=['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'] if is_synth else ['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'],
                 uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])

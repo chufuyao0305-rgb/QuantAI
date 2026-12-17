@@ -171,8 +171,9 @@ def result(db, task, engine_result):
                                          requested_boost_rounds=engine_result['model'].get('num_boost_round'),
                                          actual_boost_rounds=w['attempts'][0].get('actual_boost_rounds'))))
     first = windows[0]
-    return dict(kind='training_run', schema_version=1, synthetic=True, external_calls=0,
-                mode='exploratory', dataset=dataset, lineage=lineage, num_windows=len(windows),
+    is_synth = bool(engine_result.get('synthetic', True))
+    return dict(kind='training_run', schema_version=1, synthetic=is_synth, external_calls=0,
+                mode=engine_result.get('mode', 'exploratory'), dataset=dataset, lineage=lineage, num_windows=len(windows),
                 input_snapshot=engine_result['input_snapshot'],
                 model_id=first['model_id'], model_sha256=first['model_sha256'],
                 prediction_id=first['prediction_id'], prediction_sha256=first['prediction_sha256'],

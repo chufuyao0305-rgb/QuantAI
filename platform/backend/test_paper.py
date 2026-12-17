@@ -350,3 +350,89 @@ def test_fifo_lot_replay_detects_swapped_balances_with_same_total(client):
         assert [lot.remaining for lot in lots]==[0,100]
         db.execute(text('UPDATE paper_lots SET remaining=100-remaining WHERE account_id=:id'),dict(id=a['id']))
     assert client.get('/api/v1/paper-accounts/'+a['id']).status_code==409
+
+
+def test_pit_real_ashare_paper_account_limit_up_stamp_duty_and_portfolio_rebalance(client):
+    from datetime import date
+    import pit_data
+
+    space, _ = sign_in(client)
+    assert client.get('/api/v1/pit-lake/status').status_code == 200
+    rule_id = post(client, 'paper-rules', dict(name='CN A-Share Rule', fee_rate='0.0003', minimum_fee='5', participation='0.2')).json()['data']['id']
+
+    # Build and store a real-symbol PIT dataset with 2 A-share stocks:
+    # - CN:SZ:000001: normal trading on 01-02..01-03, one-tick +10% limit-up at open on 01-04 (blocks buy), normal on 01-05
+    # - CN:SH:600519: Sina hfq factor = 2.0 on 01-02..01-05 (verifies causal hfq pricing)
+    bars = [
+        dict(instrument='CN:SZ:000001', date='2024-01-02', open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=50000, amount_cny=500000.0, available_at='2024-01-02T15:00:00+08:00'),
+        dict(instrument='CN:SZ:000001', date='2024-01-03', open=10.0, high=10.3, low=9.9, close=10.0, volume_shares=50000, amount_cny=500000.0, available_at='2024-01-03T15:00:00+08:00'),
+        dict(instrument='CN:SZ:000001', date='2024-01-04', open=11.0, high=11.0, low=11.0, close=11.0, volume_shares=50000, amount_cny=550000.0, available_at='2024-01-04T15:00:00+08:00'),
+        dict(instrument='CN:SZ:000001', date='2024-01-05', open=10.8, high=11.1, low=10.7, close=11.0, volume_shares=50000, amount_cny=540000.0, available_at='2024-01-05T15:00:00+08:00'),
+        dict(instrument='CN:SH:600519', date='2024-01-02', open=50.0, high=51.0, low=49.5, close=50.0, volume_shares=20000, amount_cny=1000000.0, available_at='2024-01-02T15:00:00+08:00'),
+        dict(instrument='CN:SH:600519', date='2024-01-03', open=50.0, high=51.5, low=49.8, close=51.0, volume_shares=20000, amount_cny=1010000.0, available_at='2024-01-03T15:00:00+08:00'),
+        dict(instrument='CN:SH:600519', date='2024-01-04', open=51.0, high=52.0, low=50.5, close=51.5, volume_shares=20000, amount_cny=1025000.0, available_at='2024-01-04T15:00:00+08:00'),
+        dict(instrument='CN:SH:600519', date='2024-01-05', open=51.5, high=52.5, low=51.0, close=52.0, volume_shares=20000, amount_cny=1035000.0, available_at='2024-01-05T15:00:00+08:00'),
+    ]
+    factors = {
+        'CN:SZ:000001': dict(hfq=[dict(date='2024-01-02', factor=1.0)], qfq=[]),
+        'CN:SH:600519': dict(hfq=[dict(date='2024-01-02', factor=2.0)], qfq=[]),
+    }
+    prepared = pit_data.build(
+        bars, [],
+        [dict(instrument_id='CN:SZ:000001', listing_date=date(1991, 4, 3)),
+         dict(instrument_id='CN:SH:600519', listing_date=date(2001, 8, 27))],
+        date(2024, 1, 2), date(2024, 1, 5), factors, requests_used=2,
+    )
+    with engine.begin() as db:
+        pit_id = pit_data.store(db, space, prepared)
+
+    # Create PIT paper account
+    res = post(client, 'paper-accounts', dict(name='Real A-Share Paper', rule_id=rule_id, initial_cash='200000', pit_dataset_id=pit_id))
+    assert res.status_code == 201
+    acct = res.json()['data']
+    assert acct['synthetic'] is False and acct['pit_dataset_id'] == pit_id and acct['price_basis'] == 'hfq'
+    assert {p['instrument'] for p in acct['positions']} == {'CN:SH:600519', 'CN:SZ:000001'}
+    # Synthetic symbol must be rejected on a PIT account
+    assert order(client, acct, instrument='SYNTH_0', limit_price='10').status_code == 422
+
+    # Portfolio rebalance on real A-share symbols
+    p = post(client, 'portfolios', dict(name='Real A-Share Portfolio', account_id=acct['id'])).json()['data']
+    assert post(client, f'portfolios/{p["id"]}/targets', dict(weights={'SYNTH_0': '0.2'})).status_code == 422
+    t_res = post(client, f'portfolios/{p["id"]}/targets', dict(weights={'CN:SZ:000001': '0.1', 'CN:SH:600519': '0.2'}))
+    assert t_res.status_code == 201
+    target = t_res.json()['data']
+    plan_res = post(client, f'portfolios/{p["id"]}/plans', dict(
+        target_version_id=target['id'], expected_session=0, expected_ledger_sha256=acct['ledger_sha256'],
+    ))
+    assert plan_res.status_code == 201
+    plan_data = plan_res.json()['data']
+    assert plan_data['report']['synthetic'] is False and plan_data['can_confirm'] is True
+    assert {o['instrument'] for o in plan_data['report']['orders']} == {'CN:SH:600519', 'CN:SZ:000001'}
+    assert post(client, f'rebalance-plans/{plan_data["id"]}/confirm', dict(plan_sha256=plan_data['sha256'])).status_code == 201
+
+    # Session 0 -> 1 (2024-01-03): both buys fill
+    current, step1 = advance(client, acct)
+    assert len(step1['result']['fills']) == 2
+    assert step1['result']['synthetic'] is False
+    # T+1 check: shares bought on session 1 are NOT sellable on session 1
+    pos_001 = next(x for x in current['positions'] if x['instrument'] == 'CN:SZ:000001')
+    assert pos_001['quantity'] == 2000 and pos_001['sellable'] == 0
+    assert order(client, acct, instrument='CN:SZ:000001', side='sell', quantity=100, limit_price='9').status_code == 422
+
+    # Submit buy on CN:SZ:000001 for session 2 (2024-01-04, +10% limit-up at open -> MUST be blocked!)
+    assert order(client, acct, instrument='CN:SZ:000001', side='buy', quantity=100, limit_price='12', tif='DAY').status_code == 201
+    current, step2 = advance(client, acct)
+    bar_001 = next(b for b in current['bars'] if b['instrument_id'] == 'CN:SZ:000001')
+    assert bar_001['buy_blocked'] is True and not step2['result']['fills']
+
+    # Session 2 -> 3 (2024-01-05): T+1 now satisfied -> sell CN:SH:600519 (hfq price=103.0, qty=400 -> notional 41200)
+    # Commission = max(5, 41200 * 0.0003) = 12.36; Stamp duty (0.05%) = 20.60; Total fee = 32.96!
+    assert order(client, acct, instrument='CN:SH:600519', side='sell', quantity=400, limit_price='100', tif='DAY').status_code == 201
+    current, step3 = advance(client, acct)
+    sell_fill = step3['result']['fills'][0]
+    assert sell_fill['instrument'] == 'CN:SH:600519' and sell_fill['side'] == 'sell'
+    expected_notional = D(sell_fill['price']) * sell_fill['quantity']
+    expected_fee = (max(D('5'), expected_notional * D('0.0003')) + expected_notional * D('0.0005')).quantize(D('.000001'))
+    assert D(sell_fill['fee']) == expected_fee
+    # Full cryptographic audit passes on read
+    assert read(client, acct)['can_advance'] is False

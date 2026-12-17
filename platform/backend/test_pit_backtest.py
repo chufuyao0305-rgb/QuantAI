@@ -96,12 +96,194 @@ def test_valuation_ignores_same_day_leak():
                              close=10.0, volume_shares=1000))
             valuations.append(_val(instrument, day, pe_series[i]))
     dataset = _dataset(bars, [], {"CN:SZ:000001": None, "CN:SZ:600000": None}, valuations=valuations)
-    # On 01-08, if same-day PE=1 leaked, 000001 would win; prior-day PE still 30 so 600000 wins.
+    # On 01-08, if same-day PE=1 leaked, 000001 would win; prior-day PE still 30 so 600000 stays held without churning.
     orders, equity, cash = pit_backtest.run_valuation(
         dict(kind="valuation_value", params=dict(field="pe_ttm", top_n=1, hold_days=1)), dataset)
-    buys = [o for o in orders if o["side"] == "buy" and o["date"] == "2024-01-08"]
-    assert len(buys) == 1 and buys[0]["instrument_id"] == "CN:SZ:600000"
+    assert all(o["instrument_id"] == "CN:SZ:600000" for o in orders)
+    assert not any(o["instrument_id"] == "CN:SZ:000001" for o in orders)
+    assert len([o for o in orders if o["side"] == "buy"]) == 1
     assert equity and equity[-1]["equity"] > 0
+
+
+def test_momentum_handles_suspended_instrument_without_crash():
+    bars = [
+        dict(instrument="CN:SZ:000001", date="2024-01-02", open=10.0, high=10.5, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-03", open=10.5, high=11.0, low=10.3, close=11.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-04", open=11.0, high=11.5, low=10.8, close=11.2, volume_shares=1000),
+        # 000001 suspended on 2024-01-05; 600000 continues trading
+        dict(instrument="CN:SZ:000001", date="2024-01-08", open=11.2, high=11.6, low=11.0, close=11.4, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-02", open=8.0, high=8.2, low=7.9, close=8.0, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-03", open=8.1, high=8.3, low=8.0, close=8.2, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-04", open=8.2, high=8.4, low=8.1, close=8.3, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-05", open=8.3, high=8.5, low=8.2, close=8.4, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-08", open=8.4, high=8.6, low=8.3, close=8.5, volume_shares=1000),
+    ]
+    dataset = _dataset(bars, [], {"CN:SZ:000001": None, "CN:SH:600000": None})
+    orders, equity, cash = pit_backtest.run_momentum(dict(kind="close_momentum", params=dict(window=1)), dataset)
+    assert len(equity) == 5
+    # On suspended day 2024-01-05, equity stays marked to last valid close instead of crashing or collapsing.
+    day_05 = next(row for row in equity if row["date"] == "2024-01-05")
+    assert day_05["equity"] > 90000.0
+
+
+def test_valuation_marks_suspended_holding_to_last_close():
+    bars = [
+        dict(instrument="CN:SH:600000", date="2024-01-02", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SH:600000", date="2024-01-03", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        # 600000 suspended on 2024-01-04 while held
+        dict(instrument="CN:SH:600000", date="2024-01-05", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-02", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-03", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-04", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+        dict(instrument="CN:SZ:000001", date="2024-01-05", open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=1000),
+    ]
+    valuations = [
+        _val("CN:SH:600000", "2024-01-02", 5.0),
+        _val("CN:SH:600000", "2024-01-03", 5.0),
+        _val("CN:SH:600000", "2024-01-05", 5.0),
+        _val("CN:SZ:000001", "2024-01-02", 20.0),
+        _val("CN:SZ:000001", "2024-01-03", 20.0),
+        _val("CN:SZ:000001", "2024-01-04", 20.0),
+        _val("CN:SZ:000001", "2024-01-05", 20.0),
+    ]
+    dataset = _dataset(bars, [], {"CN:SH:600000": None, "CN:SZ:000001": None}, valuations=valuations)
+    _, equity, _ = pit_backtest.run_valuation(
+        dict(kind="valuation_value", params=dict(field="pe_ttm", top_n=1, hold_days=5)), dataset)
+    day_04 = next(row for row in equity if row["date"] == "2024-01-04")
+    assert day_04["market_value"] > 90000.0
+    assert day_04["equity"] > 99000.0
+
+
+def test_fundamental_growth_uses_latest_restatement_as_of():
+    dataset = _dataset([], [
+        _income("A", "2022-12-31", "2023-04-01", 100.0),
+        _income("A", "2022-12-31", "2023-08-01", 120.0),  # restated prior period
+        _income("A", "2023-12-31", "2024-04-01", 150.0),
+        _income("A", "2023-12-31", "2024-06-01", 180.0),  # restated current period
+    ], {"A": None})
+    # Before 2024-06-01 restatement: uses 150 vs restated prior 120 -> +0.25
+    assert pit_backtest.fundamental_growth(dataset, date(2024, 5, 1)) == {"A": 0.25}
+    # After 2024-06-01 restatement: uses 180 vs 120 -> +0.5
+    assert pit_backtest.fundamental_growth(dataset, date(2024, 7, 1)) == {"A": 0.5}
+
+
+def test_sina_hfq_adjustment_eliminates_ex_dividend_split_gap():
+    """2-for-1 split on 2024-01-04 halves raw price (20 -> 10) while Sina hfq factor doubles (1 -> 2)."""
+    bars = [
+        dict(instrument="CN:SZ:000001", date="2024-01-02", open=20.0, high=20.5, low=19.8, close=20.0, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-03", open=20.2, high=20.6, low=20.0, close=20.4, volume_shares=10000),
+        # Split day: raw price drops 50% to 10.2, hfq factor rises 1.0 -> 2.0 so adjusted price stays 20.4
+        dict(instrument="CN:SZ:000001", date="2024-01-04", open=10.2, high=10.5, low=10.1, close=10.3, volume_shares=20000),
+        dict(instrument="CN:SZ:000001", date="2024-01-05", open=10.3, high=10.6, low=10.2, close=10.4, volume_shares=20000),
+    ]
+    dataset = _dataset(bars, [], {"CN:SZ:000001": None})
+    dataset["manifest"]["adjust_factors"] = {
+        "CN:SZ:000001": {
+            "hfq": [{"date": "2024-01-04", "factor": 2.0}, {"date": "2024-01-02", "factor": 1.0}],
+            "qfq": [{"date": "2024-01-04", "factor": 1.0}, {"date": "2024-01-02", "factor": 2.0}],
+        }
+    }
+    rows, basis = pit_backtest.prepare_bars(dataset)
+    assert basis == "hfq"
+    by_day = {r["date"]: r for r in rows}
+    assert by_day["2024-01-03"]["close"] == 20.4
+    assert by_day["2024-01-04"]["open"] == 20.4
+    assert by_day["2024-01-04"]["close"] == 20.6
+
+    # Backtest across split date must NOT suffer a fake -50% crash.
+    orders, equity, _, _, used_basis = pit_backtest.run_momentum(
+        dict(kind="close_momentum", params=dict(window=1)), dataset, return_details=True)
+    assert used_basis == "hfq"
+    assert all(row["equity"] > 95000.0 for row in equity)
+    assert all(o["shares"] % 100 == 0 for o in orders)
+
+
+def test_cn_board_price_limits_block_limit_up_buy_and_limit_down_sell():
+    import cn_market_rules as cn
+
+    assert cn.price_limit_ratio("CN:SH:600519", "2024-01-02") == 0.10
+    assert cn.price_limit_ratio("CN:SH:600519", "2024-01-02", is_st=True) == 0.05
+    assert cn.price_limit_ratio("CN:SH:688001", "2024-01-02") == 0.20
+    assert cn.price_limit_ratio("CN:SZ:300750", "2020-08-23") == 0.10
+    assert cn.price_limit_ratio("CN:SZ:300750", "2020-08-24") == 0.20
+    assert cn.stamp_duty_rate("2023-08-27") == 0.001
+    assert cn.stamp_duty_rate("2023-08-28") == 0.0005
+
+    # One-tick limit-up at open on 2024-01-04 (prev close 10.0 -> limit up 11.0) must block buy.
+    bars = [
+        dict(instrument="CN:SZ:000001", date="2024-01-02", open=9.5, high=9.7, low=9.4, close=9.6, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-03", open=9.7, high=10.1, low=9.6, close=10.0, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-04", open=11.0, high=11.0, low=11.0, close=11.0, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-05", open=10.8, high=11.0, low=10.7, close=10.9, volume_shares=10000),
+    ]
+    dataset = _dataset(bars, [], {"CN:SZ:000001": None})
+    orders, _, _, blocked, _ = pit_backtest.run_momentum(
+        dict(kind="close_momentum", params=dict(window=1)), dataset, return_details=True)
+    assert any(b["date"] == "2024-01-04" and b["reason"] == "LIMIT_UP_BLOCKED" for b in blocked)
+    assert not any(o["side"] == "buy" and o["date"] == "2024-01-04" for o in orders)
+
+
+def test_cn_costs_enforce_min_commission_stamp_duty_and_100_share_lots():
+    import cn_market_rules as cn
+
+    exec_p, comm, tax, fee = cn.fill_and_costs("buy", 10.0, 100, "2024-01-05")
+    assert exec_p == 10.005  # +5 bps slippage
+    assert comm == 5.0 and tax == 0.0 and fee == 5.0  # minimum 5 CNY commission
+
+    exec_p2, comm2, tax2, fee2 = cn.fill_and_costs("sell", 100.0, 1000, "2024-01-05")
+    assert exec_p2 == 99.95  # -5 bps slippage
+    assert comm2 == round(99950.0 * 0.0003, 6)
+    assert tax2 == round(99950.0 * 0.0005, 6)  # 0.05% post-2023-08-28
+    assert fee2 == round(comm2 + tax2, 6)
+
+    _, _, tax_old, _ = cn.fill_and_costs("sell", 100.0, 1000, "2023-08-01")
+    assert tax_old == round(99950.0 * 0.001, 6)  # 0.1% pre-2023-08-28
+
+
+def test_t_plus_1_blocks_same_day_sell_and_allows_next_day():
+    import cn_market_rules as cn
+
+    assert cn.t1_sellable_shares([(500, "2024-01-05")], "2024-01-05") == 0
+    assert cn.t1_sellable_shares([(500, "2024-01-04"), (300, "2024-01-05")], "2024-01-05") == 500
+    assert cn.t1_sellable_shares([(500, "2024-01-04"), (300, "2024-01-05")], "2024-01-08") == 800
+
+
+def test_pit_backtest_result_produces_standard_metrics_and_manifest(monkeypatch):
+    from types import SimpleNamespace
+
+    bars = [
+        dict(instrument="CN:SZ:000001", date="2024-01-02", open=10.0, high=10.2, low=9.9, close=10.0, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-03", open=10.1, high=10.5, low=10.0, close=10.4, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-04", open=10.5, high=11.0, low=10.4, close=10.9, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-05", open=10.8, high=10.9, low=10.2, close=10.3, volume_shares=10000),
+        dict(instrument="CN:SZ:000001", date="2024-01-08", open=10.2, high=10.3, low=9.9, close=10.0, volume_shares=10000),
+    ]
+    dataset = _dataset(bars, [], {"CN:SZ:000001": None})
+    dataset["manifest"]["adjust_factors"] = {
+        "CN:SZ:000001": {"hfq": [{"date": "2024-01-02", "factor": 1.0}]}
+    }
+    monkeypatch.setattr(pit_backtest, "load", lambda db, wid, pid: dataset)
+    fake_row = SimpleNamespace(
+        strategy_id="strat-1",
+        config={"pit_dataset_id": "pit-1"},
+        kind="close_momentum",
+        params={"window": 1},
+        provenance={"origin": "user"},
+        workspace_id="w1",
+    )
+    fake_db = SimpleNamespace(execute=lambda *a, **kw: SimpleNamespace(one=lambda: fake_row))
+    res = pit_backtest.result(fake_db, "task-1")
+    assert res["mode"] == "point_in_time"
+    assert res["execution"]["price_basis"] == "hfq"
+    assert res["execution"]["trade_unit"] == 100
+    assert res["execution"]["price_limit_model"] == "cn_board_rules"
+    sm = res["standard_metrics"]["values"]
+    assert set(["total_return", "annual_return", "max_drawdown", "volatility", "sharpe", "turnover_mean", "turnover_total", "total_fees"]).issubset(sm.keys())
+    assert sm["max_drawdown"]["value"] >= 0.0
+    assert res["schema_version"] == 2
+    assert res["manifest"]["engine"] == "pit"
+    assert res["manifest"]["mode"] == "point_in_time"
+    assert res["manifest"]["price_basis"] == "hfq"
 
 
 def test_run_valuation_requires_rows():

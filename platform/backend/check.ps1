@@ -31,11 +31,13 @@ try {
     if (!$BrowserOnly) {
     $testOptions = @()
     & $python -m pytest -q --tb=short -p no:cacheprovider test_model_management.py
+    if ($LASTEXITCODE -ne 0) { throw "test_model_management.py failed with exit code $LASTEXITCODE" }
     if ($SyntheticOnly) {
         # Do not consume a local personal capture or opt into a live probe.
         $testOptions = @('-k', 'not test_personal_sample and not test_live_online_probe')
     }
-    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_models.py test_research_admission.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_trainings.py test_m3b.py test_joint_screens.py test_paper.py test_portfolios.py test_news_alerts.py test_tasks.py test_alert_schedules.py test_snapshots.py test_reference.py test_watchlists.py test_backup.py test_daily_offline.py test_recovery_report.py test_retention.py test_capacity.py test_capacity_report.py @testOptions
+    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_workflow_admission.py test_models.py test_research_admission.py test_research_evidence.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_factor_eval.py test_trainings.py test_m3b.py test_joint_screens.py test_pit_quant_loop.py test_paper.py test_portfolios.py test_news_alerts.py test_stage5_fusion_webhooks.py test_public_news.py test_tasks.py test_alert_schedules.py test_snapshots.py test_reference.py test_watchlists.py test_stock_research.py test_pit_data.py test_pit_backtest.py test_stage6_dsl_portfolio_risk.py test_zhitu_fundamentals.py test_zhitu_realtime.py test_backup.py test_backup_status.py test_daily_offline.py test_recovery_report.py test_retention.py test_release.py test_capacity.py test_capacity_report.py @testOptions
+    if ($LASTEXITCODE -ne 0) { throw "backend pytest suite failed with exit code $LASTEXITCODE" }
     # Capacity measurements are an explicit stage-end check, not a development default.
     if ($Capacity) {
         & $python check_capacity.py
@@ -88,11 +90,13 @@ try {
         } else {
             & ./node_modules/.bin/playwright.cmd test --config=playwright.identity.ts
         }
+        $playwrightExit = $LASTEXITCODE
         foreach ($child in @($worker,$coordinator)) {
             if ($child -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() }
         }
         Set-Location $PSScriptRoot
         & $python check_process_health.py stopped
+        if ($playwrightExit -ne 0) { throw "playwright browser suite failed with exit code $playwrightExit" }
     }
 } finally {
     foreach ($child in @($worker,$coordinator)) {

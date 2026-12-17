@@ -79,14 +79,15 @@ def make_fixture() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def validate_frame(frame: pd.DataFrame, volume_unit: str) -> pd.DataFrame:
+def validate_frame(frame: pd.DataFrame, volume_unit: str, *, allow_cn: bool = False) -> pd.DataFrame:
     if volume_unit != 'shares':
         raise ValueError('VOLUME_UNIT_UNKNOWN')
     columns = ['instrument_id', 'date', *FIELDS]
     if frame.empty or set(frame.columns) != set(columns):
         raise ValueError('SCHEMA_INVALID')
     result = frame[columns].copy()
-    if not result.instrument_id.map(lambda x: isinstance(x, str) and bool(re.fullmatch(r'SYNTH_[0-9]+', x))).all():
+    pattern = r'(SYNTH_[0-9]+|(SH|SZ|BJ)[0-9]{6})' if allow_cn else r'SYNTH_[0-9]+'
+    if not result.instrument_id.map(lambda x: isinstance(x, str) and bool(re.fullmatch(pattern, x))).all():
         raise ValueError('SYNTHETIC_ID_REQUIRED')
     try:
         dates = pd.to_datetime(result.date, errors='raise')
@@ -152,8 +153,8 @@ def dump_qlib(frame: pd.DataFrame, pending: Path, dump_script: Path, fields: lis
         raise RuntimeError('QLIB_DUMP_INCOMPLETE')
 
 
-def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path) -> Path:
-    frame = validate_frame(frame, CONFIG['volume_unit'])
+def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path, *, allow_cn: bool = False) -> Path:
+    frame = validate_frame(frame, CONFIG['volume_unit'], allow_cn=allow_cn)
     identity = {
         'input_sha256': hashlib.sha256(frame.to_csv(index=False, float_format='%.10g').encode()).hexdigest(),
         'dump_script_sha256': sha256(dump_script), 'config': CONFIG,
@@ -184,9 +185,9 @@ def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path) -> Pa
     return destination
 
 
-def load_snapshot(output: Path, experiment_name: str, frame=None):
+def load_snapshot(output: Path, experiment_name: str, frame=None, *, allow_cn: bool = False):
     dump_script = ROOT.parent / 'references' / 'qlib' / 'scripts' / 'dump_bin.py'
-    snapshot = publish_snapshot(make_fixture() if frame is None else frame, output, dump_script)
+    snapshot = publish_snapshot(make_fixture() if frame is None else frame, output, dump_script, allow_cn=allow_cn)
     manifest = verify_snapshot(snapshot)  # Verify every source byte before Qlib reads it.
     import qlib
     from qlib.data import D

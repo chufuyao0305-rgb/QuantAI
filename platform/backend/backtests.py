@@ -15,7 +15,7 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
         raise ValueError('STRATEGY_MISSING')
     if pit_dataset_id is not None and engine != 'pit':
         raise ValueError('PIT_DATASET_NOT_ALLOWED')
-    if row.kind == 'valuation_value':
+    if row.kind in ('valuation_value', 'dsl_rules'):
         if engine != 'pit':
             raise ValueError('PIT_ENGINE_REQUIRED')
     elif row.kind != 'close_momentum':
@@ -65,33 +65,39 @@ def _run_backtest(strategy, rows, *, precise=False):
     orders = []
     equity = []
     cash = 100000.0
-    holdings = {symbol: 0 for symbol in by_instrument}
+    ordered_symbols = sorted(by_instrument)
+    holdings = {symbol: 0 for symbol in ordered_symbols}
+    last_close = {}
+    by_day = {symbol: {r['date']: (idx, r) for idx, r in enumerate(by_instrument[symbol])} for symbol in ordered_symbols}
     days = sorted({r['date'] for r in rows})
     for day in days:
         # Close any position that reached its one-session holding period at this session's open.
-        for series in by_instrument.values():
-            for row in series:
-                if row['date'] != day or row.get('_sell_shares') is None:
-                    continue
-                shares = row['_sell_shares']
-                fee = round(row['open'] * shares * 0.0015, 6)
-                cash += row['open'] * shares - fee
-                holdings[row['instrument_id']] -= shares
-                orders.append(dict(side='sell', instrument_id=row['instrument_id'], date=day,
-                                   price=row['open'], shares=shares, fee=fee, signal_available_at=None))
-        # Evaluate signals observed at the previous session close, enter at this session's open.
-        for symbol, series in by_instrument.items():
-            position = {r['date']: r for r in series}
-            if day not in position:
+        for symbol in ordered_symbols:
+            entry = by_day[symbol].get(day)
+            if entry is None:
                 continue
-            index = series.index(position[day])
+            _, row = entry
+            if row.get('_sell_shares') is None:
+                continue
+            shares = row['_sell_shares']
+            fee = round(row['open'] * shares * 0.0015, 6)
+            cash += row['open'] * shares - fee
+            holdings[row['instrument_id']] -= shares
+            orders.append(dict(side='sell', instrument_id=row['instrument_id'], date=day,
+                               price=row['open'], shares=shares, fee=fee, signal_available_at=None))
+        # Evaluate signals observed at the previous session close, enter at this session's open.
+        for symbol in ordered_symbols:
+            series = by_instrument[symbol]
+            entry = by_day[symbol].get(day)
+            if entry is None:
+                continue
+            index, buy_row = entry
             if index <= window:
                 continue
             signal_day = series[index - 1]
             momentum = signal_day['close'] / series[index - 1 - window]['close'] - 1
             if momentum <= 0:
                 continue
-            buy_row = position[day]
             shares = int(cash * 0.95 / buy_row['open'])
             if shares <= 0:
                 continue
@@ -105,8 +111,12 @@ def _run_backtest(strategy, rows, *, precise=False):
             # Schedule the sell at the following session's open.
             if index + 1 < len(series):
                 series[index + 1]['_sell_shares'] = shares
-        market_value = sum(holdings[symbol] * next(r['close'] for r in series if r['date'] == day)
-                           for symbol, series in by_instrument.items())
+        for symbol in ordered_symbols:
+            entry = by_day[symbol].get(day)
+            if entry is not None:
+                last_close[symbol] = entry[1]['close']
+        market_value = sum(holdings[symbol] * last_close[symbol]
+                           for symbol in ordered_symbols if holdings[symbol] and symbol in last_close)
         equity.append(dict(date=day, cash=round(cash, 4),
                            market_value=round(market_value, 4),
                            equity=round(cash + market_value, 4)))

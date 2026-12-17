@@ -113,11 +113,16 @@ def frozen(db,space,body):
     for index,p in enumerate(today):
         visible=sorted([b for b in bars if b['instrument_id']==p['instrument'] and b['date']<=day],key=lambda b:b['date'])[-4:]
         if not visible or visible[-1]['date']!=day: raise ValueError('JOINT_COVERAGE_INVALID')
+        quant_score=float(Decimal(100)*(len(today)-index-1)/(len(today)-1)) if len(today)>1 else 100.0
+        quant_stance='bullish' if quant_score>=60.0 else 'bearish' if quant_score<=40.0 else 'neutral'
         evidence=dict(schema_version=1,instrument=p['instrument'],as_of=day,available_at=p['available_at'],
                       prediction_id=str(body.prediction_id),prediction_sha256=config['prediction_sha256'],
-                      snapshot_version=config['snapshot_version'],bars=visible)
+                      snapshot_version=config['snapshot_version'],
+                      quant_context=dict(raw_score=p['score'],quant_rank=index+1,quant_score=quant_score,
+                                         universe_size=len(today),quant_stance=quant_stance),
+                      bars=visible)
         candidates.append(dict(instrument=p['instrument'],raw_score=p['score'],quant_rank=index+1,
-                               quant_score=float(Decimal(100)*(len(today)-index-1)/(len(today)-1)) if len(today)>1 else 100.0,
+                               quant_score=quant_score,quant_stance=quant_stance,
                                selected=index<body.candidate_limit,evidence=evidence,evidence_sha256=digest(evidence)))
     inputs=dict(request=body.model_dump(mode='json'),source=config,mapping=chosen,
                 model=dict(id=str(model.id),sha256=model.input_hash,**model_data),candidates=candidates,
@@ -133,14 +138,15 @@ def frozen(db,space,body):
 
 def precheck(db,space,user,body):
     inputs,fingerprint=frozen(db,space,body)
+    selected_count=sum(c['selected'] for c in inputs['candidates'])
     if body.mode==live_budget.LIVE_MODE:
         live_budget.require_enabled()
-        live_budget.check_available(db,inputs['model']['max_output_tokens'])
+        live_budget.check_available(db,inputs['model']['max_output_tokens'],count=max(1,selected_count))
     policy=budgets.lock(db,space)
     if policy is None: raise budgets.BudgetError('BUDGET_NOT_CONFIGURED')
     usage=budgets.usage(db,space)
     if usage['active']>=policy.concurrency: raise budgets.BudgetError('BUDGET_CONCURRENCY')
-    if Decimal(usage['actual'])+Decimal(usage['pending'])>policy.monthly_limit: raise budgets.BudgetError('BUDGET_EXCEEDED')
+    if Decimal(usage['actual'])+Decimal(usage['pending'])+Decimal(inputs['estimated_amount'])>policy.monthly_limit: raise budgets.BudgetError('BUDGET_EXCEEDED')
     token=secrets.token_urlsafe(32)
     db.execute(text('INSERT INTO joint_prechecks(token_hash,workspace_id,owner_id,input_hash,inputs,budget_version) VALUES (:token,:space,:user,:hash,CAST(:inputs AS jsonb),:version)'),
                dict(token=sha256(token.encode()).hexdigest(),space=space,user=user,hash=fingerprint,inputs=encoded(inputs),version=policy.version))
@@ -164,7 +170,7 @@ def submit(db,space,user,key,token,body):
     # Capacity is rechecked now; actual per-child reservations happen on dispatch.
     usage=budgets.usage(db,space)
     if usage['active']>=policy.concurrency: raise budgets.BudgetError('BUDGET_CONCURRENCY')
-    if Decimal(usage['actual'])+Decimal(usage['pending'])>policy.monthly_limit: raise budgets.BudgetError('BUDGET_EXCEEDED')
+    if Decimal(usage['actual'])+Decimal(usage['pending'])+Decimal(inputs['estimated_amount'])>policy.monthly_limit: raise budgets.BudgetError('BUDGET_EXCEEDED')
     parent=db.scalar(text("INSERT INTO tasks(workspace_id,owner_id,operation,input_hash,idempotency_key) VALUES (:space,:user,'joint_screen',:hash,:key) RETURNING id"),dict(space=space,user=user,hash=fingerprint,key=key))
     db.execute(text('INSERT INTO joint_runs VALUES (:id,CAST(:inputs AS jsonb),:hash)'),dict(id=parent,inputs=encoded(inputs),hash=fingerprint))
     db.execute(text("INSERT INTO task_attempts(task_id,attempt,status) VALUES (:id,1,'queued')"),dict(id=parent))
@@ -202,15 +208,24 @@ def child_input(db,task):
     if digest(child.evidence)!=child.sha256: raise ValueError('JOINT_EVIDENCE_INTEGRITY_FAILED')
     expected=next((c for c in parent.inputs['candidates'] if c['quant_rank']==child.position and c['selected']),None)
     if expected is None or expected['evidence']!=child.evidence: raise ValueError('JOINT_EVIDENCE_INTEGRITY_FAILED')
-    reservation,_=budgets.reserve(db,child.workspace_id,child.owner_id,task,child.sha256,'0','offline-zero-v1')
+    live=parent.inputs['request'].get('mode')==live_budget.LIVE_MODE
+    child_amount=str(live_budget.maximum_cost(parent.inputs['model']['max_output_tokens'])) if live else '0'
+    child_price=live_budget.PRICE_VERSION if live else 'offline-zero-v1'
+    reservation,_=budgets.reserve(db,child.workspace_id,child.owner_id,task,child.sha256,child_amount,child_price)
     db.execute(text('UPDATE joint_children SET reservation_id=:res WHERE task_id=:id'),dict(id=task,res=reservation))
     return child,parent
 
 
 def settle(db,task,succeeded):
-    row=db.execute(text('SELECT c.reservation_id,t.workspace_id FROM joint_children c JOIN tasks t ON t.id=c.task_id WHERE c.task_id=:id'),dict(id=task)).first()
+    row=db.execute(text('SELECT c.reservation_id,t.workspace_id,j.inputs FROM joint_children c JOIN tasks t ON t.id=c.task_id JOIN joint_runs j ON j.task_id=c.parent_id WHERE c.task_id=:id'),dict(id=task)).first()
     if row and row.reservation_id:
-        budgets.finish(db,row.workspace_id,row.reservation_id,'0' if succeeded else None)
+        actual = None
+        if succeeded:
+            if row.inputs.get('request', {}).get('mode') == live_budget.LIVE_MODE:
+                actual = live_budget.actual_amount(db, task) or '0'
+            else:
+                actual = '0'
+        budgets.finish(db,row.workspace_id,row.reservation_id,actual)
 
 
 def validate_output(evidence,result,live=False):
@@ -220,26 +235,32 @@ def validate_output(evidence,result,live=False):
     try: output=json.loads(result['answer'])
     except (ValueError,KeyError,TypeError) as error: raise ValueError('JOINT_LABEL_INVALID') from error
     expected_keys={'schema_version','instrument','as_of','label','evidence_sha256','citations'}
+    optional_keys=set()
     if live:
         expected_keys.add('assessment')
+        optional_keys.add('ai_stance')
         assessment=output.get('assessment') if isinstance(output,dict) else None
         if not isinstance(assessment,str) or not 1<=len(assessment.strip())<=1500:
+            raise ValueError('JOINT_LABEL_INVALID')
+        if isinstance(output,dict) and 'ai_stance' in output and output['ai_stance'] not in ('bullish','bearish','neutral'):
             raise ValueError('JOINT_LABEL_INVALID')
     last=evidence['bars'][-1]
     label='up_session' if last['close']>last['open'] else 'down_session' if last['close']<last['open'] else 'flat_session'
     citation=dict(snapshot_version=evidence['snapshot_version'],instrument=evidence['instrument'],date=evidence['as_of'],fields=['open','close'],evidence_sha256=digest(evidence))
-    if (not isinstance(output,dict) or set(output)!=expected_keys or output.get('schema_version')!=1
+    if (not isinstance(output,dict) or not expected_keys.issubset(set(output)) or not set(output).issubset(expected_keys|optional_keys)
+        or output.get('schema_version')!=1
         or output.get('instrument')!=evidence['instrument'] or output.get('as_of')!=evidence['as_of']
         or output.get('label')!=label or output.get('evidence_sha256')!=digest(evidence) or output.get('citations')!=[citation]):
         raise ValueError('JOINT_LABEL_INVALID')
+    is_synth = str(evidence['instrument']).startswith('SYNTH_')
     if live:
         if result.get('mode')!=live_budget.LIVE_MODE:
             raise ValueError('JOINT_ENGINE_CONTRACT_FAILED')
         return dict(kind='joint_evaluation',schema_version=1,evaluation=output,engine_result=result,
-                    origin=live_budget.MODEL,synthetic=True,external_calls=1,
+                    origin=live_budget.MODEL,synthetic=is_synth,external_calls=1,
                     estimated_peak_amount=result['estimated_peak_amount'])
     return dict(kind='joint_evaluation',schema_version=1,evaluation=output,engine_result=result,
-                origin='offline_contract_fixture',synthetic=True,external_calls=0,actual_amount='0')
+                origin='offline_contract_fixture',synthetic=is_synth,external_calls=0,actual_amount='0')
 
 
 def reconcile(db,batch_size=100):
@@ -278,7 +299,16 @@ def aggregate(db,parent):
                 label=valid['evaluation']['label']
                 weight=Decimal(map_config['quant_weight'])
                 score=weight*Decimal(str(candidate['quant_score']))+(1-weight)*Decimal(map_config[label])
-                item.update(ai_status='evaluated',reason=None,label=label,joint_score=float(score.quantize(Decimal('0.000001'),rounding=ROUND_HALF_UP)),citations=valid['evaluation']['citations'])
+                q_stance=candidate.get('quant_stance') or ('bullish' if candidate['quant_score']>=60.0 else 'bearish' if candidate['quant_score']<=40.0 else 'neutral')
+                a_stance=(valid['evaluation'].get('ai_stance') if live else None) or {'up_session':'bullish','down_session':'bearish','flat_session':'neutral'}[label]
+                if (q_stance=='bullish' and a_stance=='bearish') or (q_stance=='bearish' and a_stance=='bullish'):
+                    divergence='divergent'
+                elif q_stance==a_stance:
+                    divergence='aligned'
+                else:
+                    divergence='partial'
+                item.update(ai_status='evaluated',reason=None,label=label,quant_stance=q_stance,ai_stance=a_stance,divergence=divergence,
+                            joint_score=float(score.quantize(Decimal('0.000001'),rounding=ROUND_HALF_UP)),citations=valid['evaluation']['citations'])
                 if live:
                     item['assessment']=valid['evaluation']['assessment']
             else: item.update(ai_status='unassessed',reason=child.error_code or ('CANCELLED' if child.status=='cancelled' else 'JOINT_CHILD_FAILED'))
@@ -286,19 +316,27 @@ def aggregate(db,parent):
     ordered=sorted([c for c in result if c['ai_status']=='evaluated'],key=lambda c:(-c['joint_score'],c['quant_rank'],c['instrument']))
     for rank,c in enumerate(ordered,1): c['joint_rank']=rank
     success=len(ordered)
-    return dict(kind='joint_screen_report',schema_version=1,parent_task_id=str(parent),synthetic=True,mode=mode,external_calls=external_calls,
+    fusion_summary=dict(
+        aligned=sum(1 for c in ordered if c.get('divergence')=='aligned'),
+        divergent=sum(1 for c in ordered if c.get('divergence')=='divergent'),
+        partial=sum(1 for c in ordered if c.get('divergence')=='partial'),
+    )
+    is_synth=all(str(c['instrument']).startswith('SYNTH_') for c in result)
+    base_restrictions=(['SYNTHETIC_ONLY'] if is_synth else ['POINT_IN_TIME_BOUNDED'])
+    return dict(kind='joint_screen_report',schema_version=1,parent_task_id=str(parent),synthetic=is_synth,mode=mode,external_calls=external_calls,
                 as_of=frozen_row.inputs['request']['as_of'],prediction_id=frozen_row.inputs['request']['prediction_id'],
                 input_sha256=frozen_row.sha256,mapping=frozen_row.inputs['mapping'],model=frozen_row.inputs['model'],engine=frozen_row.inputs['engine'],
                 candidates=result,joint_order=[c['instrument'] for c in ordered],
                 counts=dict(total=len(result),selected=expected,evaluated=success,unassessed=expected-success,not_selected=len(result)-expected),
+                fusion_summary=fusion_summary,
                 completion='complete' if success==expected else 'partial' if success else 'unassessed',
                 child_results=[dict(task_id=str(c.task_id),status=c.status,result_sha256=c.result_sha256) for c in children],
                 **{('provider_usage' if live else 'fixture_usage'):[dict(task_id=str(c.task_id),usage=c.payload['engine_result'].get('usage') if c.status=='succeeded' else None,
                                     node_version=c.payload['engine_result'].get('node_version') if c.status=='succeeded' else None) for c in children]},
                 price_version=frozen_row.inputs['price_version'],estimated_amount=frozen_row.inputs['estimated_amount'],
                 actual_amount=None if live else '0',currency='CNY',
-                restrictions=['SYNTHETIC_ONLY']+([] if live else ['OFFLINE_CONTRACT_LABELS_NOT_LIVE_AI'])+
-                             ['NOT_INVESTMENT_ADVICE','STRICT_UNAVAILABLE'])
+                restrictions=base_restrictions+([] if live else ['OFFLINE_CONTRACT_LABELS_NOT_LIVE_AI'])+
+                             ['NOT_INVESTMENT_ADVICE']+(['STRICT_UNAVAILABLE'] if is_synth else []))
 
 
 def read(db,space,user,parent,verify=True):

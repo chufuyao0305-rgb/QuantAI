@@ -1,0 +1,225 @@
+"""Portfolio risk analytics: volatility, VaR/CVaR, concentration (HHI), risk contributions, correlation matrix."""
+from collections import defaultdict
+import math
+
+import paper
+import pit_backtest
+import portfolios
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    n = min(len(xs), len(ys))
+    if n < 2:
+        return None
+    mx = sum(xs[:n]) / n
+    my = sum(ys[:n]) / n
+    num = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+    dx = math.sqrt(sum((xs[i] - mx) ** 2 for i in range(n)))
+    dy = math.sqrt(sum((ys[i] - my) ** 2 for i in range(n)))
+    if dx <= 1e-12 or dy <= 1e-12:
+        return None
+    return max(-1.0, min(1.0, num / (dx * dy)))
+
+
+def _cov(xs: list[float], ys: list[float]) -> float:
+    n = min(len(xs), len(ys))
+    if n < 2:
+        return 0.0
+    mx = sum(xs[:n]) / n
+    my = sum(ys[:n]) / n
+    return sum((xs[i] - mx) * (ys[i] - my) for i in range(n)) / (n - 1)
+
+
+def _load_price_history(db, space, account: dict) -> tuple[dict[str, dict[str, float]], str]:
+    """Load daily close price series by symbol for the portfolio's bound paper account."""
+    prices: dict[str, dict[str, float]] = defaultdict(dict)
+    pit_id = account.get("pit_dataset_id")
+    if pit_id:
+        dataset = pit_backtest.load(db, space, pit_id)
+        rows, price_basis = pit_backtest.prepare_bars(dataset)
+        for r in rows:
+            if float(r.get("close", 0.0)) > 0:
+                prices[r["instrument_id"]][str(r["date"])[:10]] = float(r["close"])
+        return dict(prices), price_basis
+
+    # Synthetic paper account: reconstruct full deterministic synthetic bar history.
+    snap = paper.snapshot()
+    for b in snap["bars"]:
+        if float(b.get("close", 0.0)) > 0:
+            prices[b["instrument_id"]][str(b["date"])[:10]] = float(b["close"])
+    return dict(prices), "synthetic"
+
+
+def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, float]) -> dict:
+    """Compute portfolio volatility, VaR/CVaR, HHI, diversification, risk contributions, correlation matrix."""
+    active_syms = sorted(s for s, w in weights.items() if w > 1e-9 and s in prices)
+    if not active_syms:
+        return dict(
+            sessions=0,
+            symbols=[],
+            metrics=dict(
+                annual_return=None, annual_volatility=None, sharpe=None, max_drawdown=None,
+                var_95_1d=None, cvar_95_1d=None, var_99_1d=None,
+                hhi=0.0, effective_n=0.0, max_weight=0.0, invested_weight=0.0, diversification_ratio=None,
+            ),
+            risk_contributions=[],
+            correlation_matrix=[],
+        )
+
+    # Align common dates across active symbols (or union with forward-fill if slight suspension gaps exist).
+    all_dates = sorted({d for s in active_syms for d in prices[s].keys()})
+    aligned_closes: dict[str, list[float]] = {s: [] for s in active_syms}
+    valid_dates: list[str] = []
+    last_seen: dict[str, float] = {}
+    for dt in all_dates:
+        for s in active_syms:
+            if dt in prices[s]:
+                last_seen[s] = prices[s][dt]
+        if all(s in last_seen for s in active_syms):
+            valid_dates.append(dt)
+            for s in active_syms:
+                aligned_closes[s].append(last_seen[s])
+
+    sym_returns: dict[str, list[float]] = {s: [] for s in active_syms}
+    for s in active_syms:
+        cs = aligned_closes[s]
+        for i in range(1, len(cs)):
+            sym_returns[s].append(cs[i] / cs[i - 1] - 1.0 if cs[i - 1] > 0 else 0.0)
+
+    n_ret = len(valid_dates) - 1
+    w_vec = [float(weights[s]) for s in active_syms]
+    invested = sum(w_vec)
+    # Normalize weights for concentration metrics if invested > 0
+    norm_w = [w / invested for w in w_vec] if invested > 1e-12 else [0.0 for _ in w_vec]
+    hhi = sum(w * w for w in norm_w)
+    effective_n = (1.0 / hhi) if hhi > 1e-12 else 0.0
+    max_weight = max(w_vec) if w_vec else 0.0
+
+    port_rets = [
+        sum(w_vec[j] * sym_returns[active_syms[j]][i] for j in range(len(active_syms)))
+        for i in range(n_ret)
+    ]
+
+    ann_ret = ann_vol = sharpe = max_dd = var95 = cvar95 = var99 = div_ratio = None
+    if n_ret >= 2:
+        mean_r = sum(port_rets) / n_ret
+        var_r = sum((r - mean_r) ** 2 for r in port_rets) / (n_ret - 1)
+        daily_vol = math.sqrt(max(0.0, var_r))
+        ann_vol = daily_vol * math.sqrt(252.0)
+
+        # Equity curve & max drawdown
+        eq = 1.0
+        peak = 1.0
+        dd_min = 0.0
+        for r in port_rets:
+            eq *= (1.0 + r)
+            if eq > peak:
+                peak = eq
+            dd = (eq - peak) / peak if peak > 0 else 0.0
+            if dd < dd_min:
+                dd_min = dd
+        max_dd = dd_min
+        ann_ret = (eq ** (252.0 / n_ret) - 1.0) if eq > 0 else -1.0
+        sharpe = (mean_r / daily_vol * math.sqrt(252.0)) if daily_vol > 1e-12 else None
+
+        sorted_rets = sorted(port_rets)
+        idx95 = max(0, min(n_ret - 1, int(math.floor(0.05 * n_ret))))
+        idx99 = max(0, min(n_ret - 1, int(math.floor(0.01 * n_ret))))
+        var95 = -sorted_rets[idx95]
+        var99 = -sorted_rets[idx99]
+        tail95 = sorted_rets[: idx95 + 1]
+        cvar95 = -(sum(tail95) / len(tail95)) if tail95 else var95
+
+    # Covariance matrix, correlation matrix, and marginal/component risk contributions
+    k = len(active_syms)
+    cov_mat = [[_cov(sym_returns[active_syms[i]], sym_returns[active_syms[j]]) for j in range(k)] for i in range(k)]
+    port_var = sum(w_vec[i] * cov_mat[i][j] * w_vec[j] for i in range(k) for j in range(k))
+    port_vol_daily = math.sqrt(max(0.0, port_var))
+
+    indiv_vols = [math.sqrt(max(0.0, cov_mat[i][i])) for i in range(k)]
+    weighted_indiv_vol = sum(w_vec[i] * indiv_vols[i] for i in range(k))
+    if port_vol_daily > 1e-12 and weighted_indiv_vol > 0:
+        div_ratio = weighted_indiv_vol / port_vol_daily
+
+    risk_contribs = []
+    for i, sym in enumerate(active_syms):
+        marg = sum(cov_mat[i][j] * w_vec[j] for j in range(k)) / port_vol_daily if port_vol_daily > 1e-12 else 0.0
+        comp = w_vec[i] * marg
+        pct = (comp / port_vol_daily) if port_vol_daily > 1e-12 else 0.0
+        risk_contribs.append(dict(
+            instrument=sym,
+            weight=round(w_vec[i], 6),
+            annual_volatility=round(indiv_vols[i] * math.sqrt(252.0), 6) if n_ret >= 2 else None,
+            risk_contribution_pct=round(pct, 6),
+        ))
+
+    corr_matrix = []
+    for i, sym_i in enumerate(active_syms):
+        row_vals = {}
+        for j, sym_j in enumerate(active_syms):
+            if i == j:
+                row_vals[sym_j] = 1.0
+            else:
+                c = _pearson(sym_returns[sym_i], sym_returns[sym_j])
+                row_vals[sym_j] = round(c, 4) if c is not None else None
+        corr_matrix.append(dict(instrument=sym_i, correlations=row_vals))
+
+    return dict(
+        sessions=len(valid_dates),
+        symbols=active_syms,
+        metrics=dict(
+            annual_return=round(ann_ret, 6) if ann_ret is not None else None,
+            annual_volatility=round(ann_vol, 6) if ann_vol is not None else None,
+            sharpe=round(sharpe, 4) if sharpe is not None else None,
+            max_drawdown=round(max_dd, 6) if max_dd is not None else None,
+            var_95_1d=round(var95, 6) if var95 is not None else None,
+            cvar_95_1d=round(cvar95, 6) if cvar95 is not None else None,
+            var_99_1d=round(var99, 6) if var99 is not None else None,
+            hhi=round(hhi, 6),
+            effective_n=round(effective_n, 2),
+            max_weight=round(max_weight, 6),
+            invested_weight=round(invested, 6),
+            diversification_ratio=round(div_ratio, 4) if div_ratio is not None else None,
+        ),
+        risk_contributions=risk_contribs,
+        correlation_matrix=corr_matrix,
+    )
+
+
+def analyze_portfolio(db, space, user, portfolio_id) -> dict:
+    """Compute risk analytics for a workspace portfolio using its target weights or current holdings."""
+    info = portfolios.describe(db, space, user, portfolio_id)
+    account = paper.read(db, space, user, info["account_id"])
+    prices, price_basis = _load_price_history(db, space, account)
+
+    weight_source = "equal"
+    weights: dict[str, float] = {}
+    if info.get("latest_target_id"):
+        latest_target = portfolios.target(db, space, user, info["latest_target_id"])
+        weight_source = "target"
+        weights = {k: float(v) for k, v in latest_target["config"]["weights"].items() if float(v) > 0}
+    else:
+        equity = float(account.get("equity") or 0.0)
+        if equity > 0:
+            held = {
+                p["instrument"]: float(p["market_value"]) / equity
+                for p in account.get("positions", [])
+                if float(p.get("market_value") or 0.0) > 0
+            }
+            if held:
+                weight_source = "holdings"
+                weights = held
+    if not weights and prices:
+        syms = sorted(prices.keys())
+        weights = {s: 1.0 / len(syms) for s in syms}
+
+    analysis = analyze_weights(prices, weights)
+    return dict(
+        portfolio_id=info["id"],
+        portfolio_name=info["name"],
+        account_id=account["id"],
+        synthetic=bool(account.get("synthetic", True)),
+        price_basis=price_basis,
+        weight_source=weight_source,
+        **analysis,
+    )

@@ -1,0 +1,27 @@
+# QuantAI 产品综合评估 — 执行进度记录
+
+> **最后更新**：阶段 8 全部完成（全套 17 份正式评估文档 + 索引与进度文档均已交付）
+> **合规确认**：全程严格只读分析，未修改任何 `platform` 业务代码、迁移、配置或 `references/` 文件，未启动服务，未调用外部付费 API。
+
+---
+
+## 八阶段执行进度总览
+
+| 阶段 | 阶段主题 | 状态 | 核心产出文档 |
+| :---: | --- | :---: | --- |
+| **阶段 1** | 项目结构、技术架构全景与初步功能清查 | ✅ 已完成 | `01-CURRENT-ARCHITECTURE.md`、`02-FUNCTIONAL-INVENTORY.md`、`README.md` |
+| **阶段 2** | 金融数据中心深度评估 & 金融正确性第一部分 | ✅ 已完成 | `03-DATA-CENTER-ASSESSMENT.md`、`10-FINANCIAL-CORRECTNESS.md`（第一部分） |
+| **阶段 3** | AI 投研中心专项评估 & TradingAgents 集成深度核查 | ✅ 已完成 | `04-AI-RESEARCH-ASSESSMENT.md` |
+| **阶段 4** | 量化研究中心、策略与回测专项评估 & 金融正确性第二部分 | ✅ 已完成 | `05-QUANT-RESEARCH-ASSESSMENT.md`、`06-STRATEGY-BACKTEST-ASSESSMENT.md`、`10-FINANCIAL-CORRECTNESS.md`（全篇完成） |
+| **阶段 5** | AI + 量化融合专项评估 & 五大核心业务闭环核查 | ✅ 已完成 | `07-AI-QUANT-INTEGRATION.md`、`08-BUSINESS-WORKFLOW-ASSESSMENT.md` |
+| **阶段 6** | 前端页面交互完整性与平台工程基础评估 | ✅ 已完成 | `11-UI-UX-ASSESSMENT.md` |
+| **阶段 7** | 9 个本地参考项目定向对标 & 开源复用与许可证红线评估 | ✅ 已完成 | `09-OPEN-SOURCE-BENCHMARK.md`、`13-REUSE-AND-INTEGRATION.md` |
+| **阶段 8** | 功能清单校准、问题清单、量化评分卡、路线图、最终结论与摘要 | ✅ 已完成 | `02-FUNCTIONAL-INVENTORY.md`（校准）、`12-GAP-AND-RISK-LIST.md`、`14-MATURITY-SCORECARD.md`、`15-IMPROVEMENT-ROADMAP.md`、`16-FINAL-CONCLUSION.md`、`00-EXECUTIVE-SUMMARY.md` |
+
+---
+
+## 评估核心结论速记
+
+- **综合成熟度评分**：**34.3 / 100（L2）**（10 维度严格按任务书权重加权计算；最高：技术架构与平台工程 72.0，最低：AI + 量化融合 7.0）。
+- **已登记去重问题总数**：**27 项**（P0 阻断 6 项、P1 核心缺口 11 项、P2 重要完善 6 项、P3 长期演进 4 项）。
+- **关键合规红线识别**：核实 `tick-stock-panel` 下 `packages/tivelo-*` 为 `PolyForm-Noncommercial-1.0.0`、`Tivelo Pro` 为闭源商业扩展；核实 `TradingAgents-CN` 的 `app/`/`frontend/`/`core/` 为专有禁商用；均已在复用策略中明确划定红线。

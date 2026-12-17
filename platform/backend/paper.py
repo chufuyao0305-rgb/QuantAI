@@ -1,5 +1,10 @@
-"""Local synthetic paper execution. Decimal money, account serialization, no broker."""
+"""Local paper execution supporting both synthetic fixtures and PIT A-share datasets.
+
+Decimal money, FIFO T+1 lots, board-specific limit blocking, historical stamp duty,
+account serialization, cryptographic ledger audit, no live broker.
+"""
 from decimal import Decimal,ROUND_HALF_UP,ROUND_CEILING
+import re
 from typing import Literal
 from uuid import UUID,uuid4
 from collections import defaultdict
@@ -7,6 +12,8 @@ from pydantic import BaseModel,Field,field_validator
 from sqlalchemy import text
 from strategy_versions import digest,encoded
 from synthetic_universe import ohlcv
+import cn_market_rules
+import pit_backtest
 import tasks
 
 D=Decimal
@@ -14,10 +21,82 @@ OPEN=('open','partial')
 VERSION='synthetic-limit-next-session-v1'
 LIMITATIONS=['SYNTHETIC_ONLY','VIRTUAL_MONEY','NOT_EXCHANGE_CALENDAR','DAILY_TOUCH_ASSUMPTION',
              'NO_REAL_BROKER','NO_CORPORATE_ACTIONS_TAX_SLIPPAGE','NOT_STRICT','NO_LIVE_MODEL']
+REAL_PIT_LIMITATIONS=['VIRTUAL_MONEY','POINT_IN_TIME_REPLAY','NO_REAL_BROKER',
+                      'DAILY_TOUCH_ASSUMPTION','NOT_INVESTMENT_ADVICE']
+INSTRUMENT_PATTERN=re.compile(r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$')
 
 
 def money(value): return D(str(value)).quantize(D('.000001'),rounding=ROUND_HALF_UP)
 def amount(value): return format(money(value),'f')
+def is_pit(snapshot): return not bool(snapshot.get('synthetic',True))
+def last_session(snapshot): return len(snapshot['dates'])-1
+def snapshot_symbols(snapshot): return sorted({b['instrument_id'] for b in snapshot['bars']})
+
+
+def fill_fee(side,price,qty,day,config,snapshot):
+    commission=money(max(D(config['minimum_fee']),D(config['fee_rate'])*price*qty))
+    if is_pit(snapshot) and side=='sell':
+        stamp=money(price*qty*D(str(cn_market_rules.stamp_duty_rate(day))))
+        return money(commission+stamp)
+    return commission
+
+
+def _build_pit_snapshot(db,space,pit_dataset_id,max_sessions=None):
+    try:
+        dataset=pit_backtest.load(db,space,str(pit_dataset_id))
+    except ValueError as error:
+        code=str(error)
+        if code=='PIT_DATASET_MISSING': raise ValueError('PAPER_PIT_DATASET_MISSING')
+        raise ValueError('PAPER_PIT_DATASET_INVALID')
+    adj_bars,price_basis=pit_backtest.prepare_bars(dataset)
+    if not adj_bars: raise ValueError('PAPER_PIT_DATASET_INVALID')
+    st_flags={}
+    for v in (dataset.get('valuations') or []):
+        st_flags[(v['instrument'],str(v['date'])[:10])]=bool(v.get('is_st'))
+    all_dates=sorted({str(b['date'])[:10] for b in adj_bars})
+    if max_sessions is not None:
+        all_dates=all_dates[-max_sessions:]
+    if len(all_dates)<2: raise ValueError('PAPER_PIT_DATASET_INVALID')
+    date_set=set(all_dates)
+    by_inst=defaultdict(dict)
+    for b in adj_bars:
+        day=str(b['date'])[:10]
+        if day in date_set and float(b.get('close',0))>0:
+            by_inst[b.get('instrument_id') or b['instrument']][day]=b
+    symbols=sorted(by_inst.keys())
+    if not symbols: raise ValueError('PAPER_PIT_DATASET_INVALID')
+    bars=[]
+    for sym in symbols:
+        inst_map=by_inst[sym]
+        first_day=min(inst_map.keys())
+        prev_close=float(inst_map[first_day]['close'])
+        prev_raw_close=float(inst_map[first_day].get('raw_close',prev_close))
+        seen_first=False
+        for day in all_dates:
+            raw_bar=inst_map.get(day)
+            if raw_bar is not None:
+                c=round(float(raw_bar['close']),4)
+                o=round(float(raw_bar['open']),4)
+                h=round(float(raw_bar['high']),4)
+                l=round(float(raw_bar['low']),4)
+                raw_open=float(raw_bar.get('raw_open',o))
+                raw_close=float(raw_bar.get('raw_close',c))
+                vol=max(100,int(raw_bar.get('volume') or raw_bar.get('volume_shares') or 0))
+                if seen_first:
+                    ratio=cn_market_rules.price_limit_ratio(sym,day,is_st=st_flags.get((sym,day),False))
+                    buy_blk=cn_market_rules.limit_block_reason('buy',raw_open,prev_raw_close,ratio) is not None
+                    sell_blk=cn_market_rules.limit_block_reason('sell',raw_open,prev_raw_close,ratio) is not None
+                else:
+                    buy_blk=False;sell_blk=False;seen_first=True
+                bars.append(dict(instrument_id=sym,date=day,open=o,high=h,low=l,close=c,volume=vol,
+                                 suspended=False,buy_blocked=buy_blk,sell_blocked=sell_blk))
+                prev_close=c;prev_raw_close=raw_close
+            else:
+                p=round(prev_close,4)
+                bars.append(dict(instrument_id=sym,date=day,open=p,high=p,low=p,close=p,volume=0,
+                                 suspended=True,buy_blocked=True,sell_blocked=True))
+    return dict(version='paper-pit-cn-v1',synthetic=False,pit_dataset_id=str(pit_dataset_id),
+                price_basis=price_basis,dates=all_dates,bars=bars,limitations=REAL_PIT_LIMITATIONS)
 
 
 class Rule(BaseModel,extra='forbid'):
@@ -38,19 +117,27 @@ class Account(BaseModel,extra='forbid'):
     rule_id:UUID
     initial_cash:Decimal=Field(default=D('100000'),ge=1000,le=10000000,decimal_places=6,allow_inf_nan=False)
     seed:int=Field(default=0,ge=0,le=100000,strict=True)
+    pit_dataset_id:UUID|None=None
+    max_sessions:int|None=Field(default=None,ge=2,le=500,strict=True)
     _name=field_validator('name')(Rule.clean.__func__)
 
 
 class Order(BaseModel,extra='forbid'):
-    instrument:Literal['SYNTH_0','SYNTH_1','SYNTH_2','SYNTH_3']
+    instrument:str=Field(min_length=1,max_length=32)
     side:Literal['buy','sell']
     quantity:int=Field(ge=100,le=100000,strict=True,multiple_of=100)
     limit_price:Decimal=Field(gt=0,le=10000,decimal_places=4,allow_inf_nan=False)
     tif:Literal['DAY','GTC']='GTC'
 
+    @field_validator('instrument')
+    @classmethod
+    def valid_instrument(cls,v):
+        if not INSTRUMENT_PATTERN.fullmatch(v): raise ValueError('unsupported instrument')
+        return v
+
 
 class Step(BaseModel,extra='forbid'):
-    expected_session:int=Field(ge=0,le=47,strict=True)
+    expected_session:int=Field(ge=0,le=5000,strict=True)
 
 
 def create_rule(db,space,user,body):
@@ -101,13 +188,16 @@ def create_account(db,space,user,key,body):
         return read(db,space,user,old.id),False
     if db.scalar(text('SELECT count(*) FROM paper_accounts WHERE workspace_id=:s AND owner_id=:u'),dict(s=space,u=user))>=20: raise ValueError('PAPER_ACCOUNT_LIMIT')
     selected=rule(db,space,body.rule_id)
-    bars=ohlcv(body.seed);dates=sorted({b['date'] for b in bars})
-    for b in bars:
-        index=dates.index(b['date'])
-        b.update(suspended=b['instrument_id']=='SYNTH_1' and index==2,
-                 buy_blocked=b['instrument_id']=='SYNTH_2' and index==3,
-                 sell_blocked=b['instrument_id']=='SYNTH_3' and index==4)
-    snapshot=dict(version='paper-synthetic-v1',seed=body.seed,dates=dates,bars=bars,limitations=LIMITATIONS)
+    if body.pit_dataset_id is not None:
+        snapshot=_build_pit_snapshot(db,space,body.pit_dataset_id,body.max_sessions)
+    else:
+        bars=ohlcv(body.seed);dates=sorted({b['date'] for b in bars})
+        for b in bars:
+            index=dates.index(b['date'])
+            b.update(suspended=b['instrument_id']=='SYNTH_1' and index==2,
+                     buy_blocked=b['instrument_id']=='SYNTH_2' and index==3,
+                     sell_blocked=b['instrument_id']=='SYNTH_3' and index==4)
+        snapshot=dict(version='paper-synthetic-v1',seed=body.seed,dates=dates,bars=bars,limitations=LIMITATIONS)
     identifier=db.scalar(text('INSERT INTO paper_accounts(workspace_id,owner_id,name,rule_id,rule_sha256,snapshot,snapshot_sha256,initial_cash,cash,idempotency_key,input_hash) VALUES (:s,:u,:name,:rule,:rh,CAST(:snap AS jsonb),:sh,:cash,:cash,:key,:h) RETURNING id'),dict(s=space,u=user,name=body.name,rule=body.rule_id,rh=selected['sha256'],snap=encoded(snapshot),sh=digest(snapshot),cash=body.initial_cash,key=key,h=fingerprint))
     a=get(db,space,user,identifier)
     ledger(db,a,'deposit',0,cash=body.initial_cash)
@@ -166,7 +256,7 @@ def audit_book(db,a):
         if used[(p['session'],p['instrument'])]>int(D(bar['volume'])*D(config['participation'])//100)*100: raise ValueError('PAPER_FILL_INTEGRITY')
         sign=1 if p['side']=='buy' else -1
         expected_cash=money(-sign*D(p['price'])*p['quantity']-D(p['fee']))
-        expected_fee=money(max(D(config['minimum_fee']),D(config['fee_rate'])*D(p['price'])*p['quantity']))
+        expected_fee=fill_fee(p['side'],D(p['price']),p['quantity'],p['date'],config,a.snapshot)
         if (D(entry['cash_delta'])!=expected_cash or entry['quantity_delta']!=sign*p['quantity'] or D(p['fee'])!=expected_fee
             or p['snapshot_sha256']!=a.snapshot_sha256 or p['rule_sha256']!=a.rule_sha256): raise ValueError('PAPER_FILL_INTEGRITY')
         fill_qty[str(f.order_id)]+=p['quantity']
@@ -228,7 +318,8 @@ def submit_order(db,space,user,identifier,key,body):
         if old.input_hash!=fingerprint: raise ValueError('IDEMPOTENCY_CONFLICT')
         return str(old.id),False
     if pending(db,a.id): raise ValueError('PAPER_STEP_PENDING')
-    if a.session>=47: raise ValueError('PAPER_END_OF_DATA')
+    if a.session>=last_session(a.snapshot): raise ValueError('PAPER_END_OF_DATA')
+    if body.instrument not in set(snapshot_symbols(a.snapshot)): raise ValueError('PAPER_UNSUPPORTED_INSTRUMENT')
     if len(book['orders'])>=200 or sum(o.status in OPEN for o in book['orders'])>=50: raise ValueError('PAPER_ORDER_LIMIT')
     reserve=reserve_for(body.quantity,body.limit_price,book['config']) if body.side=='buy' else D(0)
     if reserve>a.cash-book['reserved']: raise ValueError('PAPER_INSUFFICIENT_CASH')
@@ -264,7 +355,7 @@ def submit_step(db,space,user,identifier,key,body):
         return str(old.id),False
     if pending(db,a.id): raise ValueError('PAPER_STEP_PENDING')
     if a.session!=body.expected_session: raise ValueError('PAPER_SESSION_CONFLICT')
-    if a.session>=47: raise ValueError('PAPER_END_OF_DATA')
+    if a.session>=last_session(a.snapshot): raise ValueError('PAPER_END_OF_DATA')
     identifier=db.scalar(text("INSERT INTO tasks(workspace_id,owner_id,operation,idempotency_key,input_hash) VALUES (:s,:u,'paper_step',:key,:h) RETURNING id"),dict(s=space,u=user,key=key,h=fingerprint))
     db.execute(text('INSERT INTO paper_steps VALUES (:task,:account,:session,:hash)'),dict(task=identifier,account=a.id,session=a.session,hash=fingerprint))
     tasks.enqueue(db,identifier,1)
@@ -291,7 +382,7 @@ def execute_step(db,task):
         if o.status not in OPEN: continue
         price=execution_price(o,bars[o.instrument]);qty=min(o.quantity-o.filled,capacity[o.instrument]) if price is not None else 0
         if qty:
-            fee=money(max(D(config['minimum_fee']),D(qty)*price*D(config['fee_rate'])))
+            fee=fill_fee(o.side,price,qty,day,config,a.snapshot)
             delta=money(-qty*price-fee if o.side=='buy' else qty*price-fee)
             remaining=o.quantity-o.filled-qty
             new_reserve=reserve_for(remaining,o.limit_price,config) if o.side=='buy' else D(0)
@@ -313,7 +404,7 @@ def execute_step(db,task):
             ledger(db,a,'fill',index,cash=delta,reserve=new_reserve-o.reserved_cash,qty=qty if o.side=='buy' else -qty,
                    sell_reserve=-qty if o.side=='sell' else 0,instrument=o.instrument,order_id=o.id,fill_id=fill)
             capacity[o.instrument]-=qty;cash+=delta;filled.append(payload)
-        if o.tif=='DAY' or index==47:
+        if o.tif=='DAY' or index==last_session(a.snapshot):
             current=db.execute(text('SELECT * FROM paper_orders WHERE id=:id'),dict(id=o.id)).one()
             if current.status in OPEN:
                 # DAY release belongs to the matching session, before its close.
@@ -323,8 +414,9 @@ def execute_step(db,task):
     ledger(db,a,'session_close',index)
     current=get(db,a.workspace_id,a.owner_id,a.id)
     check=audit_book(db,current)
-    return dict(kind='paper_session',synthetic=True,virtual_money=True,account_id=str(a.id),session=index,as_of=day,fills=filled,
-                cash=amount(cash),reserved_cash=amount(check['reserved']),ledger_sha256=check['head'],snapshot_sha256=a.snapshot_sha256,rule_sha256=a.rule_sha256,limitations=LIMITATIONS)
+    return dict(kind='paper_session',synthetic=not is_pit(a.snapshot),virtual_money=True,account_id=str(a.id),session=index,as_of=day,fills=filled,
+                cash=amount(cash),reserved_cash=amount(check['reserved']),ledger_sha256=check['head'],snapshot_sha256=a.snapshot_sha256,rule_sha256=a.rule_sha256,
+                limitations=a.snapshot.get('limitations',LIMITATIONS))
 
 
 def read(db,space,user,identifier):
@@ -338,10 +430,15 @@ def read(db,space,user,identifier):
                     market_value=amount(book['held'][s]*marks[s])) for s in sorted(marks)]
     serialized=[dict(id=str(o.id),client_order_id=str(o.client_order_id),sequence=o.sequence,instrument=o.instrument,side=o.side,quantity=o.quantity,filled=o.filled,
                      limit_price=amount(o.limit_price),tif=o.tif,status=o.status,reserved_cash=amount(o.reserved_cash),submitted_session=o.submitted_session) for o in book['orders'][-50:]][::-1]
-    return dict(id=str(a.id),name=a.name,synthetic=True,virtual_money=True,currency='CNY',session=a.session,as_of=day,initial_cash=amount(a.initial_cash),cash=amount(a.cash),
+    out=dict(id=str(a.id),name=a.name,synthetic=not is_pit(a.snapshot),virtual_money=True,currency='CNY',session=a.session,as_of=day,initial_cash=amount(a.initial_cash),cash=amount(a.cash),
                 reserved_cash=amount(book['reserved']),available_cash=amount(a.cash-book['reserved']),equity=amount(a.cash+sum(book['held'][s]*marks[s] for s in marks)),
                 positions=positions,orders=serialized,total_orders=len(book['orders']),bars=visible,rule=rule(db,space,a.rule_id),snapshot_sha256=a.snapshot_sha256,
-                ledger_sha256=book['head'],pending_task_id=str(pending(db,a.id)) if pending(db,a.id) else None,can_advance=a.session<47,limitations=LIMITATIONS)
+                ledger_sha256=book['head'],pending_task_id=str(pending(db,a.id)) if pending(db,a.id) else None,can_advance=a.session<last_session(a.snapshot),
+                limitations=a.snapshot.get('limitations',LIMITATIONS))
+    if is_pit(a.snapshot):
+        out['pit_dataset_id']=a.snapshot.get('pit_dataset_id')
+        out['price_basis']=a.snapshot.get('price_basis')
+    return out
 
 
 def history(db,space,user,identifier,before=None,limit=50):

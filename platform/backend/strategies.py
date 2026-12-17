@@ -30,7 +30,7 @@ def valuation_params(value):
 class Strategy(BaseModel, extra='forbid'):
     source_report_id: UUID | None = None
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal['close_momentum', 'prediction_topk_dropout', 'valuation_value'] = 'close_momentum'
+    kind: Literal['close_momentum', 'prediction_topk_dropout', 'valuation_value', 'dsl_rules'] = 'close_momentum'
     prediction_id: UUID | None = None
     params: dict = Field(default_factory=lambda: {'window': 1})
 
@@ -45,6 +45,9 @@ class Strategy(BaseModel, extra='forbid'):
     @field_validator('params')
     @classmethod
     def clean_params(cls, value):
+        if 'entry_rules' in value:
+            import strategy_dsl
+            return strategy_dsl.validate_params(value)
         if 'topk' in value or 'n_drop' in value:
             from strategy_versions import Version
             Version(params=value)
@@ -73,6 +76,20 @@ class Strategy(BaseModel, extra='forbid'):
             if 'params' not in self.model_fields_set:
                 self.params = dict(field='pe_ttm', top_n=1, hold_days=5)
             self.params = valuation_params(self.params)
+        elif self.kind == 'dsl_rules':
+            if self.prediction_id is not None:
+                raise ValueError('dsl_rules strategies do not bind prediction_id')
+            import strategy_dsl
+            if 'params' not in self.model_fields_set:
+                self.params = strategy_dsl.validate_params(dict(
+                    entry_rules=[dict(indicator='return_5', op='gt', value=0.0)],
+                    rank_by='return_5',
+                    rank_order='desc',
+                    top_n=3,
+                    hold_days=5,
+                ))
+            else:
+                self.params = strategy_dsl.validate_params(self.params)
         elif self.prediction_id is not None or set(self.params) != {'window'}:
             raise ValueError('invalid rule parameters')
         return self

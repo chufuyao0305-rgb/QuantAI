@@ -75,6 +75,26 @@ def test_shared_cap_still_rejects_excess(client):
         live_model_budget.release(db, task)
 
 
+def test_shared_cap_multiplies_by_candidate_count_and_releases_on_run_live_error(client, monkeypatch):
+    import worker
+    import engines.tradingagents as ta
+
+    sign_in(client)
+    with engine.begin() as db:
+        # 10 candidates * ~2.10 CNY > 20 CNY cap
+        with pytest.raises(ValueError, match='LIVE_MODEL_BUDGET_EXCEEDED'):
+            live_model_budget.check_available(db, 512, count=10)
+
+    monkeypatch.setenv('QUANTAI_TRADINGAGENTS_LIVE_ENABLED', '1')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'secret-test-value')
+    monkeypatch.setattr(ta, 'run', lambda *args, **kwargs: (_ for _ in ()).throw(ValueError('ENGINE_TIMEOUT')))
+    task = uuid4()
+    with pytest.raises(ValueError, match='ENGINE_TIMEOUT'):
+        worker.run_live(task, lambda: True, 512, {'kind': 'single_stock'})
+    with engine.connect() as db:
+        assert db.scalar(text('SELECT count(*) FROM live_model_calls WHERE task_id=:id'), {'id': task}) == 0
+
+
 def test_usage_filters_and_workspace_isolation(client):
     space, other = sign_in(client)
     assert client.put('/api/v1/budgets', json=dict(monthly_limit='10', concurrency=1, expected_version=0)).status_code == 200

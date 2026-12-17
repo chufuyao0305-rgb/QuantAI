@@ -250,15 +250,21 @@ def _enqueue_online(db, space, user, key, provider_code):
 
 def dispatch_due(db):
     rows = db.execute(text("""
-        SELECT s.workspace_id, s.owner_id, s.kind, s.days, s.next_run_at, s.params
+        SELECT s.workspace_id, s.owner_id, s.kind, s.days, s.next_run_at, s.params, m.role
         FROM login_summary_schedules s
         JOIN memberships m ON m.workspace_id=s.workspace_id AND m.user_id=s.owner_id
         JOIN users u ON u.id=s.owner_id
         WHERE s.enabled AND s.next_run_at<=now() AND m.active AND u.active
-              AND m.role='admin'
         ORDER BY s.next_run_at LIMIT 20 FOR UPDATE OF s SKIP LOCKED
     """)).mappings().all()
     for row in rows:
+        kind = row["kind"]
+        allowed = db.scalar(
+            text("SELECT 1 FROM role_permissions WHERE role=:role AND permission=:perm"),
+            dict(role=row["role"], perm=permission_for(kind)),
+        )
+        if not allowed:
+            continue
         params = row["params"] if isinstance(row["params"], dict) else json.loads(row["params"] or "{}")
         stamp = row["next_run_at"].isoformat()
         digest = sha256(json.dumps(params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
@@ -266,7 +272,6 @@ def dispatch_due(db):
                     f"quantai-schedule:{row['kind']}:{row['workspace_id']}:{row['owner_id']}:{row['days']}:{digest}:{stamp}")
         space, user, days = row["workspace_id"], row["owner_id"], row["days"]
         task = None
-        kind = row["kind"]
         if kind == "login_summary":
             task, _ = tasks.submit(db, space, user, key, days)
         elif kind == "fixture_import":
@@ -285,12 +290,19 @@ def dispatch_due(db):
             import pit_data
             from datetime import datetime
             from zoneinfo import ZoneInfo
-            end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
-            start = end - timedelta(days=params["lookback_days"])
-            try:
-                task, _ = pit_data.submit(db, space, user, key, params["codes"], start, end)
-            except (ValueError, OSError):
+            source_enabled = db.scalar(
+                text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),
+                dict(space=space),
+            )
+            if source_enabled is False:
                 task = None
+            else:
+                end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+                start = end - timedelta(days=params["lookback_days"])
+                try:
+                    task, _ = pit_data.submit(db, space, user, key, params["codes"], start, end)
+                except (ValueError, OSError):
+                    task = None
         elif kind == "alert_evaluate":
             task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
             last_outcome = outcome

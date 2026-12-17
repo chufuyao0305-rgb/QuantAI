@@ -1,0 +1,292 @@
+"""External alert webhook channels (WeCom, Feishu, Generic JSON) with strict SSRF protection."""
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import socket
+from typing import Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request as UrlRequest, urlopen
+
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import text
+
+UTC = timezone.utc
+LOG = logging.getLogger(__name__)
+TIMEOUT_SECONDS = 5.0
+MAX_WEBHOOKS_PER_WORKSPACE = 10
+
+
+class CreateWebhook(BaseModel, extra="forbid"):
+    name: str = Field(min_length=1, max_length=80)
+    channel: Literal["wecom", "feishu", "generic"]
+    url: str = Field(min_length=10, max_length=500)
+    secret: str | None = Field(default=None, max_length=200)
+    enabled: bool = Field(default=True, strict=True)
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, v: str) -> str:
+        s = v.strip()
+        if not s or any(ord(c) < 32 for c in s):
+            raise ValueError("invalid name")
+        return s
+
+    @field_validator("url")
+    @classmethod
+    def clean_url(cls, v: str) -> str:
+        return v.strip()
+
+
+class ToggleWebhook(BaseModel, extra="forbid"):
+    enabled: bool = Field(strict=True)
+
+
+def _allow_local() -> bool:
+    return os.environ.get("QUANTAI_ALLOW_LOCAL_WEBHOOKS") == "1"
+
+
+def _is_forbidden_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_webhook_url(url: str, *, allow_local: bool | None = None) -> str:
+    """Validate webhook URL scheme and block private/loopback SSRF targets."""
+    local_ok = _allow_local() if allow_local is None else allow_local
+    parsed = urlparse(url)
+    allowed_schemes = ("https", "http") if local_ok else ("https",)
+    if parsed.scheme not in allowed_schemes or not parsed.hostname:
+        raise ValueError("WEBHOOK_URL_INVALID")
+    if parsed.username or parsed.password:
+        raise ValueError("WEBHOOK_URL_INVALID")
+    host = parsed.hostname.lower()
+    if not local_ok:
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".local") or host.endswith(".internal"):
+            raise ValueError("WEBHOOK_SSRF_BLOCKED")
+        try:
+            if _is_forbidden_ip(host):
+                raise ValueError("WEBHOOK_SSRF_BLOCKED")
+        except ValueError as err:
+            if str(err) == "WEBHOOK_SSRF_BLOCKED":
+                raise
+            # Hostname (not IP literal): resolve DNS and verify every returned IP is public.
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            except OSError:
+                infos = []
+            for info in infos:
+                addr = info[4][0]
+                if _is_forbidden_ip(addr):
+                    raise ValueError("WEBHOOK_SSRF_BLOCKED")
+    return url
+
+
+def mask_url(url: str) -> str:
+    """Mask query string and secret token suffix while keeping host visible."""
+    parsed = urlparse(url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if parts:
+        last = parts[-1]
+        masked_last = (last[:4] + "****") if len(last) > 4 else "****"
+        path = "/" + "/".join(parts[:-1] + [masked_last])
+    else:
+        path = "/"
+    suffix = "?***" if parsed.query else ""
+    return f"{parsed.scheme}://{parsed.netloc}{path}{suffix}"
+
+
+def _serialize(row) -> dict:
+    return dict(
+        id=str(row.id),
+        name=row.name,
+        channel=row.channel,
+        url_masked=mask_url(row.url),
+        has_secret=bool(row.secret),
+        enabled=bool(row.enabled),
+        last_status=row.last_status,
+        last_error=row.last_error,
+        last_sent_at=row.last_sent_at.isoformat() if row.last_sent_at else None,
+        created_at=row.created_at.isoformat(),
+    )
+
+
+def list_webhooks(db, space) -> list[dict]:
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s ORDER BY created_at DESC, id"),
+        dict(s=space),
+    ).all()
+    return [_serialize(r) for r in rows]
+
+
+def create_webhook(db, space, user, body: CreateWebhook) -> dict:
+    validate_webhook_url(body.url)
+    count = db.scalar(text("SELECT count(*) FROM alert_webhooks WHERE workspace_id=:s"), dict(s=space))
+    if count >= MAX_WEBHOOKS_PER_WORKSPACE:
+        raise ValueError("WEBHOOK_LIMIT_EXCEEDED")
+    row = db.execute(
+        text("""
+            INSERT INTO alert_webhooks (workspace_id, created_by, name, channel, url, secret, enabled)
+            VALUES (:s, :u, :name, :channel, :url, :secret, :enabled)
+            RETURNING *
+        """),
+        dict(
+            s=space,
+            u=user,
+            name=body.name,
+            channel=body.channel,
+            url=body.url,
+            secret=(body.secret.strip() if body.secret and body.secret.strip() else None),
+            enabled=body.enabled,
+        ),
+    ).one()
+    return _serialize(row)
+
+
+def toggle_webhook(db, space, webhook_id, body: ToggleWebhook) -> dict:
+    row = db.execute(
+        text("""
+            UPDATE alert_webhooks SET enabled=:e
+            WHERE id=:id AND workspace_id=:s
+            RETURNING *
+        """),
+        dict(e=body.enabled, id=webhook_id, s=space),
+    ).first()
+    if row is None:
+        raise ValueError("WEBHOOK_MISSING")
+    return _serialize(row)
+
+
+def delete_webhook(db, space, webhook_id) -> None:
+    deleted = db.scalar(
+        text("DELETE FROM alert_webhooks WHERE id=:id AND workspace_id=:s RETURNING id"),
+        dict(id=webhook_id, s=space),
+    )
+    if deleted is None:
+        raise ValueError("WEBHOOK_MISSING")
+
+
+def format_payload(channel: str, event: dict) -> dict:
+    """Format an alert event for WeCom, Feishu, or Generic JSON webhook."""
+    title = f"[QuantAI 预警] {event.get('rule_name', 'Alert')}"
+    inst = event.get("instrument") or "ACCOUNT"
+    metric = event.get("metric", "")
+    val = event.get("value", "")
+    comp = ">=" if event.get("comparator") == "gte" else "<="
+    thresh = event.get("threshold", "")
+    observed = event.get("observed_at", "")
+    mode = "合成演示" if event.get("synthetic") else "真实 A 股"
+    lines = [
+        f"**{title}**" if channel == "wecom" else title,
+        f"标的: {inst} ({mode})",
+        f"指标: {metric} = {val} (阈值 {comp} {thresh})",
+        f"时点: {observed}",
+    ]
+    if channel == "wecom":
+        return {"msgtype": "markdown", "markdown": {"content": "\n> ".join(lines)}}
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.alert.triggered", **event}
+
+
+def _post_json(url: str, payload: dict, secret: str | None = None, *, opener=None) -> tuple[bool, str]:
+    validate_webhook_url(url)
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "QuantAI-AlertWebhook/1.0"}
+    if secret:
+        sig = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+        headers["X-QuantAI-Signature"] = f"sha256={sig}"
+    req = UrlRequest(url, data=raw, headers=headers, method="POST")
+    http_open = opener or urlopen
+    try:
+        with http_open(req, timeout=TIMEOUT_SECONDS) as resp:
+            status = getattr(resp, "status", 200)
+            return (200 <= status < 300), f"HTTP {status}"
+    except HTTPError as err:
+        return False, f"HTTP {err.code}"
+    except (URLError, TimeoutError, OSError) as err:
+        return False, str(err)[:180]
+
+
+def send_test(db, space, webhook_id, *, opener=None) -> dict:
+    row = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE id=:id AND workspace_id=:s"),
+        dict(id=webhook_id, s=space),
+    ).first()
+    if row is None:
+        raise ValueError("WEBHOOK_MISSING")
+    sample = dict(
+        alert_id="test-notification",
+        rule_name=f"测试推送 ({row.name})",
+        metric="price_close",
+        instrument="CN:SZ:000001",
+        value="12.34",
+        comparator="gte",
+        threshold="10.00",
+        observed_at=datetime.now(UTC).isoformat(),
+        synthetic=False,
+    )
+    ok, detail = _post_json(row.url, format_payload(row.channel, sample), row.secret, opener=opener)
+    updated = db.execute(
+        text("""
+            UPDATE alert_webhooks
+            SET last_status=:st, last_error=:err, last_sent_at=now()
+            WHERE id=:id
+            RETURNING *
+        """),
+        dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+    ).one()
+    return dict(ok=ok, detail=detail, webhook=_serialize(updated))
+
+
+def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
+    """Best-effort fan-out to enabled workspace webhooks; never raises into in-app delivery."""
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    p = alert["payload"]
+    v = p["rule_version"]
+    o = p["observation"]
+    event = dict(
+        alert_id=alert["id"],
+        rule_name=v["name"],
+        rule_version_id=v["id"],
+        metric=o["kind"],
+        instrument=o["instrument"],
+        value=o["value"],
+        comparator=o["comparator"],
+        threshold=o["threshold"],
+        observed_at=p["observed_at"],
+        synthetic=bool(p.get("synthetic", True)),
+    )
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(row.url, format_payload(row.channel, event), row.secret, opener=opener)
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Webhook %s dispatch failed: %s", row.id, detail)
+        db.execute(
+            text("""
+                UPDATE alert_webhooks
+                SET last_status=:st, last_error=:err, last_sent_at=now()
+                WHERE id=:id
+            """),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
+    return outcomes

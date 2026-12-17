@@ -80,7 +80,7 @@ class Import(BaseModel,extra='forbid'):
 
 class RuleConfig(BaseModel,extra='forbid'):
     kind:Literal['price_close','position_weight','cash_available','news_label']
-    instrument:Literal['SYNTH_0','SYNTH_1','SYNTH_2','SYNTH_3']|None=None
+    instrument:str|None=Field(default=None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$')
     comparator:Literal['gte','lte']='gte'
     threshold:D=Field(ge=0,le=10000000,decimal_places=6,allow_inf_nan=False)
     label:Literal['positive','negative','mixed','unassessed']|None=None
@@ -116,7 +116,7 @@ class Control(BaseModel,extra='forbid'):
 class Evaluation(BaseModel,extra='forbid'):
     account_id:UUID
     rule_version_ids:list[UUID]=Field(min_length=1,max_length=10)
-    expected_session:int=Field(ge=0,le=47,strict=True)
+    expected_session:int=Field(ge=0,le=5000,strict=True)
     expected_ledger_sha256:str=Field(pattern='^[0-9a-f]{64}$')
 
     @field_validator('rule_version_ids')
@@ -291,7 +291,9 @@ def create_rule(db,space,user,key,body):
     if old:
         if old.request_hash!=fingerprint: raise ValueError('IDEMPOTENCY_CONFLICT')
         return describe_rule(db,space,user,old.id),False
-    paper.read(db,space,user,body.account_id)
+    acc=paper.read(db,space,user,body.account_id)
+    acc_instruments={b['instrument_id'] for b in acc.get('bars',[])}
+    if body.instrument and body.instrument not in acc_instruments: raise ValueError('ALERT_INSTRUMENT_MISMATCH')
     if db.scalar(text('SELECT count(*) FROM alert_rules WHERE workspace_id=:s AND owner_id=:u'),dict(s=space,u=user))>=20: raise ValueError('ALERT_RULE_LIMIT')
     identifier=db.scalar(text('INSERT INTO alert_rules(workspace_id,owner_id,name,account_id,identity_sha256,request_hash,idempotency_key) VALUES (:s,:u,:name,:a,:h,:rh,:k) RETURNING id'),dict(s=space,u=user,name=body.name,a=body.account_id,h=digest(dict(name=body.name,account_id=str(body.account_id))),rh=fingerprint,k=key))
     cfg=RuleConfig(**{k:getattr(body,k) for k in RuleConfig.model_fields}).model_dump(mode='json')
@@ -308,6 +310,9 @@ def create_version(db,space,user,identifier,key,body):
         return version(db,space,user,old.id),False
     latest=db.scalar(text('SELECT id FROM alert_rule_versions WHERE rule_id=:r ORDER BY ordinal DESC LIMIT 1'),dict(r=f.id))
     if latest!=body.parent_version_id: raise ValueError('ALERT_PARENT_CONFLICT')
+    acc=paper.read(db,space,user,f.account_id)
+    acc_instruments={b['instrument_id'] for b in acc.get('bars',[])}
+    if body.instrument and body.instrument not in acc_instruments: raise ValueError('ALERT_INSTRUMENT_MISMATCH')
     parent=version(db,space,user,latest)
     if parent['ordinal']>=20: raise ValueError('ALERT_VERSION_LIMIT')
     cfg=RuleConfig(**{k:getattr(body,k) for k in RuleConfig.model_fields}).model_dump(mode='json');cfg.update(algorithm=RULE_ALGORITHM,parent_sha256=parent['sha256'])
@@ -333,7 +338,8 @@ def frozen(db,space,user,body):
     selected=[version(db,space,user,i) for i in body.rule_version_ids]
     if any(v['account_id']!=a['id'] for v in selected): raise ValueError('ALERT_ACCOUNT_MISMATCH')
     articles=news(db,space,user,cutoff,limit=50)['items'] if any(v['config']['kind']=='news_label' for v in selected) else []
-    return dict(account=a,versions=selected,news=articles,as_of=cutoff.isoformat(),synthetic=True,external_calls=0)
+    is_synth=bool(a.get('synthetic',True))
+    return dict(account=a,versions=selected,news=articles,as_of=cutoff.isoformat(),synthetic=is_synth,external_calls=0)
 
 
 def submit_evaluation(db,space,user,key,body):
@@ -411,7 +417,8 @@ def evaluate(db,task):
         elif f.muted_until and f.muted_until>now: decision='muted'
         elif not observation['matched']: decision='not_triggered'
         else:
-            payload=dict(rule_version=v,observation=observation,evaluation_task_id=str(task),observed_at=r.inputs['as_of'],evaluated_at=now.isoformat(),synthetic=True,external_calls=0)
+            is_synth=bool(r.inputs.get('synthetic',True))
+            payload=dict(rule_version=v,observation=observation,evaluation_task_id=str(task),observed_at=r.inputs['as_of'],evaluated_at=now.isoformat(),synthetic=is_synth,external_calls=0)
             alert_id=db.scalar(text('INSERT INTO alerts(workspace_id,owner_id,rule_version_id,evaluation_task_id,observation_key,payload,sha256) VALUES (:s,:u,:v,:t,:o,CAST(:p AS jsonb),:h) ON CONFLICT(workspace_id,owner_id,rule_version_id,observation_key) DO NOTHING RETURNING id'),dict(s=t.workspace_id,u=t.owner_id,v=v['id'],t=task,o=observation['observation_key'],p=encoded(payload),h=digest(payload)))
             if alert_id:
                 decision='triggered';delivery_id=create_delivery(db,t.workspace_id,t.owner_id,alert_id,digest(payload))
@@ -420,7 +427,7 @@ def evaluate(db,task):
                 read_alert(db,t.workspace_id,t.owner_id,alert_id)
                 delivery_id=str(db.scalar(text('SELECT id FROM notification_deliveries WHERE alert_id=:id'),dict(id=alert_id)))
         outcomes.append(dict(rule_version_id=v['id'],observation=observation,control=control_state,decision=decision,alert_id=str(alert_id) if alert_id else None,delivery_id=delivery_id))
-    return dict(kind='frozen_alert_evaluation',as_of=r.inputs['as_of'],evaluated_at=now.isoformat(),outcomes=outcomes,synthetic=True,external_calls=0)
+    return dict(kind='frozen_alert_evaluation',as_of=r.inputs['as_of'],evaluated_at=now.isoformat(),outcomes=outcomes,synthetic=bool(r.inputs.get('synthetic',True)),external_calls=0)
 
 
 def read_evaluation(db,space,user,identifier):
@@ -449,7 +456,7 @@ def acknowledge(db,space,user,identifier):
 def notification_payload(alert):
     p=alert['payload'];v=p['rule_version'];o=p['observation']
     return dict(kind='in_app_rule_alert',alert_id=alert['id'],alert_sha256=alert['sha256'],rule_name=v['name'],rule_version_id=v['id'],
-                metric=o['kind'],instrument=o['instrument'],value=o['value'],threshold=o['threshold'],comparator=o['comparator'],observed_at=p['observed_at'],synthetic=True)
+                metric=o['kind'],instrument=o['instrument'],value=o['value'],threshold=o['threshold'],comparator=o['comparator'],observed_at=p['observed_at'],synthetic=bool(p.get('synthetic',True)))
 
 
 def write_inbox(db,space,user,delivery,payload):
@@ -470,6 +477,11 @@ def deliver(db,task):
     alert=read_alert(db,j.workspace_id,j.owner_id,d.alert_id)
     if alert['sha256']!=j.inputs['alert_sha256']: raise ValueError('NOTIFICATION_SOURCE_INTEGRITY')
     identifier=write_inbox(db,j.workspace_id,j.owner_id,d.id,notification_payload(alert))
+    try:
+        import alert_webhooks
+        alert_webhooks.dispatch_for_alert(db,j.workspace_id,alert)
+    except Exception:
+        pass
     return dict(kind='in_app_delivery',notification_id=identifier,delivery_id=str(d.id),alert_id=alert['id'],channel='in_app',external_calls=0)
 
 

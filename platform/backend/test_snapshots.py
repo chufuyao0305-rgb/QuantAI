@@ -272,7 +272,7 @@ def test_quality_invalid_queries(client):
 
 
 def test_quality_report_detail_export_and_access(client, monkeypatch, tmp_path):
-    import app
+    import api_core
     monkeypatch.setattr(snapshots, 'ROOT', tmp_path)
     space, viewer = sign_in(client)
     task = execute(client, space)
@@ -294,7 +294,7 @@ def test_quality_report_detail_export_and_access(client, monkeypatch, tmp_path):
     client.post('/api/v1/auth/workspace', json=dict(workspace_id=space))
     with engine.begin() as db:
         db.execute(text("UPDATE tasks SET source_id='zhitu' WHERE id=:id"), dict(id=task['task_id']))
-    monkeypatch.setattr(app, 'sample_access', lambda _: False)
+    monkeypatch.setattr(api_core, 'sample_access', lambda _: False)
     assert client.get(url).status_code == client.get(url+'/download').status_code == 404
     sign_in(client)
     assert client.get(url).status_code == client.get(url+'/download').status_code == 404

@@ -88,7 +88,7 @@ def precheck(db,space,user,body):
     from decimal import Decimal
     if current['active']>=policy.concurrency:
         raise budgets.BudgetError('BUDGET_CONCURRENCY')
-    if Decimal(current['actual'])+Decimal(current['pending'])>policy.monthly_limit:
+    if Decimal(current['actual'])+Decimal(current['pending'])+Decimal(values['estimated_amount'])>policy.monthly_limit:
         raise budgets.BudgetError('BUDGET_EXCEEDED')
     token=secrets.token_urlsafe(32)
     db.execute(text("""INSERT INTO analysis_prechecks(token_hash,workspace_id,owner_id,input_hash,inputs,budget_version)
@@ -111,6 +111,6 @@ def consume(db,space,user,token,body,key):
     _,fingerprint=frozen(db,space,body)
     if fingerprint!=row.input_hash:
         raise AdmissionError('ANALYSIS_PRECHECK_MISMATCH')
-    reservation,_=budgets.reserve(db,space,user,key,fingerprint,'0','offline-zero-v1')
+    reservation,_=budgets.reserve(db,space,user,key,fingerprint,row.inputs['estimated_amount'],row.inputs['price_version'])
     db.execute(text('UPDATE analysis_prechecks SET consumed_at=now() WHERE token_hash=:token'),dict(token=row.token_hash))
     return reservation,row.inputs
