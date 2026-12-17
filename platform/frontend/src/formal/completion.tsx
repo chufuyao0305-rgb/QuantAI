@@ -327,8 +327,9 @@ type NewsTopic = { instrument: string; total: number; positive: number; negative
 
 type TopicArticle = {
   id: string
-  content: { title: Record<string, string>; summary: Record<string, string> }
+  content: { title: Record<string, string>; summary: Record<string, string>; rights: string }
   annotation: { label: string }
+  sources: { source_id: string; canonical_uri: string; published_at: string }[]
 }
 
 function TopicArticles({ topic, cutoff }: { topic: NewsTopic; cutoff: string }) {
@@ -349,6 +350,17 @@ function TopicArticles({ topic, cutoff }: { topic: NewsTopic; cutoff: string }) 
           <div className="qa-dim">{row.content.summary[language]}</div>
         </> },
         { title: t('completion.label'), render: (_, row) => <Tag>{t('completion.' + row.annotation.label)}</Tag> },
+        { title: t('completion.source'), render: (_, row) => row.sources[0]?.source_id ?? '—' },
+        { title: t('completion.publishedAt'), render: (_, row) => row.sources[0]?.published_at
+          ? new Date(row.sources[0].published_at).toLocaleString(language === 'en' ? 'en-US' : 'zh-CN', { hour12: false })
+          : '—' },
+        { title: t('completion.rights'), render: (_, row) => row.content.rights === 'summary_link_only' ? t('completion.summaryOnly') : row.content.rights },
+        { title: t('completion.originalLink'), render: (_, row) => {
+          const uri = row.sources[0]?.canonical_uri
+          return uri && /^https?:\/\//.test(uri)
+            ? <a className="qa-link" href={uri} target="_blank" rel="noreferrer">{t('completion.originalLink')}</a>
+            : <span className="qa-dim">{t('completion.noOriginalLink')}</span>
+        } },
       ]} />
     </Loadable>
   </Panel>
@@ -379,7 +391,7 @@ export function NewsTopicsPage() {
   </FormalPage>
 }
 
-type ScheduleKind = 'login_summary' | 'fixture_import' | 'news_import' | 'online_sync' | 'pit_prepare'
+type ScheduleKind = 'login_summary' | 'fixture_import' | 'news_import' | 'online_sync' | 'pit_prepare' | 'alert_evaluate'
 type Schedule = {
   kind: ScheduleKind
   days: number
@@ -389,6 +401,7 @@ type Schedule = {
   params: Record<string, unknown>
   last_run_at: string | null
   next_run_at: string | null
+  last_outcome: string | null
 }
 
 function scheduleTime(minutes: number) {
@@ -404,6 +417,7 @@ export function TaskSchedulesPage() {
   const { t, i18n } = useTranslation('formal')
   const { api, onExpired } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules')
+  const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts')
   const [saving, setSaving] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
@@ -412,6 +426,22 @@ export function TaskSchedulesPage() {
   const scheduleLabel = (row: Schedule) => {
     if (row.kind === 'login_summary') return t('completion.summary', { days: row.days })
     return t('completion.schedule.' + row.kind)
+  }
+
+  const outcomeLabel = (outcome: string | null) => {
+    if (!outcome) return t('completion.outcome.none')
+    if (outcome === 'not_submitted') return t('completion.outcome.not_submitted')
+    const [state, ...rest] = outcome.split(':')
+    if (state === 'submitted') {
+      if (rest.length === 0) return t('completion.outcome.plain')
+      const count = Number(rest[0])
+      return rest[1] === 'RULE_LIMIT'
+        ? t('completion.outcome.submittedLimit', { count })
+        : t('completion.outcome.submitted', { count })
+    }
+    if (state === 'skipped') return t('completion.outcome.skipped_' + rest.join(':'), { defaultValue: outcome })
+    if (state === 'failed') return t('completion.outcome.failed', { code: rest.join(':') })
+    return outcome
   }
 
   const paramsOf = (row: Schedule) => drafts[scheduleKey(row)] ?? row.params
@@ -509,8 +539,22 @@ export function TaskSchedulesPage() {
                   <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>{t('completion.scheduleSaveParams')}</Button>
                 </div>
               }
+              if (row.kind === 'alert_evaluate') {
+                const accountId = typeof params.account_id === 'string' ? params.account_id : undefined
+                return <div>
+                  <div className="formal-toolbar">
+                    <Select style={{ width: 200 }} value={accountId} placeholder={t('completion.alertAccountPick')}
+                      disabled={saving !== undefined} aria-label={t('completion.alertAccount')}
+                      onChange={(value) => setParam(row, 'account_id', value)}
+                      options={(accounts.data?.items ?? []).filter((item) => item.valid).map((item) => ({ value: item.id, label: item.name }))} />
+                    <Button size="small" disabled={saving !== undefined || !accountId} onClick={() => void save(row, { params })}>{t('completion.scheduleSaveParams')}</Button>
+                  </div>
+                  <div className="qa-dim qa-small">{t('completion.alertScheduleNote')}</div>
+                </div>
+              }
               return <span className="qa-dim">—</span>
             } },
+            { title: t('completion.lastOutcome'), width: 240, render: (_, row) => <span className="qa-small">{outcomeLabel(row.last_outcome)}</span> },
             { title: tn('tasks.cron'), render: (_, row) => <Input
               key={row.utc_minute} type="time" defaultValue={scheduleTime(row.utc_minute)}
               aria-label={scheduleLabel(row) + ' UTC'}

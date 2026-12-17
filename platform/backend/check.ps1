@@ -35,7 +35,7 @@ try {
         # Do not consume a local personal capture or opt into a live probe.
         $testOptions = @('-k', 'not test_personal_sample and not test_live_online_probe')
     }
-    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_models.py test_research_admission.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_trainings.py test_m3b.py test_joint_screens.py test_paper.py test_portfolios.py test_news_alerts.py test_tasks.py test_snapshots.py test_reference.py test_watchlists.py test_backup.py test_daily_offline.py test_recovery_report.py test_retention.py test_capacity.py test_capacity_report.py @testOptions
+    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_models.py test_research_admission.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_trainings.py test_m3b.py test_joint_screens.py test_paper.py test_portfolios.py test_news_alerts.py test_tasks.py test_alert_schedules.py test_snapshots.py test_reference.py test_watchlists.py test_backup.py test_daily_offline.py test_recovery_report.py test_retention.py test_capacity.py test_capacity_report.py @testOptions
     # Capacity measurements are an explicit stage-end check, not a development default.
     if ($Capacity) {
         & $python check_capacity.py

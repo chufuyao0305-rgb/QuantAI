@@ -1,0 +1,131 @@
+"""B-07: bounded automatic rule-alert evaluations on the schedule."""
+from uuid import uuid4
+
+from sqlalchemy import text
+
+import worker
+from test_identity import client, sign_in, engine
+from test_paper import post, setup as paper_setup
+from test_news_alerts import rule, alerts
+from task_schedules import dispatch_due
+
+SCHEDULE = '/api/v1/task-schedules/by-kind/alert_evaluate'
+SCHEDULES = '/api/v1/task-schedules'
+
+
+def schedule(client, account_id, enabled=True):
+    return client.put(SCHEDULE, json=dict(enabled=enabled, params=dict(account_id=account_id)))
+
+
+def schedule_row(client):
+    return next(row for row in client.get(SCHEDULES).json()['data']['items'] if row['kind'] == 'alert_evaluate')
+
+
+def make_due(space):
+    with engine.begin() as db:
+        db.execute(text("""UPDATE login_summary_schedules SET next_run_at=now()-interval '1 minute'
+            WHERE workspace_id=:space AND kind='alert_evaluate'"""), dict(space=space))
+
+
+def dispatch():
+    with engine.begin() as db:
+        dispatch_due(db)
+
+
+def evaluation_ids(space):
+    with engine.connect() as db:
+        return [str(i) for i in db.scalars(text("""SELECT t.id FROM tasks t JOIN alert_evaluations e ON e.task_id=t.id
+            WHERE t.workspace_id=:space ORDER BY t.created_at"""), dict(space=space)).all()]
+
+
+def evaluation_result(client, identifier):
+    detail = client.get('/api/v1/alert-evaluations/' + identifier).json()['data']
+    return detail['result']
+
+
+def test_scheduled_evaluation_runs_once_per_tick_and_never_duplicates_alerts(client):
+    space, a = paper_setup(client)
+    rule(client, a)
+    assert schedule(client, a['id']).status_code == 200
+    make_due(space)
+    dispatch()
+    dispatch()  # the same stamp is dispatched once only
+    first = evaluation_ids(space)
+    assert len(first) == 1
+    worker.execute.run(first[0], 1)
+    assert [o['decision'] for o in evaluation_result(client, first[0])['outcomes']] == ['triggered']
+    assert len(alerts(client)) == 1
+    row = schedule_row(client)
+    assert row['last_outcome'] == 'submitted:1' and row['last_run_at'] and row['next_run_at']
+
+    # A later tick observes the same condition: recorded as duplicate, no second alert.
+    make_due(space)
+    dispatch()
+    second = [i for i in evaluation_ids(space) if i != first[0]]
+    assert len(second) == 1
+    worker.execute.run(second[0], 1)
+    assert [o['decision'] for o in evaluation_result(client, second[0])['outcomes']] == ['duplicate']
+    assert len(alerts(client)) == 1
+
+
+def test_tick_without_active_rules_is_skipped_with_reason(client):
+    space, a = paper_setup(client)
+    assert schedule(client, a['id']).status_code == 200
+    make_due(space)
+    dispatch()
+    assert evaluation_ids(space) == []
+    assert schedule_row(client)['last_outcome'] == 'skipped:NO_ACTIVE_RULES'
+    assert schedule_row(client)['last_run_at'] is None
+
+
+def test_disabled_rules_are_left_out_of_scheduled_evaluations(client):
+    space, a = paper_setup(client)
+    r = rule(client, a)
+    assert client.put('/api/v1/alert-rules/' + r['id'] + '/control',
+                      json=dict(enabled=False, mute_minutes=0, expected_revision=1)).status_code == 200
+    assert schedule(client, a['id']).status_code == 200
+    make_due(space)
+    dispatch()
+    assert evaluation_ids(space) == []
+    assert schedule_row(client)['last_outcome'] == 'skipped:NO_ACTIVE_RULES'
+
+
+def test_pending_paper_step_defers_the_tick_without_evaluating(client):
+    space, a = paper_setup(client)
+    rule(client, a)
+    # A paper step that is submitted but not yet executed leaves the account pending.
+    current = client.get('/api/v1/paper-accounts/' + a['id']).json()['data']
+    assert post(client, 'paper-accounts/' + a['id'] + '/steps',
+                dict(expected_session=current['session'])).status_code == 202
+    assert schedule(client, a['id']).status_code == 200
+    make_due(space)
+    dispatch()
+    assert evaluation_ids(space) == []
+    assert schedule_row(client)['last_outcome'] == 'skipped:PAPER_PENDING'
+
+
+def test_rule_count_is_bounded_per_tick(client):
+    space, a = paper_setup(client)
+    for index in range(11):
+        rule(client, a, name='Bounded rule %d' % index)
+    assert schedule(client, a['id']).status_code == 200
+    make_due(space)
+    dispatch()
+    ids = evaluation_ids(space)
+    assert len(ids) == 1
+    worker.execute.run(ids[0], 1)
+    assert len(evaluation_result(client, ids[0])['outcomes']) == 10
+    assert schedule_row(client)['last_outcome'] == 'submitted:10:RULE_LIMIT'
+
+
+def test_schedule_save_requires_an_owned_account_and_valid_params(client):
+    space, a = paper_setup(client)
+    # Enabling needs an account; a disabled slot may be saved without one.
+    assert client.put(SCHEDULE, json=dict(enabled=True, params={})).status_code == 422
+    assert client.put(SCHEDULE, json=dict(enabled=False, params={})).status_code == 200
+    assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id='not-a-uuid'))).status_code == 422
+    assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id=a['id'], extra=1))).status_code == 422
+    missing = client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id=str(uuid4()))))
+    assert missing.status_code == 422 and missing.json()['error']['code'] == 'PAPER_ACCOUNT_MISSING'
+    assert schedule(client, a['id']).status_code == 200
+    assert schedule_row(client)['params'] == dict(account_id=a['id'])

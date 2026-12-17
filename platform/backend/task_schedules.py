@@ -1,7 +1,7 @@
 """Dispatch login summaries, fixture imports, news, online sync and PIT prepares."""
 from datetime import timedelta
 from hashlib import sha256
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 import json
 import re
 
@@ -9,7 +9,8 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate")
+ALERT_RULE_LIMIT = 10
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
 CODE_PATTERN = re.compile(r"^(?:(?:60|68)[0-9]{4}[.]SH|(?:00|30)[0-9]{4}[.]SZ)$")
@@ -33,7 +34,8 @@ def _serialize(row):
     return dict(kind=row["kind"], days=row["days"], enabled=bool(row["enabled"]),
                 utc_minute=row["utc_minute"], iso_weekday=row["iso_weekday"], params=params,
                 last_run_at=row["last_run_at"].isoformat() if row["last_run_at"] else None,
-                next_run_at=row["next_run_at"].isoformat() if row["next_run_at"] else None)
+                next_run_at=row["next_run_at"].isoformat() if row["next_run_at"] else None,
+                last_outcome=row.get("last_outcome"))
 
 
 def catalog():
@@ -46,6 +48,7 @@ def catalog():
         dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
         dict(kind="online_sync", days=0, params={}),
         dict(kind="pit_prepare", days=0, params=dict(codes=["000001.SZ"], lookback_days=45)),
+        dict(kind="alert_evaluate", days=0, params={}),
     ]
 
 
@@ -97,12 +100,24 @@ def validate_params(kind, params, *, enabled, days=None):
         if type(lookback) is not int or not 7 <= lookback <= 365:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(codes=list(codes), lookback_days=lookback), 0
+    if kind == "alert_evaluate":
+        if set(params) - {"account_id"}:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        account = params.get("account_id")
+        if account is None:
+            if enabled:
+                raise ValueError("SCHEDULE_PARAMS_INVALID")
+            return {}, 0
+        try:
+            return dict(account_id=str(UUID(str(account)))), 0
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
 def list_for_owner(db, space, user):
     stored = { (row["kind"], row["days"]): row for row in db.execute(text("""
-        SELECT kind, days, enabled, last_run_at, utc_minute, iso_weekday, params, next_run_at
+        SELECT kind, days, enabled, last_run_at, utc_minute, iso_weekday, params, next_run_at, last_outcome
         FROM login_summary_schedules
         WHERE workspace_id=:space AND owner_id=:user
     """), dict(space=space, user=user)).mappings() }
@@ -111,7 +126,8 @@ def list_for_owner(db, space, user):
         row = stored.get((slot["kind"], slot["days"]))
         if row is None:
             items.append(dict(kind=slot["kind"], days=slot["days"], enabled=False, utc_minute=0,
-                              iso_weekday=0, params=slot["params"], last_run_at=None, next_run_at=None))
+                              iso_weekday=0, params=slot["params"], last_run_at=None, next_run_at=None,
+                              last_outcome=None))
         else:
             items.append(_serialize(dict(row, params=row["params"] or slot["params"])))
     return items
@@ -150,6 +166,10 @@ def set_enabled(db, space, user, days, enabled, utc_minute=None, iso_weekday=Non
 
 def set_kind(db, space, user, kind, enabled, utc_minute=None, iso_weekday=None, params=None, days=None):
     cleaned, resolved_days = validate_params(kind, params or {}, enabled=enabled, days=days)
+    if kind == "alert_evaluate" and enabled:
+        import paper
+        # Only an account owned by this user in this workspace may be scheduled (raises PAPER_ACCOUNT_MISSING).
+        paper.read(db, space, user, UUID(cleaned["account_id"]))
     _upsert(db, space, user, kind, resolved_days, enabled, cleaned, utc_minute, iso_weekday)
 
 
@@ -160,7 +180,48 @@ def permission_for(kind):
         "news_import": "news.manage",
         "online_sync": "snapshots.manage",
         "pit_prepare": "pit.manage",
+        "alert_evaluate": "alerts.manage",
     }[kind]
+
+
+def _evaluate_alerts(db, space, user, key, account_id):
+    """Freeze the account's current state and its active rule versions, then submit one evaluation.
+
+    Rules that are disabled or muted are left out, so they create no alert. At most ALERT_RULE_LIMIT
+    rules are evaluated per tick. Returns (task_id or None, outcome). Repeated ticks reuse the key.
+    """
+    import news_alerts
+    import paper
+    try:
+        account = paper.read(db, space, user, UUID(account_id))
+    except ValueError as error:
+        return None, f"skipped:{error}"
+    if account["pending_task_id"]:
+        return None, "skipped:PAPER_PENDING"
+    rules = db.execute(text("""
+        SELECT f.id AS rule_id,
+               (SELECT v.id FROM alert_rule_versions v WHERE v.rule_id=f.id ORDER BY v.ordinal DESC LIMIT 1) AS version_id
+        FROM alert_rules f
+        WHERE f.workspace_id=:space AND f.owner_id=:user AND f.account_id=:account
+          AND f.enabled AND (f.muted_until IS NULL OR f.muted_until<=now())
+        ORDER BY f.created_at, f.id
+        LIMIT :limit
+    """), dict(space=space, user=user, account=UUID(account_id), limit=ALERT_RULE_LIMIT + 1)).all()
+    if not rules:
+        return None, "skipped:NO_ACTIVE_RULES"
+    truncated = len(rules) > ALERT_RULE_LIMIT
+    body = news_alerts.Evaluation(
+        account_id=UUID(account_id),
+        rule_version_ids=[row.version_id for row in rules[:ALERT_RULE_LIMIT]],
+        expected_session=account["session"],
+        expected_ledger_sha256=account["ledger_sha256"],
+    )
+    try:
+        with db.begin_nested():
+            task, _ = news_alerts.submit_evaluation(db, space, user, key, body)
+    except ValueError as error:
+        return None, f"failed:{error}"
+    return task, f"submitted:{min(len(rules), ALERT_RULE_LIMIT)}" + (":RULE_LIMIT" if truncated else "")
 
 
 def _enqueue_online(db, space, user, key, provider_code):
@@ -230,9 +291,16 @@ def dispatch_due(db):
                 task, _ = pit_data.submit(db, space, user, key, params["codes"], start, end)
             except (ValueError, OSError):
                 task = None
+        elif kind == "alert_evaluate":
+            task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
+            last_outcome = outcome
+        if kind != "alert_evaluate":
+            last_outcome = "submitted" if task is not None else "not_submitted"
         db.execute(text(f"""
             UPDATE login_summary_schedules
             SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,
+                last_outcome=:outcome,
                 next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
             WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
-        """), dict(space=space, user=user, kind=kind, days=days, submitted=task is not None))
+        """), dict(space=space, user=user, kind=kind, days=days, submitted=task is not None,
+                   outcome=last_outcome))
