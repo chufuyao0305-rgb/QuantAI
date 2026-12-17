@@ -27,6 +27,20 @@ from celery.signals import worker_ready, worker_shutdown
 import process_health
 _process_stop = None
 
+# Queue classes isolate head-of-line blocking: a long AI run must not hold back data sync or paper matching.
+# Each class runs in its own solo worker process (see runtime.py / deploy/linux/run-role.sh).
+QUEUE_IO = "quantai-io"
+QUEUE_AI = "quantai-ai"
+QUEUE_COMPUTE = "quantai-compute"
+QUEUE_BY_OPERATION = {
+    "login_summary": QUEUE_IO, "data_sync": QUEUE_IO, "pit_prepare": QUEUE_IO, "paper_step": QUEUE_IO,
+    "news_import": QUEUE_IO, "alert_evaluate": QUEUE_IO, "notification_deliver": QUEUE_IO,
+    "analysis": QUEUE_AI, "joint_screen": QUEUE_AI, "joint_evaluate": QUEUE_AI,
+    "backtest": QUEUE_COMPUTE, "screen": QUEUE_COMPUTE, "train": QUEUE_COMPUTE, "predict_backtest": QUEUE_COMPUTE,
+}
+# Single-process harnesses (tests, capacity probes) consume every class plus the legacy default queue.
+ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
+
 def run_live(task, check_live, output_limit, evidence):
     from engines.tradingagents import run
 
@@ -376,17 +390,22 @@ def execute(self, task_id, attempt):
         tasks.finish(db, task, attempt, token, result)
 
 
-def dispatch(publish=execute.delay):
+def publish_task(task_id, attempt, operation):
+    # Unknown operations fall back to the legacy default queue, which every single-process harness consumes.
+    execute.apply_async(args=(task_id, attempt), queue=QUEUE_BY_OPERATION.get(operation, "quantai"))
+
+
+def dispatch(publish=publish_task):
     with engine.begin() as db:
         item = db.execute(text("""
-            SELECT o.* FROM outbox o JOIN tasks t ON t.id=o.task_id AND t.attempt=o.attempt
+            SELECT o.*, t.operation FROM outbox o JOIN tasks t ON t.id=o.task_id AND t.attempt=o.attempt
             WHERE o.due_at<=now() AND t.status='queued' ORDER BY o.due_at
             LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """)).first()
         if not item:
             return False
         try:
-            publish(str(item.task_id), item.attempt)
+            publish(str(item.task_id), item.attempt, item.operation)
         except Exception:
             logging.warning("Broker publish failed for outbox %s", item.id)
             db.execute(text("""UPDATE outbox SET retry_count=retry_count+1,

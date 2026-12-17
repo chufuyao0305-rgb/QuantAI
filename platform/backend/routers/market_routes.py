@@ -1,6 +1,7 @@
 """market routes (split out of app.py)."""
 from fastapi import APIRouter
 from api_core import *  # noqa: F401,F403
+import reference_cache
 
 router = APIRouter()
 
@@ -29,25 +30,32 @@ def search_instruments(req: Request, query: str = Query("", max_length=64), mark
 @router.get("/api/v1/instruments/daily-quotes")
 def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=20)):
     def lookup(db, space, user):
-        items = {}
-        for instrument_id in dict.fromkeys(ids):
-            try:
-                history = bars.history(db, space, sample_access(space), instrument_id, None, "raw", None, None)
-            except (snapshots.InvalidSample, OSError, ValueError, KeyError):
-                continue
-            if history and history["items"]:
-                latest = max(history["items"], key=lambda row: row["trade_date"])
-                items[str(instrument_id)] = dict(latest, source_id=history["source_id"],
-                                                 currency=history["currency"])
-        return reply(req, {"items": items})
+        authorized = sample_access(space)
+        def load():
+            items = {}
+            for instrument_id in dict.fromkeys(ids):
+                try:
+                    history = bars.history(db, space, authorized, instrument_id, None, "raw", None, None)
+                except (snapshots.InvalidSample, OSError, ValueError, KeyError):
+                    continue
+                if history and history["items"]:
+                    latest = max(history["items"], key=lambda row: row["trade_date"])
+                    items[str(instrument_id)] = dict(latest, source_id=history["source_id"],
+                                                     currency=history["currency"])
+            return {"items": items}
+        return reply(req, reference_cache.read_through(space, "daily_quotes", [authorized, *ids], 30, load))
     return authenticated(req, "daily-quotes", task_handler=lookup, permission="snapshots.manage")
 
 @router.get("/api/v1/instruments/{instrument_id}")
 def instrument_detail(req: Request, instrument_id: UUID):
     def detail(db, space, user):
-        rows = market_reference.instruments(db, space, sample_access(space), include_delisted=True,
-                                           identity=instrument_id)
-        return reply(req, rows[0]) if rows else reply(req, status=404, code="missing")
+        authorized = sample_access(space)
+        def load():
+            rows = market_reference.instruments(db, space, authorized, include_delisted=True,
+                                               identity=instrument_id)
+            return rows[0] if rows else None
+        row = reference_cache.read_through(space, "instrument", [authorized, instrument_id], 60, load)
+        return reply(req, row) if row is not None else reply(req, status=404, code="missing")
     return authenticated(req, "instrument", task_handler=detail, permission="snapshots.manage")
 
 @router.get("/api/v1/instruments/{instrument_id}/realtime")
@@ -102,17 +110,23 @@ def calendar_detail(req: Request, version_id: UUID, start_date: date | None = No
     def detail(db, space, user):
         if (start_date and end_date and end_date < start_date) or (as_of and not as_of.tzinfo):
             return reply(req, status=422, code="invalid")
-        params = dict(space=space, authorized=sample_access(space), id=version_id, start=start_date, end=end_date)
-        version = db.execute(text("""SELECT market,timezone,source,hash FROM calendar_versions
-            WHERE id=:id AND workspace_id=:space AND (source='fixture' OR :authorized)"""), params).first()
-        if not version:
+        authorized = sample_access(space)
+        def load():
+            params = dict(space=space, authorized=authorized, id=version_id, start=start_date, end=end_date)
+            version = db.execute(text("""SELECT market,timezone,source,hash FROM calendar_versions
+                WHERE id=:id AND workspace_id=:space AND (source='fixture' OR :authorized)"""), params).first()
+            if not version:
+                return None
+            rows = db.execute(text("""SELECT trade_date,kind,segments FROM calendar_sessions
+                WHERE calendar_version_id=:id AND (CAST(:start AS date) IS NULL OR trade_date>=:start)
+                AND (CAST(:end AS date) IS NULL OR trade_date<=:end) ORDER BY trade_date"""), params)
+            sessions = [dict(trade_date=r.trade_date.isoformat(), kind=r.kind, segments=r.segments) for r in rows]
+            return dict(**version._mapping, calendar_version_id=str(version_id), sessions=sessions)
+        payload = reference_cache.read_through(space, "calendar", [authorized, version_id, start_date, end_date], 300, load)
+        if payload is None:
             return reply(req, status=404, code="missing")
-        rows = db.execute(text("""SELECT trade_date,kind,segments FROM calendar_sessions
-            WHERE calendar_version_id=:id AND (CAST(:start AS date) IS NULL OR trade_date>=:start)
-            AND (CAST(:end AS date) IS NULL OR trade_date<=:end) ORDER BY trade_date"""), params)
-        sessions = [dict(trade_date=r.trade_date.isoformat(), kind=r.kind, segments=r.segments) for r in rows]
-        return reply(req, dict(**version._mapping, calendar_version_id=str(version_id), sessions=sessions,
-                              instant=market_reference.at_instant(db, space, version_id, as_of) if as_of else None))
+        return reply(req, dict(payload,
+                               instant=market_reference.at_instant(db, space, version_id, as_of) if as_of else None))
     return authenticated(req, "calendar", task_handler=detail, permission="snapshots.manage")
 
 @router.get("/api/v1/instruments/{instrument_id}/bars")
@@ -209,9 +223,12 @@ def quality_download(req: Request, task_id: UUID, attempt: int):
 @router.get("/api/v1/data-sources")
 def data_sources(req: Request):
     def lookup(db,space,user):
-        settings = {r.source_id:r for r in db.execute(text("SELECT source_id,enabled,version FROM source_settings WHERE workspace_id=:space"),dict(space=space))}
-        return reply(req,dict(items=[dict(source_id=s,enabled=settings[s].enabled if s in settings else True,
-            version=settings[s].version if s in settings else 0,authorized=s=='fixture' or sample_access(space),mode='local_sample') for s in ('fixture','zhitu')]))
+        authorized = sample_access(space)
+        def load():
+            settings = {r.source_id:r for r in db.execute(text("SELECT source_id,enabled,version FROM source_settings WHERE workspace_id=:space"),dict(space=space))}
+            return dict(items=[dict(source_id=s,enabled=settings[s].enabled if s in settings else True,
+                version=settings[s].version if s in settings else 0,authorized=s=='fixture' or authorized,mode='local_sample') for s in ('fixture','zhitu')])
+        return reply(req,reference_cache.read_through(space,'data_sources',[authorized],30,load))
     return authenticated(req,'source_read',task_handler=lookup,permission='snapshots.manage')
 
 @router.put("/api/v1/data-sources/{source_id}")
@@ -225,6 +242,7 @@ def set_source(req: Request, source_id: Literal['fixture','zhitu'], body: Source
         version = body.expected_version+1
         db.execute(text("INSERT INTO source_settings VALUES (:space,:source,:enabled,:version) ON CONFLICT(workspace_id,source_id) DO UPDATE SET enabled=EXCLUDED.enabled,version=EXCLUDED.version"),dict(space=space,source=source_id,enabled=body.enabled,version=version))
         audit(db,req,'source_configured',user,space)
+        reference_cache.invalidate(space,'data_sources')
         return reply(req,dict(source_id=source_id,enabled=body.enabled,version=version))
     return authenticated(req,'source_config',task_handler=change,permission='snapshots.manage')
 

@@ -45,8 +45,12 @@ $env:QUANTAI_ORIGIN = 'https://127.0.0.1:5173'
 ```
 
 ```powershell
-../.tmp/m1/Scripts/python -m celery -A worker:queue worker --pool=solo --concurrency=1 --without-gossip --without-mingle
+../.tmp/m1/Scripts/python -m celery -A worker:queue worker -Q quantai-io --pool=solo --concurrency=1 --without-gossip --without-mingle --hostname qa-io-manual@localhost
+../.tmp/m1/Scripts/python -m celery -A worker:queue worker -Q quantai-ai --pool=solo --concurrency=1 --without-gossip --without-mingle --hostname qa-ai-manual@localhost
+../.tmp/m1/Scripts/python -m celery -A worker:queue worker -Q quantai-compute --pool=solo --concurrency=1 --without-gossip --without-mingle --hostname qa-compute-manual@localhost
 ```
+
+三个 Worker 进程分别消费 IO、AI、计算队列，单个长任务不会阻塞其他类别。
 
 第一个进程负责投递与租约回收，第二个进程负责执行。管理员在工作区选择周期并生成统计。若任务停在排队中，检查两个进程、Redis 地址与 outbox.retry_count。中断后重新启动即可处理积压任务。独立 Worker 使用本机测试过的 solo 模式，尚未做多机部署验证。
 

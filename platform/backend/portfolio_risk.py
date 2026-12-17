@@ -5,6 +5,7 @@ import math
 import paper
 import pit_backtest
 import portfolios
+import portfolio_optimize as po
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
@@ -186,12 +187,8 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
     )
 
 
-def analyze_portfolio(db, space, user, portfolio_id) -> dict:
-    """Compute risk analytics for a workspace portfolio using its target weights or current holdings."""
-    info = portfolios.describe(db, space, user, portfolio_id)
-    account = paper.read(db, space, user, info["account_id"])
-    prices, price_basis = _load_price_history(db, space, account)
-
+def _resolve_weights(db, space, user, info, account, prices) -> tuple[str, dict[str, float]]:
+    """Target weights first, then current holdings, then equal weight over priced symbols."""
     weight_source = "equal"
     weights: dict[str, float] = {}
     if info.get("latest_target_id"):
@@ -212,6 +209,15 @@ def analyze_portfolio(db, space, user, portfolio_id) -> dict:
     if not weights and prices:
         syms = sorted(prices.keys())
         weights = {s: 1.0 / len(syms) for s in syms}
+    return weight_source, weights
+
+
+def analyze_portfolio(db, space, user, portfolio_id) -> dict:
+    """Compute risk analytics for a workspace portfolio using its target weights or current holdings."""
+    info = portfolios.describe(db, space, user, portfolio_id)
+    account = paper.read(db, space, user, info["account_id"])
+    prices, price_basis = _load_price_history(db, space, account)
+    weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
 
     analysis = analyze_weights(prices, weights)
     return dict(
@@ -222,4 +228,82 @@ def analyze_portfolio(db, space, user, portfolio_id) -> dict:
         price_basis=price_basis,
         weight_source=weight_source,
         **analysis,
+    )
+
+
+OPTIMIZE_MIN_SESSIONS = 30
+OPTIMIZE_METHODS = ("risk_parity", "min_variance")
+
+
+def _returns_by_symbol(prices, symbols):
+    """Daily returns on dates where every symbol has a close (same alignment as analyze_weights)."""
+    all_dates = sorted({d for s in symbols for d in prices[s]})
+    last_seen: dict[str, float] = {}
+    closes: dict[str, list[float]] = {s: [] for s in symbols}
+    for dt in all_dates:
+        for s in symbols:
+            if dt in prices[s]:
+                last_seen[s] = prices[s][dt]
+        if all(s in last_seen for s in symbols):
+            for s in symbols:
+                closes[s].append(last_seen[s])
+    return {s: [cs[i] / cs[i - 1] - 1.0 if cs[i - 1] > 0 else 0.0 for i in range(1, len(cs))]
+            for s, cs in closes.items()}
+
+
+def optimize_weights(prices, weights, method, max_weight) -> dict:
+    """Compare current weights with a risk-parity or capped minimum-variance proposal (suggestions only)."""
+    if method not in OPTIMIZE_METHODS:
+        raise ValueError("PORTFOLIO_OPTIMIZE_METHOD_INVALID")
+    symbols = sorted(s for s, w in weights.items() if w > 1e-9 and s in prices)
+    if len(symbols) < 2:
+        raise ValueError("PORTFOLIO_NEEDS_TWO_ASSETS")
+    returns = _returns_by_symbol(prices, symbols)
+    sessions = len(returns[symbols[0]])
+    if sessions < OPTIMIZE_MIN_SESSIONS:
+        raise ValueError("PORTFOLIO_HISTORY_TOO_SHORT")
+    cov = [[_cov(returns[a], returns[b]) for b in symbols] for a in symbols]
+    total = sum(weights[s] for s in symbols)
+    current = [weights[s] / total for s in symbols]
+    if method == "risk_parity":
+        proposed = po.risk_budget_weights(cov)
+    else:
+        try:
+            proposed = po.mean_variance_weights(cov, max_weight=max_weight)
+        except ValueError as error:
+            raise ValueError("PORTFOLIO_WEIGHT_LIMIT") from error
+
+    annualize = math.sqrt(252.0)
+
+    def describe(w):
+        return dict(
+            weights={s: round(x, 6) for s, x in zip(symbols, w)},
+            annual_volatility=round(po.portfolio_volatility(w, cov) * annualize, 6),
+            risk_contributions={s: round(x, 6) for s, x in zip(symbols, po.risk_contributions(w, cov))},
+            max_weight=round(max(w), 6),
+        )
+
+    return dict(
+        method=method,
+        symbols=symbols,
+        sessions=sessions,
+        max_weight_limit=max_weight if method == "min_variance" else None,
+        current=describe(current),
+        proposed=describe(proposed),
+    )
+
+
+def optimize_portfolio(db, space, user, portfolio_id, method, max_weight) -> dict:
+    info = portfolios.describe(db, space, user, portfolio_id)
+    account = paper.read(db, space, user, info["account_id"])
+    prices, price_basis = _load_price_history(db, space, account)
+    weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
+    result = optimize_weights(prices, weights, method, max_weight)
+    return dict(
+        portfolio_id=info["id"],
+        account_id=account["id"],
+        synthetic=bool(account.get("synthetic", True)),
+        price_basis=price_basis,
+        weight_source=weight_source,
+        **result,
     )

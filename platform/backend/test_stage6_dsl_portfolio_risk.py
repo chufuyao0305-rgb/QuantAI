@@ -171,3 +171,20 @@ def test_dsl_strategy_pit_backtest_and_real_portfolio_risk_api(client):
     assert len(risk["risk_contributions"]) == 3
     assert abs(sum(r["risk_contribution_pct"] for r in risk["risk_contributions"]) - 1.0) < 1e-3
     assert len(risk["correlation_matrix"]) == 3
+
+    # GAP-21: optimization suggestions reuse the same price history and target weights.
+    parity = client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=risk_parity").json()["data"]
+    assert parity["weight_source"] == "target" and parity["synthetic"] is False
+    assert set(parity["symbols"]) == {"CN:SZ:000001", "CN:SH:600519", "CN:SZ:300750"}
+    assert abs(sum(parity["proposed"]["weights"].values()) - 1.0) < 1e-4
+    parity_rc = parity["proposed"]["risk_contributions"].values()
+    assert max(parity_rc) - min(parity_rc) < 1e-3
+    minvar = client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=min_variance&max_weight=0.5")
+    assert minvar.status_code == 200, minvar.text
+    minvar = minvar.json()["data"]
+    assert minvar["max_weight_limit"] == 0.5
+    assert max(minvar["proposed"]["weights"].values()) <= 0.5 + 1e-6
+    assert minvar["proposed"]["annual_volatility"] <= minvar["current"]["annual_volatility"] + 1e-6
+    assert client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=bogus").status_code == 422
+    too_tight = client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=min_variance&max_weight=0.3")
+    assert too_tight.status_code == 422, too_tight.text

@@ -137,7 +137,7 @@ def supervise(run,api_port):
             if not value: raise RuntimeError('TLS_CONFIGURATION_MISSING')
             (run/name).write_text(value,encoding='ascii');os.chmod(run/name,0o600)
         commands=[('api',[sys.executable,'-m','uvicorn','app:app','--host','127.0.0.1','--port',str(api_port),'--no-access-log','--no-proxy-headers']),
-                  ('worker',[sys.executable,'-m','celery','-A','worker:queue','worker','--pool=solo','--concurrency=1','--without-gossip','--without-mingle','--hostname','qa-'+run.name+'@localhost']),
+                  *[('worker-'+cls,[sys.executable,'-m','celery','-A','worker:queue','worker','-Q','quantai-'+cls,'--pool=solo','--concurrency=1','--without-gossip','--without-mingle','--hostname','qa-'+cls+'-'+run.name+'@localhost']) for cls in ('io','ai','compute')],
                   ('coordinator',[sys.executable,'worker.py']),('web',[sys.executable,'runtime_web.py'])]
         for name,command in commands:
             child_env=dict(environment)

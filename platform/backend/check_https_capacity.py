@@ -35,7 +35,7 @@ def main():
             commands = [
                 ['-m','uvicorn','app:app','--host','127.0.0.1','--port',str(port),
                  '--ssl-certfile',str(root/'cert.pem'),'--ssl-keyfile',str(root/'key.pem'),'--no-access-log'],
-                ['-m','celery','-A','worker:queue','worker','--pool=solo','--concurrency=1','--without-gossip','--without-mingle','--loglevel=ERROR'],
+                ['-m','celery','-A','worker:queue','worker','-Q','quantai,quantai-io,quantai-ai,quantai-compute','--pool=solo','--concurrency=1','--without-gossip','--without-mingle','--loglevel=ERROR'],
                 ['worker.py']]
             for command in commands:
                 children.append(subprocess.Popen([sys.executable,*command],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,

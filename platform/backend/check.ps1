@@ -36,7 +36,7 @@ try {
         # Do not consume a local personal capture or opt into a live probe.
         $testOptions = @('-k', 'not test_personal_sample and not test_live_online_probe')
     }
-    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_workflow_admission.py test_models.py test_research_admission.py test_research_evidence.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_factor_eval.py test_trainings.py test_m3b.py test_joint_screens.py test_pit_quant_loop.py test_paper.py test_portfolios.py test_news_alerts.py test_stage5_fusion_webhooks.py test_public_news.py test_tasks.py test_alert_schedules.py test_snapshots.py test_reference.py test_watchlists.py test_stock_research.py test_pit_data.py test_pit_backtest.py test_stage6_dsl_portfolio_risk.py test_zhitu_fundamentals.py test_zhitu_realtime.py test_backup.py test_backup_status.py test_daily_offline.py test_recovery_report.py test_retention.py test_release.py test_capacity.py test_capacity_report.py @testOptions
+    & $python -m pytest -q --tb=short -p no:cacheprovider test_identity.py test_engine_adapter.py test_workflow_versions.py test_workflow_admission.py test_models.py test_research_admission.py test_research_evidence.py test_backtests.py test_baseline_accounting.py test_qlib_boundary.py test_screens.py test_factor_eval.py test_trainings.py test_m3b.py test_joint_screens.py test_pit_quant_loop.py test_paper.py test_portfolios.py test_news_alerts.py test_stage5_fusion_webhooks.py test_public_news.py test_tasks.py test_worker_routing.py test_reference_cache.py test_portfolio_optimize.py test_alert_schedules.py test_snapshots.py test_reference.py test_watchlists.py test_stock_research.py test_pit_data.py test_pit_backtest.py test_stage6_dsl_portfolio_risk.py test_zhitu_fundamentals.py test_zhitu_realtime.py test_backup.py test_backup_status.py test_daily_offline.py test_recovery_report.py test_retention.py test_release.py test_capacity.py test_capacity_report.py @testOptions
     if ($LASTEXITCODE -ne 0) { throw "backend pytest suite failed with exit code $LASTEXITCODE" }
     # Capacity measurements are an explicit stage-end check, not a development default.
     if ($Capacity) {
@@ -79,7 +79,7 @@ try {
     if (!$ApiOnly) {
         & $python test_identity.py
         & $python check_process_health.py reset
-        $worker = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList '-m celery -A worker:queue worker --pool=solo --concurrency=1 --without-gossip --without-mingle' -PassThru
+        $worker = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList '-m celery -A worker:queue worker -Q quantai,quantai-io,quantai-ai,quantai-compute --pool=solo --concurrency=1 --without-gossip --without-mingle' -PassThru
         $coordinator = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList 'worker.py' -PassThru
         & $python check_process_health.py ready
         . ./dev-https.ps1

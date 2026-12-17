@@ -196,6 +196,7 @@ def test_race_and_retry_cap(client):
 
 def consumer():
     return subprocess.Popen([sys.executable, "-m", "celery", "-A", "worker:queue", "worker",
+                             "-Q", "quantai,quantai-io,quantai-ai,quantai-compute",
                              "--pool=solo", "--concurrency=1", "--without-gossip", "--without-mingle",
                              "--loglevel=WARNING"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 

@@ -50,7 +50,7 @@ def main():
                  '--ssl-certfile', str(root/'cert.pem'), '--ssl-keyfile', str(root/'key.pem'),
                  '--no-access-log'],
                 [sys.executable, '-m', 'celery', '-A', 'worker:queue', 'worker',
-                 '--pool=solo', '--concurrency=1', '--without-gossip', '--without-mingle', '--loglevel=ERROR'],
+                 '-Q', 'quantai,quantai-io,quantai-ai,quantai-compute', '--pool=solo', '--concurrency=1', '--without-gossip', '--without-mingle', '--loglevel=ERROR'],
                 [sys.executable, 'worker.py']]
             for command in commands:
                 children.append(subprocess.Popen(command, stdout=subprocess.DEVNULL,

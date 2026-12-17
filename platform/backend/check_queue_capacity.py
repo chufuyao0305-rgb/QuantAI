@@ -24,6 +24,7 @@ def main():
         owner, space = create_admin(db, 'queue-capacity-'+uuid4().hex,
                                    os.environ['QUANTAI_TEST_PASSWORD'], 'Queue capacity synthetic')
     process = subprocess.Popen([sys.executable, '-m', 'celery', '-A', 'worker:queue', 'worker',
+                                '-Q', 'quantai,quantai-io,quantai-ai,quantai-compute',
                                 '--pool=solo', '--concurrency=1', '--without-gossip', '--without-mingle',
                                 '--loglevel=ERROR'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

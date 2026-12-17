@@ -62,6 +62,14 @@ def read_portfolio_risk(req: Request, portfolio_id: UUID):
     import portfolio_risk
     return portfolio_response(req, lambda db, s, u: (portfolio_risk.analyze_portfolio(db, s, u, portfolio_id), 200))
 
+@router.get('/api/v1/portfolios/{portfolio_id}/optimize')
+def read_portfolio_optimization(req: Request, portfolio_id: UUID,
+                                method: Literal['risk_parity', 'min_variance'] = 'risk_parity',
+                                max_weight: float = Query(0.5, gt=0, le=1)):
+    import portfolio_risk
+    return portfolio_response(req, lambda db, s, u: (
+        portfolio_risk.optimize_portfolio(db, s, u, portfolio_id, method, max_weight), 200))
+
 @router.get('/api/v1/portfolios/{portfolio_id}/plans')
 def list_rebalance_plans(req:Request,portfolio_id:UUID,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
     def query(db,s,u):
