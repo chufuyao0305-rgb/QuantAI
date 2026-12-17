@@ -17,7 +17,7 @@ def downgrade():
     op.execute("""
     DO $$ BEGIN
       IF EXISTS (SELECT 1 FROM strategies WHERE kind = 'valuation_value') THEN
-        RAISE EXCEPTION 'valuation_value strategies present';
+        RAISE EXCEPTION 'valuation_value strategies present; refusing downgrade to preserve history';
       END IF;
     END $$;
     ALTER TABLE strategies DROP CONSTRAINT strategies_kind_check;

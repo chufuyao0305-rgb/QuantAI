@@ -65,7 +65,7 @@ try {
     try {
         $offline = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList "check_broker.py offline $probe" -PassThru
         if (!$offline.WaitForExit(30000)) {
-            $offline.Kill($true)
+            $offline.Kill()
             throw "Redis outage probe timed out"
         }
         if ($offline.ExitCode -ne 0) { throw "Unexpected outbox state during Redis outage" }
@@ -89,14 +89,14 @@ try {
             & ./node_modules/.bin/playwright.cmd test --config=playwright.identity.ts
         }
         foreach ($child in @($worker,$coordinator)) {
-            if ($child -and !$child.HasExited) { $child.Kill($true); $child.WaitForExit() }
+            if ($child -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() }
         }
         Set-Location $PSScriptRoot
         & $python check_process_health.py stopped
     }
 } finally {
     foreach ($child in @($worker,$coordinator)) {
-        if ($child -and !$child.HasExited) { $child.Kill($true); $child.WaitForExit() }
+        if ($child -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() }
     }
     if ($redis) { docker stop -t 2 $redis }
     if ($id) { docker stop -t 2 $id }

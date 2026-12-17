@@ -1,4 +1,5 @@
 # Ephemeral self-signed certificate. No certificate store or key files.
+if ($env:QA_DEV_CERT -and $env:QA_DEV_KEY) { return }
 $key = [System.Security.Cryptography.RSA]::Create(2048)
 $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
     "CN=localhost", $key, "SHA256", [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
