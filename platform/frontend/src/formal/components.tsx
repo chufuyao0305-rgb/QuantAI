@@ -1,17 +1,15 @@
 import type { ReactNode } from 'react'
 import { Alert, Tag } from 'antd'
-import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from './context'
 
-export type ConnectStatus = 'live' | 'partial' | 'none'
+export type ConnectStatus = 'live' | 'partial'
 
 export function StatusTag({ status }: { status: ConnectStatus }) {
   const { t } = useTranslation('formal')
   const meta: Record<ConnectStatus, { label: string; color?: string }> = {
     live: { label: t('ui.badgeLive'), color: 'success' },
     partial: { label: t('ui.badgePartial'), color: 'gold' },
-    none: { label: t('ui.badgeNone') },
   }
   return (
     <Tag color={meta[status].color} style={{ fontWeight: 500, marginInlineStart: 4 }} data-testid="connect-status">
@@ -29,7 +27,8 @@ export function FormalPage({
 }: {
   title: ReactNode
   desc?: ReactNode
-  status?: ConnectStatus
+  /** 传 null 时不展示接入状态徽标（如 404 页面）。 */
+  status?: ConnectStatus | null
   actions?: ReactNode
   children?: ReactNode
 }) {
@@ -39,7 +38,7 @@ export function FormalPage({
         <div style={{ minWidth: 0 }}>
           <h2 className="qa-page-title" data-testid="page-title">
             {title}
-            <StatusTag status={status} />
+            {status ? <StatusTag status={status} /> : null}
           </h2>
           {desc ? <p className="qa-page-desc">{desc}</p> : null}
         </div>
@@ -75,35 +74,4 @@ export function Guard({ perm, children }: { perm?: string; children: ReactNode }
     )
   }
   return <>{children}</>
-}
-
-export function UnconnectedPage({
-  title,
-  desc,
-  links,
-}: {
-  title: ReactNode
-  desc?: ReactNode
-  links?: { to: string; label: string }[]
-}) {
-  const { t } = useTranslation('formal')
-  return (
-    <FormalPage title={title} desc={desc} status="none">
-      <FormalPanel>
-        <Alert type="info" showIcon message={t('ui.unconnectedTitle')} description={t('ui.unconnectedDesc')} />
-      </FormalPanel>
-      {links && links.length > 0 ? (
-        <FormalPanel>
-          <div className="formal-related">
-            <span className="qa-dim">{t('ui.related')}：</span>
-            {links.map((l) => (
-              <Link key={l.to} to={l.to} className="qa-link">
-                {l.label}
-              </Link>
-            ))}
-          </div>
-        </FormalPanel>
-      ) : null}
-    </FormalPage>
-  )
 }

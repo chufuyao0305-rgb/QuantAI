@@ -9,10 +9,14 @@ export function useLoad<T>(path: string | null | undefined) {
   const { api, onExpired } = useFormal()
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
+  // path 为空表示尚无可查询的前置条件（如未选账户）：不得停留在加载态。
+  const [loading, setLoading] = useState(() => Boolean(path))
   const [revision, setRevision] = useState(0)
   useEffect(() => {
-    if (!path) return
+    if (!path) {
+      setLoading(false)
+      return
+    }
     let stale = false
     setLoading(true)
     setError('')

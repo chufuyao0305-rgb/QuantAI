@@ -3,7 +3,7 @@ import type { ComponentProps } from 'react'
 import { Alert, Button, Radio, Select, Spin } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from './context'
-import { FormalPage, FormalPanel, Guard, UnconnectedPage } from './components'
+import { FormalPage, FormalPanel, Guard } from './components'
 import i18n from './i18n'
 import DailyHistory from '@/identity/DailyHistory'
 
@@ -197,30 +197,7 @@ export function SettingsPreferencesPage() {
   )
 }
 
-export function UnconnectedRoute({
-  nav,
-  title,
-  desc,
-  links,
-}: {
-  nav?: string[]
-  title?: string
-  desc: string
-  links?: { to: string; label: string }[]
-}) {
-  const { t: tn } = useTranslation('translation')
-  const { t: tf } = useTranslation('formal')
-  const heading = nav ? nav.map((key) => (key.startsWith('nav.') ? tn(key) : tf(key))).join(' · ') : tf(title ?? '')
-  return (
-    <UnconnectedPage
-      title={heading}
-      desc={tf(desc)}
-      links={links?.map((l) => ({ to: l.to, label: tn(l.label) }))}
-    />
-  )
-}
-
 export function NotFoundPage() {
   const { t: tf } = useTranslation('formal')
-  return <FormalPage title={tf('title.notFound')} desc={tf('title.notFoundDesc')} status="none" />
+  return <FormalPage title={tf('title.notFound')} desc={tf('title.notFoundDesc')} status={null} />
 }

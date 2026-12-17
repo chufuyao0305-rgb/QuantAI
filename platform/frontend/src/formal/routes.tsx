@@ -44,7 +44,7 @@ export type FormalRoute = { path: string; element: ReactNode }
 const redirect = (from: string, to: string): FormalRoute => ({ path: from, element: <Navigate to={to} replace /> })
 /**
  * 正式前端路由表：路径与原型（src/App.tsx）一致，16 个一级菜单、37 条菜单路由与详情路由。
- * 已接入真实后端的页面挂载真实业务组件；尚未接入的页面保留路由并以「未接入」状态展示。
+ * 所有菜单路由均挂载真实业务组件（不再使用「未接入」占位）；接入状态徽标仅在需要说明的页面上展示。
  */
 export const formalRoutes: FormalRoute[] = [
   // 1 综合工作台
