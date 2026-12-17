@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ModelConnectivity, ModelUsage } from './modelManagement'
 import { Alert, Button, Descriptions, Input, Popconfirm, Select, Space, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -1270,6 +1271,7 @@ export function AiAdminModelsPage() {
       }
     >
       <Guard perm="models.read">
+        <ModelConnectivity />
         <Panel title={t('modelsTitle')} flush testId="model-configs-panel">
           <p className="qa-dim formal-note formal-inner-note">{t('modelsHint')}</p>
           <Loadable loading={loading} error={error} reload={reload}>
@@ -1422,6 +1424,7 @@ export function AiAdminUsagePage() {
       }
     >
       <Guard perm="budgets.read">
+        <ModelUsage />
         <Loadable loading={loading} error={error} reload={reload}>
           {data && (
             <>

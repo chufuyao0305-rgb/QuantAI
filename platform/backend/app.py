@@ -1094,6 +1094,27 @@ def get_budget(req: Request):
     return authenticated(req,'budget_read',task_handler=lookup,permission='budgets.read')
 
 
+@app.get('/api/v1/model-usage')
+def model_usage(req: Request, model: UUID | None = None, member: UUID | None = None,
+                task: UUID | None = None, offset: int = Query(default=0, ge=0, le=100000)):
+    import model_management
+    def lookup(db, space, user):
+        return reply(req, model_management.usage(db, space, str(model) if model else None, member, task, offset))
+    return authenticated(req, 'model_usage', task_handler=lookup, permission='budgets.read')
+
+
+@app.post('/api/v1/model-connectivity/{provider}')
+def model_connectivity(req: Request, provider: str):
+    import model_management
+    def check(db, space, user):
+        if provider not in ('offline-fixture', 'deepseek'):
+            return reply(req, status=422, code='INVALID_PROVIDER')
+        result = model_management.connectivity(provider)
+        audit(db, req, 'model_connectivity_checked', user, space)
+        return reply(req, result)
+    return authenticated(req, 'model_connectivity', task_handler=check, permission='models.manage')
+
+
 @app.put('/api/v1/budgets')
 def put_budget(req: Request, body: research_budgets.Policy):
     import research_budgets as budgets

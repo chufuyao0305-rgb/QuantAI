@@ -3,6 +3,18 @@
  * 业务组件文案沿用 src/identity 内的词条；菜单名沿用原型的 translation 词条。
  */
 export const formalZh = {
+  'model.test': '测试连接',
+  'model.testHint': '离线配置仅检查本地能力；DeepSeek 检查鉴权与接口可达性，不调用推理，不代表推理已验证。',
+  'model.OFFLINE_READY': '离线配置可用，无外部调用',
+  'model.DEEPSEEK_DISABLED': 'DeepSeek 未启用或未配置服务端凭据',
+  'model.PROVIDER_READY': '供应商接口连接及鉴权成功（未测试推理）',
+  'model.PROVIDER_AUTH_FAILED': '供应商鉴权失败，请检查服务端凭据',
+  'model.PROVIDER_UNAVAILABLE': '供应商连接失败或暂不可用',
+  'model.usage': '模型任务用量明细',
+  'model.capHint': '以下上限为所有工作区共享的 DeepSeek 上海自然月额度；下方明细仅属于当前工作区、包含历史任务。工作区研究预算按 UTC 月单独管理。金额单位 CNY。筛选请输入对应 UUID。',
+  'model.cap': '共享月上限', 'model.actual': '实际消耗', 'model.pending': '预留金额', 'model.remaining': '共享剩余额度',
+  'model.model': '模型版本', 'model.member': '成员 ID', 'model.task': '任务 ID', 'model.filter': '筛选 / 刷新',
+  'model.previous': '上一页', 'model.next': '下一页',
   'progress.title': 'Agent / 节点执行进度',
   'progress.started': '开始时间',
   'progress.ended': '结束时间',
@@ -319,6 +331,18 @@ export const formalZh = {
 export type FormalKey = keyof typeof formalZh
 
 export const formalEn: Record<FormalKey, string> = {
+  'model.test': 'Test connection',
+  'model.testHint': 'Offline checks local capability only. DeepSeek checks authentication and reachability without inference; inference remains unverified.',
+  'model.OFFLINE_READY': 'Offline configuration ready; no external calls',
+  'model.DEEPSEEK_DISABLED': 'DeepSeek disabled or server credential missing',
+  'model.PROVIDER_READY': 'Provider reachable and authenticated; inference not tested',
+  'model.PROVIDER_AUTH_FAILED': 'Provider authentication failed; check server credential',
+  'model.PROVIDER_UNAVAILABLE': 'Provider unreachable or unavailable',
+  'model.usage': 'Model task usage',
+  'model.capHint': 'DeepSeek totals share a calendar-month cap across all workspaces in Asia/Shanghai. Task history below belongs only to this workspace. Workspace research budgets use UTC months separately. Amounts in CNY. Filters accept UUIDs.',
+  'model.cap': 'Shared monthly cap', 'model.actual': 'Actual cost', 'model.pending': 'Reserved cost', 'model.remaining': 'Shared remaining',
+  'model.model': 'Model version', 'model.member': 'Member ID', 'model.task': 'Task ID', 'model.filter': 'Filter / refresh',
+  'model.previous': 'Previous', 'model.next': 'Next',
   'progress.title': 'Agent / node progress',
   'progress.started': 'Started at',
   'progress.ended': 'Ended at',

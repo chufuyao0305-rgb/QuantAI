@@ -30,6 +30,7 @@ try {
     & $python -m alembic upgrade head
     if (!$BrowserOnly) {
     $testOptions = @()
+    & $python -m pytest -q --tb=short -p no:cacheprovider test_model_management.py
     if ($SyntheticOnly) {
         # Do not consume a local personal capture or opt into a live probe.
         $testOptions = @('-k', 'not test_personal_sample and not test_live_online_probe')
