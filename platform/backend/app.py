@@ -618,6 +618,26 @@ def realtime_quote(req: Request, instrument_id: UUID):
     return reply(req, dict(data, instrument_id=str(instrument_id)))
 
 
+@app.get("/api/v1/instruments/{instrument_id}/fundamental-disclosures")
+def fundamental_disclosures(req: Request, instrument_id: UUID, limit: int = Query(default=20, ge=1, le=50)):
+    import pit_backtest
+    import stock_research
+
+    def lookup(db, space, user):
+        if not sample_access(space):
+            return reply(req, status=403, code="forbidden")
+        rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
+        if not rows:
+            return reply(req, status=404, code="missing")
+        try:
+            data = stock_research.fundamental_disclosures(db, space, rows[0]["local_symbol"], limit, pit_backtest.load)
+        except (ValueError, OSError) as error:
+            code = str(error) if str(error).startswith("PIT_") else "PIT_DATASET_CHANGED"
+            return reply(req, status=409, code=code)
+        return reply(req, dict(data, instrument_id=str(instrument_id)))
+    return authenticated(req, "fundamental_disclosures", task_handler=lookup, permission="snapshots.manage")
+
+
 @app.get("/api/v1/calendars/{version_id}")
 def calendar_detail(req: Request, version_id: UUID, start_date: date | None = None,
                     end_date: date | None = None, as_of: datetime | None = None):
