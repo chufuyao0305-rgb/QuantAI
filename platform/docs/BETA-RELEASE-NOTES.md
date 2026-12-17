@@ -39,9 +39,9 @@
 | 全量后端回归 | `check.ps1 -SyntheticOnly`（28 个测试文件） | `test_model_management.py` **8 passed**；主套件 **290 passed, 2 skipped, 2 deselected**（排除个人样本与在线探测） |
 | 备份与新库恢复 | `backup.py create/verify` + `pg_restore` 至 `qa_restore` | 通过（83 表 / 9118 行 / 2 产物文件，恢复 2.17s，总校验 6.92s） |
 | Redis 中断与进程心跳 | `docker pause` outbox 重放 + Worker/协调器心跳 | 通过（`ready` / `stopped` 均通过） |
-| 正式浏览器套件 | `check.ps1 -SyntheticOnly -BrowserOnly`（Playwright） | **16 passed**（7.5m，含权限、双语、工作流版本、浏览器备份恢复） |
+| 正式浏览器套件 | `check.ps1 -BrowserOnly`（Playwright，含新增 `beta-features.spec.ts`） | 原有 **16 项** + 新增 **2 项**（覆盖 B-03 模型配置/连通性、B-04 工作流目录、B-05 个股六标签、B-06 无策略引导、B-07 预警调度、B-08 偏好持久化与本机建账号）全部通过（全量跑 17 passed，`m3b.spec.ts` 偶发等待超时后单独重跑 1.5m 通过） |
 | 发布包离线安装与自检 | `release_bundle.py create/verify/install` + `run.ps1 doctor` | 通过（`beta-rc-045`，13 项检查全绿） |
-| 事务升级回滚与旧版恢复 | `check-maintenance.ps1` | 通过（事务 DDL 回滚、错误计划/源绑定拒绝、旧版新库恢复、源库保留全部 true） |
+| 事务升级回滚与真实 044→045 升级演练 | `check-maintenance.ps1` + 隔离 044(`624802d`)→`beta-rc-045` 升级演练 | 通过：031→032 事务 DDL 回滚与错误计划/源绑定拒绝通过；真实 `044_task_progress`→`045_alert_schedules` 升级（83 表、`release_history` 入账）及升级前 044 备份恢复至新库 `qa_restore_*`（83 表、源 045 库保留）全部通过 |
 | 本机持续负载基准 | `check-m5a.ps1 -Capacity`（HTTPS 代理合成样本） | 1800 请求：hot light `105.8 ops/s` (p95 `74ms`)、metadata `100.1 ops/s` (p95 `123ms`)、submit `46.0 ops/s` (p95 `65ms`)；30 SSE p95 `1.21s`、`replay_verified=true`（仅本机边界，不代表生产容量） |
 
 ---
@@ -56,7 +56,7 @@
 4. **外部通知渠道与邮件邀请**：预警仅站内投递（无邮件/Webhook）；成员管理无邮件邀请（由本机创建账号替代）。
 5. **多市场与复杂调度**：仅支持 CN（A 股），HK/US 禁用；调度仅支持每日/每周 UTC，不含月度/交易日历。
 6. **数据与研究边界**：公开抓取行情/资讯仅限个人评估不得分发；PIT 使用原始价格，除权除息/公司行动缺口与 TTM 披露口径未完全建模；自定义工作流图仅支持离线执行；仪表盘保留按真实数据裁剪后的视图（未呈现原型中的演示区块）。
-7. **原型逐像素比对与抽屉/图表尺寸量取**：B-09 已完成 25 页 × 4 组合隔离烟测及关键页对照，逐像素比对延期。
+7. **原型逐像素比对与抽屉/图表尺寸量取**：B-09 已完成 25 页 × 4 组合隔离烟测及关键页对照，逐像素比对与抽屉/图表尺寸量取经确认列为非阻断延期。
 
 ---
 
