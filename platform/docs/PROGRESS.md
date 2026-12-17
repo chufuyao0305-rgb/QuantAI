@@ -685,3 +685,10 @@ Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取
 2026-12-16 备份页可用化（D-053）：备份页始终展示应用/演练能力状态与操作入口；列表回传 configured/operator_ok；修正「仅 CLI」文案；不默认接常驻库。前端 typecheck 与未配置列表断言通过。
 2026-12-16 完整隔离回归（D-051–053 后）：`check.ps1 -SyntheticOnly` 后端 280 passed/2 skipped/2 deselected、迁移/备份恢复/Redis 重放通过；浏览器初跑因沙箱 Playwright 路径与两处 UI 回归失败。修复：① 切换回测引擎时仅在策略不兼容时清空选择（M2 Qlib）；② 工作流发布后用 setData 合并版本且列表重载不卸载编辑器。针对性 BrowserOnly 2 passed；前端 typecheck 通过。
 2026-12-16 工程收尾（D-049 遗留）：`requirements-qlib-win-py311.lock.txt` 补 `baostock==0.9.4`；本机 `.tmp/m5a-wheelhouse/qlib` 下载 baostock wheel（`--no-deps`）；py311 备选 venv `pip check` 与 `import baostock` 通过。
+2026-12-16 常驻本机验收：常驻库 `007_quality`→`043_schedule_kinds`；空库 bootstrap `local-admin`；API/Worker/前端 HTTPS 已起。页面核对：调度含资讯/在线/时点三行、工作流侧栏+详情+编辑器、备份页双能力「未配置」提示。估值因子闭环需先导入行情/时点数据，本轮空库未跑。
+2026-12-16 常驻本机估值因子闭环：工作区 A Research 提交 `pit_prepare`（000001.SZ/600519.SH，2026-10-31—12-15）成功 → 数据集 `3511f79d-…`（64 bar + 64 估值 + 763 财报，20 请求）；创建 `valuation_value(pe_ttm/top1/hold5)`，baseline 提交返回 `PIT_ENGINE_REQUIRED`；PIT 回测成功（mode=`point_in_time`/`synthetic=false`，32 会话/13 单，收益约 1.66%，restrictions 含 `scraped_public_unlicensed`/`personal_only`）。仅本机个人评估，非常驻生产验收。
+2026-12-16 测试版计划执行中：建立BETA-FUNCTION-MATRIX路由静态清单（细项核对未完成）；B-02新增044任务事件payload迁移、图节点/内置模型步骤事件、详情步骤表和非终态自动刷新。前端typecheck、隔离043→044→043→044及工作流/幂等/取消回放5项通过。浏览器和完整回归未运行；不改常驻库。B-01与B-02均未结项，B-03—13待执行。
+
+2026-12-17 B-03开发完成：模型页连通性检查（固定DeepSeek鉴权GET、8秒/无重试/无推理）与工作区用量明细（模型版本/成员/任务筛选、分页）；共享20元上海月上限和工作区UTC月预算分别展示。隔离迁移往返、模型管理专项及既有模型权限共9 passed；前端typecheck/build通过。真实供应商未调用、常驻库未改；浏览器及完整回归留待B-11。
+
+2026-12-17 B-02开发完成：任务事件新增 payload（044迁移，旧事件默认 `{}`），SSE 回放与任务详情返回节点 payload 及创建时间；AI 运行详情展示 Agent/节点步骤、开始结束时间，非终态任务 3 秒刷新，失败或取消的未完成步骤显示为对应终态而非成功。隔离空库 head→043→head 往返（含 044），目标后端专项（模型管理、任务、工作流、模型）31 passed；前端 typecheck/build 通过。浏览器刷新/SSE 重连与完整回归留待B-11；常驻库未改。
