@@ -706,3 +706,5 @@ Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取
 2026-12-17 B-09部分完成：删除未接入占位死代码（UnconnectedPage/UnconnectedRoute）及 ui.badgeNone、ui.unconnected* 词条，404 页面不再显示徽标，ConnectStatus 收窄为 live/partial；修复 useLoad 在路径为空（如未选账户）时永久停留加载态的问题，影响委托等依赖账户选择的页面，复测显示“暂无模拟账户”空状态。隔离烟测（临时 PostgreSQL/Redis、uvicorn、Vite HTTPS、Playwright，不碰常驻库）：25 页 × 4 组合（admin 中文浅色/英文深色，researcher 中文深色，viewer 英文浅色）无阻塞、无未接入文案、无页面级 5xx；截图已人工抽查。前端 typecheck/build 通过。未做：逐页原型像素比对与抽屉、图表尺寸核对，转 B-11；差异（权限键文案、受限页面冗余 403 请求、健康就绪 503 环境限制）登记于矩阵。
 
 2026-12-17 B-09 第二轮（原型对照）：对照原型截图（mock，无后端）与正式版截图，覆盖仪表盘、行情列表、新建回测、调度计划、偏好、成员及 25 个路由标题。修复：新建回测无可用策略时补充“运行按钮暂不可用”提示与前往策略中心入口（identity/Backtests.tsx 中英词条）；调度表“上次/下次运行”“启用”列固定宽度，消除表头竖排断字；调度计划、备份恢复标题统一为“一级 · 二级”。差异（仪表盘裁剪、行情列、标题层级、抽屉与图表尺寸）已逐项登记于 BETA-FUNCTION-MATRIX.md。隔离烟测复测回测新建与调度页无阻塞；前端 typecheck/build 通过。B-09 仍为部分完成：逐页像素比对与抽屉/图表尺寸量取转 B-11。
+
+2026-12-17 B-10完成：新增 platform/docs/BETA-USER-GUIDE.md（测试版使用手册与首次启动指引），覆盖能力清单与默认禁用项配置条件、Windows 本机首次安装/迁移（045）/bootstrap/启停、数据导入与研究回测路径、网页演练/应用备份配置与新库恢复（明确声明仅写入新库与新目录、不自动切流）、已知限制与 045 回退须知；同步更新 platform/README.md（修正 20 元上海自然月共享预算与最新迁移号并链接手册）、platform/docs/README.md 与 BETA-RELEASE-PLAN.md。

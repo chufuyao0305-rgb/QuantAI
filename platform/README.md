@@ -1,5 +1,7 @@
 # QuantAI 本机开发
 
+> 首次安装、能力清单、已知限制与网页备份/新库恢复步骤，请先阅读 [测试版使用手册与首次启动指引](docs/BETA-USER-GUIDE.md)。
+
 前端与后端为独立工程；正式应用为默认首页，Mock原型独立保留。
 
 ```text
@@ -47,7 +49,7 @@ npm run build
 
 管理员在数据源配置导入48会话合成研究样本，任务完成后刷新研究输入；配置离线模型和预算，再按“选股证据快照→候选研究→预检与提交→报告→创建策略→回测”操作。报告与回测均可打开原股票证据详情和导出JSON。研究员可研究和回测，策略创建保留管理员权限。所有结果均限合成探索，严格模式不可用。
 
-Qlib使用独立`.venv-m0-qlib/Scripts/python.exe`及只读`../references/qlib/scripts/dump_bin.py`，准备方式与锁定依赖见[引擎环境说明](experiments/m0/README.md)。后端通用requirements不包含该独立环境；新机器需先准备它，集中验收包含真实本机Qlib调用。运行前用后端既有方式执行`alembic upgrade head`，当前迁移至023。
+Qlib使用独立`.venv-m0-qlib/Scripts/python.exe`及只读`../references/qlib/scripts/dump_bin.py`，准备方式与锁定依赖见[引擎环境说明](experiments/m0/README.md)。后端通用requirements不包含该独立环境；新机器需先准备它，集中验收包含真实本机Qlib调用。运行前用后端既有方式执行`alembic upgrade head`（当前最新迁移为 `045_alert_schedules`）。
 
 阶段验收与范围见[M2结算](docs/M2-CLOSEOUT.md)，不由本机合成结果推断真实模型、行情或生产上线已验证。
 
@@ -63,7 +65,7 @@ API 进程显式设置 `QUANTAI_LIVE_MODELS_ENABLED=1` 和 `DEEPSEEK_API_KEY` �
 
 升级数据库到 `033_live_model_calls` 后，为 API 和 Worker 设置 `QUANTAI_TRADINGAGENTS_LIVE_ENABLED=1` 和服务端 `DEEPSEEK_API_KEY`。在「AI 研究 → 新建」或「联合选股」里选择 DeepSeek Flash、预检并提交。单股研究使用所选快照中截至研究日期的日线。联合选股使用已登记预测中入选候选的行情证据，现有股票池仍为合成股票池，模型解读随候选结果保存。
 
-单股研究、联合选股和历史行情手动分析共用数据库中的首轮 10 元预算。每个任务或手动分析请求最多发出一次模型调用。请求前按 DeepSeek Flash 峰值未缓存输入定价和输出上限预留费用，取得有效 Token 用量后按峰值费率重算。发生超时、取消或缺少有效用量时保留预留额，以覆盖服务商可能已经计费的情况。报告中的金额是峰值估算，账号实际扣款以 DeepSeek 账单为准。原有手动行情分析由自己的启用开关控制。
+单股研究、联合选股和历史行情手动分析共用数据库中的 **20 元/上海自然月** 共享预算（旧文档中的首轮 10 元上限已更新）。每个任务或手动分析请求最多发出一次模型调用。请求前按 DeepSeek Flash 峰值未缓存输入定价和输出上限预留费用，取得有效 Token 用量后按峰值费率重算。发生超时、取消或缺少有效用量时保留预留额，以覆盖服务商可能已经计费的情况。报告中的金额是峰值估算，账号实际扣款以 DeepSeek 账单为准。原有手动行情分析由自己的启用开关控制。
 
 ## M5-A 本机发布与维护
 
