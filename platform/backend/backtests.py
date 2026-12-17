@@ -13,6 +13,8 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
                      dict(space=space, id=strategy_id)).first()
     if row is None:
         raise ValueError('STRATEGY_MISSING')
+    if pit_dataset_id is not None and engine != 'pit':
+        raise ValueError('PIT_DATASET_NOT_ALLOWED')
     if row.kind == 'valuation_value':
         if engine != 'pit':
             raise ValueError('PIT_ENGINE_REQUIRED')
@@ -28,7 +30,9 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
         WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='backtest'
           AND t.idempotency_key=:key"""), dict(space=space,user=user,key=key)).first()
     if existing:
-        if str(existing.strategy_id) != str(strategy_id) or existing.config.get('engine','baseline') != engine:
+        expected_dataset = str(pit_dataset_id) if pit_dataset_id is not None else None
+        if (str(existing.strategy_id) != str(strategy_id) or existing.config.get('engine','baseline') != engine
+                or existing.config.get('pit_dataset_id') != expected_dataset):
             raise ValueError('IDEMPOTENCY_CONFLICT')
         return str(existing.id), False
     if row.provenance:

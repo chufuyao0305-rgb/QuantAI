@@ -99,6 +99,50 @@ def test_qlib_worker_result_and_engine_idempotency(client):
     assert result['external_calls'] == 0 and result['synthetic'] is True
     assert len(result['artifact_sha256']) == 64
 
+
+def insert_pit_dataset(space):
+    with engine.begin() as db:
+        return str(db.scalar(text("""INSERT INTO pit_datasets(workspace_id,version,size_bytes,instrument_count,start_date,end_date)
+            VALUES (:space,:version,1,1,'2024-01-01','2024-01-31') RETURNING id"""),
+            dict(space=space, version='pit-' + str(uuid4()))))
+
+
+def test_pit_engine_submission_boundaries(client):
+    space, _ = sign_in(client)
+    momentum = make_strategy(client).json()['data']
+    valuation = client.post('/api/v1/strategies', json=dict(name='Value', kind='valuation_value',
+                                                            params=dict(field='pe_ttm', top_n=1, hold_days=5))).json()['data']
+    dataset_a = insert_pit_dataset(space)
+    dataset_b = insert_pit_dataset(space)
+
+    def post(body, key=None):
+        return client.post('/api/v1/backtests', json=body, headers={'Idempotency-Key': key or str(uuid4())})
+
+    # A PIT dataset is only meaningful for the pit engine; it must not be silently recorded on other engines.
+    assert post(dict(strategy_id=momentum['id'], engine='baseline', pit_dataset_id=dataset_a)).status_code == 422
+    assert post(dict(strategy_id=momentum['id'], engine='qlib', pit_dataset_id=dataset_a)).status_code == 422
+    # The pit engine cannot run through the versioned (strategy_version_id) path.
+    assert post(dict(strategy_version_id=str(uuid4()), engine='pit', pit_dataset_id=dataset_a)).status_code == 422
+    # Valuation strategies are refused unless the pit engine is selected.
+    refused = post(dict(strategy_id=valuation['id'], engine='baseline'))
+    assert refused.status_code == 409 and refused.json()['error']['code'] == 'PIT_ENGINE_REQUIRED'
+    # The pit engine requires an existing dataset in this workspace.
+    missing = post(dict(strategy_id=momentum['id'], engine='pit'))
+    assert missing.status_code == 409 and missing.json()['error']['code'] == 'PIT_DATASET_REQUIRED'
+    unknown = post(dict(strategy_id=momentum['id'], engine='pit', pit_dataset_id=str(uuid4())))
+    assert unknown.status_code == 409 and unknown.json()['error']['code'] == 'PIT_DATASET_MISSING'
+    # Same idempotency key with a different dataset is a conflict, not a silent reuse.
+    key = str(uuid4())
+    first = post(dict(strategy_id=momentum['id'], engine='pit', pit_dataset_id=dataset_a), key)
+    assert first.status_code == 202
+    task = first.json()['data']['task_id']
+    assert post(dict(strategy_id=momentum['id'], engine='pit', pit_dataset_id=dataset_a), key).json()['data']['task_id'] == task
+    conflict = post(dict(strategy_id=momentum['id'], engine='pit', pit_dataset_id=dataset_b), key)
+    assert conflict.status_code == 409 and conflict.json()['error']['code'] == 'IDEMPOTENCY_CONFLICT'
+    # Valuation strategies run on the pit engine when a dataset is bound.
+    valued = post(dict(strategy_id=valuation['id'], engine='pit', pit_dataset_id=dataset_b))
+    assert valued.status_code == 202
+
 @pytest.mark.parametrize('fixture_version',['fixture-v1','fixture-v2'])
 def test_report_strategy_backtest_provenance(client,monkeypatch,tmp_path,fixture_version):
     import snapshots

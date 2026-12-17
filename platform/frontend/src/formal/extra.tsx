@@ -1127,7 +1127,14 @@ export function StrategyDetailPage() {
                 </Descriptions.Item>
               </Descriptions>
               <div className="formal-row-actions">
-                <Button size="small" onClick={() => navigate('/backtests/new?strategy=' + strategy.id)}>
+                <Button
+                  size="small"
+                  onClick={() =>
+                    navigate(
+                      '/backtests/new?strategy=' + strategy.id + (strategy.kind === 'valuation_value' ? '&engine=pit' : ''),
+                    )
+                  }
+                >
                   {t('strategyBacktest')}
                 </Button>
               </div>
@@ -1179,8 +1186,18 @@ export function StrategyDetailPage() {
 
 type BacktestResult = {
   kind?: string
-  input_evidence?: { dataset_version_id: string; dataset_sha256: string; as_of: string }
+  mode?: string
+  synthetic?: boolean
+  input_evidence?: {
+    dataset_version_id?: string
+    dataset_sha256?: string
+    as_of?: string
+    pit_dataset_id?: string
+    instrument_count?: number
+    valuation_source?: string | null
+  }
   risks?: string[]
+  uncertainties?: string[]
   execution?: Record<string, unknown>
   metrics?: { orders: number; sessions: number; final_cash: number; return_rate: number; final_equity?: number }
   orders?: { side: string; instrument_id: string; date: string; price: number; shares: number; fee: number }[]
@@ -1260,9 +1277,15 @@ export function BacktestDetailPage() {
               )}
               {view && (
                 <>
-                  <Alert type="warning" showIcon message={t('backtestExploratory')} />
-                  {view.risks && view.risks.length > 0 && (
-                    <p className="qa-dim formal-note">{view.risks.map((r) => term(t, r)).join(' · ')}</p>
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message={view.mode === 'point_in_time' ? t('backtestPitScope') : t('backtestExploratory')}
+                  />
+                  {[...(view.risks ?? []), ...(view.uncertainties ?? [])].length > 0 && (
+                    <p className="qa-dim formal-note">
+                      {[...(view.risks ?? []), ...(view.uncertainties ?? [])].map((r) => term(t, r)).join(' · ')}
+                    </p>
                   )}
                   <div className="formal-grid-2">
                     <Panel title={t('backtestEquity')} flush testId="backtest-equity">
@@ -1299,13 +1322,29 @@ export function BacktestDetailPage() {
                     </Panel>
                   </div>
                   <Panel title={t('backtestEvidence')}>
-                    {view.input_evidence && (
+                    {view.input_evidence?.pit_dataset_id && (
+                      <p className="qa-dim formal-note">
+                        {t('backtestPitEvidence')}:{' '}
+                        <span className="qa-mono qa-small">
+                          {view.input_evidence.pit_dataset_id} · {view.input_evidence.instrument_count ?? '—'} ·{' '}
+                          {view.input_evidence.as_of ?? '—'} · {view.input_evidence.valuation_source ?? '—'}
+                        </span>
+                      </p>
+                    )}
+                    {view.input_evidence && !view.input_evidence.pit_dataset_id && (
                       <p className="qa-dim formal-note">
                         {t('backtestInputEvidence')}:{' '}
                         <span className="qa-mono qa-small">
                           {view.input_evidence.dataset_version_id} · {view.input_evidence.dataset_sha256} ·{' '}
                           {view.input_evidence.as_of}
                         </span>
+                      </p>
+                    )}
+                    {typeof view.strategy?.id === 'string' && (
+                      <p className="formal-note">
+                        <Link to={'/strategies/' + view.strategy.id} className="qa-link">
+                          {t('backtestOpenStrategy')}
+                        </Link>
                       </p>
                     )}
                     <pre className="formal-pre">{JSON.stringify({ result_sha256: detail.data?.result_sha256, reproducible: detail.data?.reproducible, reason: detail.data?.reason, strategy: view.strategy }, null, 2)}</pre>
@@ -2761,6 +2800,7 @@ export function BacktestNewPage() {
               </Button>
             </div>
           </Loadable>
+          {engine === 'pit' && <Alert type="info" showIcon message={t('backtestPitScope')} />}
           {engine === 'pit' && (
             <Panel title={t('backtestPitDataset')} flush>
               <div style={{ padding: 12 }}>

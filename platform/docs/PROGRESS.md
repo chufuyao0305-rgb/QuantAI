@@ -696,3 +696,5 @@ Worker在数据库事务外启动隔离Node子进程，每0.5秒检查租约/取
 2026-12-17 B-04开发完成：工作流版本只读发布（无更新/删除路由），图定义冻结进分析输入；自定义图与内置 v1 的在线组合在预检返回 ANALYSIS_MODE_MISMATCH。新建页在线模式仅对内置 v2 可选，不再把请求偷换为 v2；编辑器发布前镜像服务端校验并列出原因；在线文案统一为上海自然月 20 元共享预算。新增 test_workflow_admission.py 11 项（含 test_research_admission、test_workflow_versions）隔离通过；前端 typecheck/build 通过。浏览器工作流用例与完整回归留待B-11；常驻库未改。
 
 2026-12-17 B-05开发完成：个股详情六标签接入真实证据：财务标签读取工作区最新含该证券的时点数据集（新增 GET /instruments/{id}/fundamental-disclosures，按披露日期 plrq 倒序，非 A 股/无数据集/数据集不含该证券分别返回原因）；资讯标签按证券代码精确匹配并展示截止时点与合成标记；量化标签明示原始价格口径与预测仅覆盖合成证券；研究报告修正列名并补空状态。新增 test_stock_research.py（纯函数过滤与缺失分支、合成证券不借用、跨工作区隔离）隔离测试 35 passed（含 test_snapshots、test_pit_data，2 项按既有条件跳过）；前端 typecheck/build 通过。浏览器与完整回归留待 B-11；常驻库未改。
+
+2026-12-17 B-06开发完成：回测提交边界收紧——pit_dataset_id 仅允许 pit 引擎，pit 不走版本化策略路径，同一幂等键不得复用到不同数据集（422/409 明确代码）；回测详情按 mode 区分「时点回测」与「合成探索」提示，PIT 限制与不确定项中英文展示，PIT 溯源显示数据集 id/标的数/截止日/估值来源，并可回链策略；估值策略从策略详情进入回测自动选择 pit 引擎；新建页选 PIT 时说明数据范围。隔离环境（postgres+redis 容器）test_backtests、test_pit_backtest、test_workflow_admission、test_stock_research、test_model_management 共 30 passed；前端 typecheck/build 通过。已知限制：模拟委托列表无法反向跳转来源调仓计划（需 paper_orders 来源字段迁移，已登记矩阵）；浏览器用例与完整回归留待 B-11；常驻库未改。

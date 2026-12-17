@@ -1398,6 +1398,8 @@ class BacktestSubmit(BaseModel, extra='forbid'):
     @model_validator(mode='after')
     def selection(self):
         if (self.strategy_id is None)==(self.strategy_version_id is None): raise ValueError('choose one strategy reference')
+        if self.pit_dataset_id is not None and self.engine!='pit': raise ValueError('PIT_DATASET_NOT_ALLOWED')
+        if self.engine=='pit' and self.strategy_version_id is not None: raise ValueError('PIT_ENGINE_STRATEGY_ID_REQUIRED')
         return self
 
 
