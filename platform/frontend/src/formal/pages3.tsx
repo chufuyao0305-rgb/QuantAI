@@ -417,7 +417,7 @@ export function JointScreensPage() {
     >
       <Guard perm="joint.manage">
         <Alert type="warning" showIcon message={mode === 'deepseek_live'
-          ? (language === 'zh' ? '入选候选的合成日线将发送给 DeepSeek，共用首轮 10 元预算。' : 'Selected candidates’ synthetic bars are sent to DeepSeek under the shared CNY 10 rollout budget.')
+          ? (language === 'zh' ? '入选候选的合成日线将发送给 DeepSeek，共用上海自然月 20 元共享预算。' : 'Selected candidates’ synthetic bars are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).')
           : t('jointHint')} />
         <Select aria-label="Model transport" value={mode} onChange={setMode} disabled={busy} options={[
           { value: 'offline_contract', label: language === 'zh' ? '离线测试' : 'Offline test' },

@@ -266,6 +266,11 @@ export function AiNewPage() {
     setActionError('')
   }, [snapshot, model, mode, workflow])
 
+  // Only the built-in v2 workflow has a live contract; any other selection falls back to offline.
+  useEffect(() => {
+    if (workflow !== 'offline-evidence-v2') setMode('offline_contract')
+  }, [workflow])
+
   const snapshots = (inputs.data?.items ?? []).filter((v) => (mode === 'deepseek_live' || v.source_id === 'fixture') && v.manifest && v.instrument_id && (!instrument || v.instrument_id === instrument))
   const modelItems = models.data?.items ?? []
   const selected = snapshots.find((s) => s.id === snapshot)
@@ -290,7 +295,7 @@ export function AiNewPage() {
         as_of: selected.manifest.end_date,
         language,
         mode,
-        workflow_version_id: mode === 'deepseek_live' ? 'offline-evidence-v2' : workflow,
+        workflow_version_id: workflow,
       })
       setHash(result.input_hash)
       setEstimatedAmount(result.estimated_amount)
@@ -318,7 +323,7 @@ export function AiNewPage() {
           as_of: selected.manifest.end_date,
           language,
           mode,
-          workflow_version_id: mode === 'deepseek_live' ? 'offline-evidence-v2' : workflow,
+          workflow_version_id: workflow,
           precheck_token: token,
         },
         submitKey.current,
@@ -346,11 +351,11 @@ export function AiNewPage() {
       <Guard perm="analyses.submit">
         <Panel title={t('admissionTitle')} testId="ai-new-panel">
           <p className="qa-dim formal-note">{mode === 'deepseek_live'
-            ? (language === 'zh' ? '所选快照日线将发送给 DeepSeek，共用首轮 10 元预算。' : 'The selected daily bars are sent to DeepSeek under the shared CNY 10 rollout budget.')
+            ? (language === 'zh' ? '所选快照日线将发送给 DeepSeek，共用上海自然月 20 元共享预算。' : 'The selected daily bars are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).')
             : t('admissionHint')}</p>
           <Select aria-label="Model transport" value={mode} onChange={setMode} disabled={busy} options={[
             { value: 'offline_contract', label: language === 'zh' ? '离线测试' : 'Offline test' },
-            { value: 'deepseek_live', label: 'DeepSeek Flash', disabled: !workflow.startsWith('offline-evidence-') },
+            { value: 'deepseek_live', label: 'DeepSeek Flash', disabled: workflow !== 'offline-evidence-v2' },
           ]} />
           <Loadable loading={inputs.loading || models.loading} error={inputs.error || models.error} reload={reloadAll}>
             {snapshots.length === 0 || modelItems.length === 0 ? (

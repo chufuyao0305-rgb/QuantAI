@@ -17,7 +17,7 @@ export const dailyZh = {
   dayReset: '完整区间', rangeError: '开始日期不能晚于结束日期。', closeHistory: '关闭详情',
   snapshotKey: '快照 ID', chartDirection: '红涨绿跌，按收盘与开盘比较', basisLabel: '价格口径',
   exportMarketEvidence: '导出真实行情证据报告 JSON',
-  deepseekAnalyze: '用 DeepSeek 分析', deepseekConfirm: '将所选日线发送给 DeepSeek？费用计入 10 元共享预算。',
+  deepseekAnalyze: '用 DeepSeek 分析', deepseekConfirm: '将所选日线发送给 DeepSeek？费用计入上海自然月 20 元共享预算。',
   deepseekExport: '导出 DeepSeek 报告 JSON', deepseekUsage: '模型与 Token 用量',
   LIVE_MODEL_BUDGET_EXCEEDED: 'DeepSeek 共享预算余额不足。',
   DEEPSEEK_DISABLED: '本机未启用 DeepSeek。', DEEPSEEK_FAILED: 'DeepSeek 请求失败，未自动重试。',

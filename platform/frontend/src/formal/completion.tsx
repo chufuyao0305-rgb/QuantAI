@@ -56,6 +56,32 @@ function isBuiltin(row: Workflow) {
   return !row.nodes && !row.graph
 }
 
+// Mirrors the server's publish rules so authors see reasons before submitting; the server remains authoritative.
+function graphProblems(graph: GraphNode[]): string[] {
+  const byId = new Map(graph.map((node) => [node.id, node]))
+  const problems = new Set<string>()
+  if (!graph.some((node) => node.kind === 'model')) problems.add('workflow.problem.noModel')
+  for (const node of graph) {
+    const deps = node.dependencies
+    if (deps.some((dependency) => !byId.has(dependency))) problems.add('workflow.problem.missingDependency')
+    if (node.kind === 'evidence' && deps.length) problems.add('workflow.problem.evidenceDependency')
+    if (node.kind === 'prompt' && (!deps.length || !(node.prompt ?? '').trim())) problems.add('workflow.problem.promptInput')
+    if (node.kind === 'model' && (deps.length !== 1 || byId.get(deps[0])?.kind !== 'prompt')) problems.add('workflow.problem.modelPrompt')
+  }
+  // Depth-first search for dependency cycles.
+  const state = new Map<string, 'visiting' | 'done'>()
+  const visit = (id: string): boolean => {
+    if (state.get(id) === 'visiting') return true
+    if (state.get(id) === 'done') return false
+    state.set(id, 'visiting')
+    const cyclic = (byId.get(id)?.dependencies ?? []).some((dependency) => byId.has(dependency) && visit(dependency))
+    state.set(id, 'done')
+    return cyclic
+  }
+  if (graph.some((node) => visit(node.id))) problems.add('workflow.problem.cycle')
+  return [...problems]
+}
+
 function WorkflowEditor({
   versions,
   seed,
@@ -72,12 +98,15 @@ function WorkflowEditor({
   const [kind, setKind] = useState<WorkflowNode>('limitations')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<'saved' | 'error'>()
+  const [serverCode, setServerCode] = useState('')
+  const problems = graphProblems(graph)
 
   useEffect(() => {
     if (!seed) return
     setName(seed.name ?? '')
     setGraph(graphFromWorkflow(seed))
     setStatus(undefined)
+    setServerCode('')
   }, [seed])
 
   function update(id: string, patch: Partial<GraphNode>) {
@@ -95,18 +124,23 @@ function WorkflowEditor({
     setName(version.name ?? '')
     setGraph(graphFromWorkflow(version))
     setStatus(undefined)
+    setServerCode('')
   }
 
   async function publish() {
     setBusy(true)
     setStatus(undefined)
+    setServerCode('')
     try {
       const created = await api('analysis-workflow-versions', { name: name.trim(), graph }) as Workflow
       setStatus('saved')
       onPublished?.(created)
     } catch (reason) {
       if (reason === 'expired') onExpired()
-      else setStatus('error')
+      else {
+        setStatus('error')
+        setServerCode(typeof reason === 'string' ? reason : '')
+      }
     } finally {
       setBusy(false)
     }
@@ -123,6 +157,7 @@ function WorkflowEditor({
       />}
       <Input aria-label={t('workflow.name')} placeholder={t('workflow.name')} maxLength={80} value={name} onChange={(e) => setName(e.target.value)} />
     </div>
+    <p className="qa-dim formal-note">{t('workflow.offlineNote')}</p>
     {graph.map((node) => <div key={node.id} className="formal-toolbar" data-testid={'workflow-node-' + node.id}>
       <strong>{node.id} · {t('workflow.node.' + node.kind)}</strong>
       {node.kind !== 'evidence' && <Select mode="multiple" value={node.dependencies} style={{ minWidth: 220 }}
@@ -150,9 +185,12 @@ function WorkflowEditor({
       <Select value={kind} onChange={setKind} aria-label={t('workflow.nodeType')}
         options={nodeKinds.map((value) => ({ value, label: t('workflow.node.' + value) }))} />
       <Button disabled={graph.length >= 12} onClick={addNode}>{t('workflow.addNode')}</Button>
-      <Button type="primary" loading={busy} disabled={!name.trim()} onClick={() => void publish()}>{t('workflow.publish')}</Button>
+      <Button type="primary" loading={busy} disabled={!name.trim() || problems.length > 0} onClick={() => void publish()}>{t('workflow.publish')}</Button>
     </div>
-    {status && <Alert showIcon type={status === 'saved' ? 'success' : 'error'} message={t('workflow.' + status)} />}
+    {problems.length > 0 && <Alert className="qa-mt12" type="warning" showIcon message={t('workflow.problem.title')}
+      description={<ul data-testid="workflow-problems">{problems.map((key) => <li key={key}>{t(key)}</li>)}</ul>} />}
+    {status && <Alert showIcon type={status === 'saved' ? 'success' : 'error'} message={
+      status === 'saved' ? t('workflow.saved') : serverCode === 'invalid' ? t('workflow.problem.server') : t('workflow.error')} />}
   </Panel>
 }
 
