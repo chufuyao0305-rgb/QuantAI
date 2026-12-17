@@ -421,7 +421,7 @@ export function TaskSchedulesPage() {
   const [saving, setSaving] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
-  const title = tn('nav.tasksSchedules')
+  const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
 
   const scheduleLabel = (row: Schedule) => {
     if (row.kind === 'login_summary') return t('completion.summary', { days: row.days })
@@ -582,9 +582,9 @@ export function TaskSchedulesPage() {
             /> },
             { title: tn('tasks.timezone'), width: 70, render: () => 'UTC' },
             { title: tn('tasks.missedPolicy'), width: 100, render: () => tn('tasks.runOnce') },
-            { title: tn('tasks.lastRun'), dataIndex: 'last_run_at', render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
-            { title: tn('tasks.nextRun'), dataIndex: 'next_run_at', render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
-            { title: tn('tasks.enabled'), render: (_, row) => <Switch
+            { title: tn('tasks.lastRun'), dataIndex: 'last_run_at', width: 150, render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
+            { title: tn('tasks.nextRun'), dataIndex: 'next_run_at', width: 150, render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale) },
+            { title: tn('tasks.enabled'), width: 80, render: (_, row) => <Switch
               aria-label={scheduleLabel(row)}
               checked={row.enabled} loading={saving === scheduleKey(row)} disabled={saving !== undefined}
               onChange={(enabled) => void save(row, { enabled })}
@@ -708,7 +708,7 @@ export function SettingsBackupsPage() {
     }
   }
   const backups = useLoad<{ items: Backup[] }>('maintenance/backups')
-  const title = tn('nav.settingsBackups')
+  const title = `${tn('nav.settings')} · ${tn('nav.settingsBackups')}`
   const appStatus = applicationStatusKey(application.data)
   const rehearsalStatus = !rehearsals.data ? '—'
     : rehearsals.data.enabled ? t('backup.statusEnabled') : t('backup.statusUnconfigured')

@@ -2799,6 +2799,18 @@ export function BacktestNewPage() {
                 {t('backtestRun')}
               </Button>
             </div>
+            {!strategies.loading && strategyOptions.length === 0 && (
+              <Alert
+                type="info"
+                showIcon
+                message={t('backtestNoStrategy')}
+                action={
+                  <Button size="small" onClick={() => navigate('/strategies')}>
+                    {t('backtestGoStrategies')}
+                  </Button>
+                }
+              />
+            )}
           </Loadable>
           {engine === 'pit' && <Alert type="info" showIcon message={t('backtestPitScope')} />}
           {engine === 'pit' && (
