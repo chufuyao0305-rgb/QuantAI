@@ -24,7 +24,8 @@ try {
     $env:QUANTAI_DATABASE_URL="postgresql+psycopg://postgres:$($env:POSTGRES_PASSWORD)@127.0.0.1:$pgPort/qa_test"
     for ($n=0;$n -lt 60;$n++) {
         Start-Sleep -Milliseconds 500
-        if ((docker logs $postgres 2>&1 | Out-String) -match 'PostgreSQL init process complete') { break }
+        $logs = & { $ErrorActionPreference='Continue'; docker logs $postgres 2>&1 | Out-String }
+        if ($logs -match 'PostgreSQL init process complete') { break }
     }
     Push-Location (Join-Path $app 'backend')
     try { & $python -m alembic upgrade head } finally { Pop-Location }
@@ -59,7 +60,7 @@ try {
         Push-Location (Join-Path $app 'backend')
         try {
             . ./dev-https.ps1
-            & $python -c 'import runpy,sys; sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' (Join-Path $PSScriptRoot 'check_runtime_faults.py') $ApiPort
+            & $python (Join-Path $PSScriptRoot 'check_runtime_faults.py') $ApiPort
         } finally {
             Remove-Item Env:QA_DEV_KEY,Env:QA_DEV_CERT -ErrorAction SilentlyContinue
             Pop-Location
