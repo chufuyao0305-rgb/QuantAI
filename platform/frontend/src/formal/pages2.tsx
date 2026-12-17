@@ -72,7 +72,7 @@ type ScreenTask = { task_id: string; status: string; created_at: string; result?
 export function ScreeningRulesPage() {
   const { api, onExpired, can } = useFormal()
   const { tn, tf, t } = useLabels()
-  const { data, loading, error, reload } = useLoad<{ items: ScreenTask[] }>('screens')
+  const { data, loading, error, reload } = useLoad<{ items: ScreenTask[] }>('screens', 'screens.submit')
   const inputs = useLoad<{ items: { id: string; manifest: { instrument: string } }[] }>(
     can('analyses.submit') ? 'research-inputs' : null,
   )
@@ -445,7 +445,7 @@ type AnalysisTask = { task_id: string; status: string; can_cancel: boolean; erro
 export function AiRunsPage() {
   const { api, onExpired } = useFormal()
   const { tn, tf, t } = useLabels()
-  const { data, loading, error, reload } = useLoad<{ items: AnalysisTask[] }>('analyses')
+  const { data, loading, error, reload } = useLoad<{ items: AnalysisTask[] }>('analyses', 'analyses.submit')
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   useAutoReload(reload, true, 3000)
@@ -1151,7 +1151,7 @@ type BacktestTask = { task_id: string; status: string; created_at: string }
 
 export function BacktestsPage() {
   const { tn, tf, t } = useLabels()
-  const { data, loading, error, reload } = useLoad<{ items: BacktestTask[] }>('backtests')
+  const { data, loading, error, reload } = useLoad<{ items: BacktestTask[] }>('backtests', 'backtests.submit')
   const items = data?.items ?? []
   const active = items.some((r) => ACTIVE.includes(r.status))
   useAutoReload(reload, active, 3000)
@@ -1505,7 +1505,7 @@ type SourceItem = { source_id: string; enabled: boolean; version: number; author
 export function DataSourcesPage() {
   const { api, space, onExpired } = useFormal()
   const { tn, tf, t } = useLabels()
-  const { data, loading, error, reload } = useLoad<{ items: SourceItem[] }>('data-sources')
+  const { data, loading, error, reload } = useLoad<{ items: SourceItem[] }>('data-sources', 'snapshots.manage')
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const [fixtureSubmitted, setFixtureSubmitted] = useState(false)
@@ -1775,7 +1775,7 @@ export function SettingsAuditPage() {
 export function SettingsMembersPage() {
   const { api, space, onExpired, can } = useFormal()
   const { tn, tf, t } = useLabels()
-  const { data, loading, error, reload } = useLoad<{ workspace_id: string; items: Person[] }>('members')
+  const { data, loading, error, reload } = useLoad<{ workspace_id: string; items: Person[] }>('members', 'members.read')
   const [login, setLogin] = useState('')
   const [createLogin, setCreateLogin] = useState('')
   const [createPassword, setCreatePassword] = useState('')

@@ -4,23 +4,24 @@ import { Alert, Button, Spin } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from './context'
 
-/** 真实后端读取：统一处理 401 过期、错误码与手动刷新。 */
-export function useLoad<T>(path: string | null | undefined) {
-  const { api, onExpired } = useFormal()
+/** 真实后端读取：统一处理 401 过期、错误码与手动刷新。可选传入 perm，无权限时不发请求以避免 403。 */
+export function useLoad<T>(path: string | null | undefined, perm?: string) {
+  const { api, can, onExpired } = useFormal()
+  const effectivePath = !perm || can(perm) ? path : null
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')
-  // path 为空表示尚无可查询的前置条件（如未选账户）：不得停留在加载态。
-  const [loading, setLoading] = useState(() => Boolean(path))
+  // path 为空表示尚无可查询的前置条件（如未选账户或无权限）：不得停留在加载态。
+  const [loading, setLoading] = useState(() => Boolean(effectivePath))
   const [revision, setRevision] = useState(0)
   useEffect(() => {
-    if (!path) {
+    if (!effectivePath) {
       setLoading(false)
       return
     }
     let stale = false
     setLoading(true)
     setError('')
-    api<T>(path)
+    api<T>(effectivePath)
       .then((value) => {
         if (stale) return
         setData(value)
@@ -38,7 +39,7 @@ export function useLoad<T>(path: string | null | undefined) {
     return () => {
       stale = true
     }
-  }, [api, onExpired, path, revision])
+  }, [api, onExpired, effectivePath, revision])
   return {
     data,
     error,

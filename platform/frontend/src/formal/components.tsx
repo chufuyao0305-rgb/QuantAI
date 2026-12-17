@@ -60,15 +60,17 @@ export function FormalPanel({ children, flush }: { children: ReactNode; flush?: 
 /** 按权限展示真实业务区块；无权限时给出明确说明，而不是隐藏后留白。 */
 export function Guard({ perm, children }: { perm?: string; children: ReactNode }) {
   const { can, role } = useFormal()
-  const { t } = useTranslation('formal')
+  const { t, i18n } = useTranslation('formal')
   if (perm && !can(perm)) {
+    const permKey = `perm.${perm}`
+    const permLabel = i18n.exists(permKey, { ns: 'formal' }) ? t(permKey) : perm
     return (
       <FormalPanel>
         <Alert
           type="warning"
           showIcon
           message={t('ui.deniedTitle')}
-          description={t('ui.deniedDesc', { perm, role })}
+          description={t('ui.deniedDesc', { perm: permLabel, role })}
         />
       </FormalPanel>
     )

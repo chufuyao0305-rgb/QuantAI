@@ -198,7 +198,7 @@ export function WorkflowsPage({ admin = false }: { admin?: boolean }) {
   const { t: tn } = useTranslation('translation')
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
-  const workflows = useLoad<{ items: Workflow[]; active: string }>('analysis-workflows')
+  const workflows = useLoad<{ items: Workflow[]; active: string }>('analysis-workflows', admin ? 'models.manage' : 'models.read')
   const [selectedId, setSelectedId] = useState('')
   const [seed, setSeed] = useState<Workflow | null>(null)
   const [publishing, setPublishing] = useState(false)
@@ -369,7 +369,7 @@ function TopicArticles({ topic, cutoff }: { topic: NewsTopic; cutoff: string }) 
 export function NewsTopicsPage() {
   const { t: tn } = useTranslation('translation')
   const { t } = useTranslation('formal')
-  const topics = useLoad<{ items: NewsTopic[]; as_of: string }>('news/topics')
+  const topics = useLoad<{ items: NewsTopic[]; as_of: string }>('news/topics', 'news.manage')
   const [selected, setSelected] = useState('')
   const topic = topics.data?.items.find((item) => item.instrument === selected)
   const title = tn('nav.newsTopics')
@@ -416,8 +416,8 @@ export function TaskSchedulesPage() {
   const { t: tn } = useTranslation('translation')
   const { t, i18n } = useTranslation('formal')
   const { api, onExpired, prefs } = useFormal()
-  const schedules = useLoad<{ items: Schedule[] }>('task-schedules')
-  const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts')
+  const schedules = useLoad<{ items: Schedule[] }>('task-schedules', 'audit.summary')
+  const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts', 'paper.manage')
   const [saving, setSaving] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
@@ -679,8 +679,8 @@ export function SettingsBackupsPage() {
   const { t: tn } = useTranslation('translation')
   const { t } = useTranslation('formal')
   const { api, onExpired } = useFormal()
-  const application = useLoad<ApplicationBackupList>('maintenance/application-backups')
-  const rehearsals = useLoad<RehearsalBackupList>('maintenance/backup-rehearsals')
+  const application = useLoad<ApplicationBackupList>('maintenance/application-backups', 'members.manage')
+  const rehearsals = useLoad<RehearsalBackupList>('maintenance/backup-rehearsals', 'members.manage')
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState('')
   const [outcome, setOutcome] = useState<{ files_verified: number; rows_verified: number }>()
@@ -707,7 +707,7 @@ export function SettingsBackupsPage() {
       setBusy(false)
     }
   }
-  const backups = useLoad<{ items: Backup[] }>('maintenance/backups')
+  const backups = useLoad<{ items: Backup[] }>('maintenance/backups', 'members.manage')
   const title = `${tn('nav.settings')} · ${tn('nav.settingsBackups')}`
   const appStatus = applicationStatusKey(application.data)
   const rehearsalStatus = !rehearsals.data ? '—'
