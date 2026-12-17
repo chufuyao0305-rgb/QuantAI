@@ -25,6 +25,21 @@ def new_task(client):
     return post(client, space, str(uuid4())).json()["data"]["task_id"]
 
 
+def test_step_event_metadata_survives_detail_and_replay(client):
+    task = new_task(client)
+    with engine.begin() as db:
+        tasks.event(db, task, 1, 'step.started', {'node_id': 'source', 'kind': 'evidence'})
+    detail = client.get(f'/api/v1/tasks/{task}').json()['data']
+    event = detail['events'][-1]
+    assert event['payload'] == {'node_id': 'source', 'kind': 'evidence'}
+    assert isinstance(event['created_at'], str)
+    cancel(client, task)
+    replay = client.get(f'/api/v1/tasks/{task}/events?after=1').text
+    first = json.loads(replay.split('data: ')[1].split('\n')[0])
+    assert first['type'] == 'step.started'
+    assert first['payload'] == event['payload']
+
+
 def test_idempotency_and_scope(client):
     space, other = sign_in(client)
     key = str(uuid4())

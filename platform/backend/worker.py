@@ -190,13 +190,18 @@ def execute(self, task_id, attempt):
                 inputs=db.scalar(text('SELECT inputs FROM analysis_runs WHERE task_id=:id'),dict(id=task))
             engine_result=None
             workflow_execution = None
+            def progress(event_type, payload):
+                with engine.begin() as db:
+                    if not tasks.live(db, task, attempt, token, renew=True):
+                        raise ValueError('ANALYSIS_STOPPED')
+                    tasks.event(db, task, attempt, event_type, payload)
             def check_live():
                 with engine.begin() as db:
                     return tasks.live(db,task,attempt,token,renew=True)
             if inputs.get("workflow", {}).get("graph"):
                 from engines.tradingagents import run
                 from workflow_versions import execute_graph
-                workflow_execution = execute_graph(inputs["workflow"], inputs, run, check_live)
+                workflow_execution = execute_graph(inputs["workflow"], inputs, run, check_live, progress)
             if inputs['workflow_version_id']=='offline-evidence-v2':
                 from engines.tradingagents import run
                 output_limit=inputs.get('output_token_limit',512)
@@ -211,9 +216,13 @@ def execute(self, task_id, attempt):
                         raise ValueError('ANALYSIS_SOURCE_CHANGED')
                     evidence=dict(kind='single_stock',language=inputs['language'],instrument=history['provider_symbol'],
                                   price_basis=history['price_basis'],as_of=inputs['as_of'],bars=history['items'])
+                    progress('step.started', {'node_id': 'engine', 'kind': 'model'})
                     engine_result=run_live(task,check_live,output_limit,evidence)
+                    progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
                 else:
+                    progress('step.started', {'node_id': 'engine', 'kind': 'model'})
                     engine_result=run(check_live,output_limit)
+                    progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
             with engine.begin() as db:
                 tasks.finish(db,task,attempt,token,publish=lambda:analyses.report(db,task,engine_result,workflow_execution))
         except (ValueError,OSError,SQLAlchemyError) as error:

@@ -3,6 +3,12 @@
  * 业务组件文案沿用 src/identity 内的词条；菜单名沿用原型的 translation 词条。
  */
 export const formalZh = {
+  'progress.title': 'Agent / 节点执行进度',
+  'progress.started': '开始时间',
+  'progress.ended': '结束时间',
+  'progress.step.started': '步骤开始',
+  'progress.step.completed': '步骤完成',
+  'progress.empty': '尚无节点事件；旧任务可能未记录步骤。',
   'ui.badgeLive': '真实后端',
   'ui.badgePartial': '部分接入',
   'ui.badgeNone': '未接入',
@@ -313,6 +319,12 @@ export const formalZh = {
 export type FormalKey = keyof typeof formalZh
 
 export const formalEn: Record<FormalKey, string> = {
+  'progress.title': 'Agent / node progress',
+  'progress.started': 'Started at',
+  'progress.ended': 'Ended at',
+  'progress.step.started': 'Step started',
+  'progress.step.completed': 'Step completed',
+  'progress.empty': 'No node events yet; older tasks may not contain step records.',
   'ui.badgeLive': 'Live backend',
   'ui.badgePartial': 'Partial',
   'ui.badgeNone': 'Not connected',

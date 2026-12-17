@@ -360,9 +360,9 @@ def get_task(req: Request, task_id: UUID):
         rows = tasks.read(db, space, user, task_id)
         if not rows:
             return reply(req, status=404, code="missing")
-        events = db.execute(text("SELECT seq,attempt,type FROM task_events WHERE task_id=:id AND seq<=:seq ORDER BY seq"),
+        events = db.execute(text("SELECT seq,attempt,type,payload,created_at FROM task_events WHERE task_id=:id AND seq<=:seq ORDER BY seq"),
                             dict(id=task_id, seq=rows[0]["last_event_id"]))
-        return reply(req, dict(**rows[0], events=[dict(row._mapping) for row in events]))
+        return reply(req, dict(**rows[0], events=[dict(row._mapping, created_at=row.created_at.isoformat()) for row in events]))
     return authenticated(req, "task", task_handler=detail)
 
 
@@ -432,7 +432,7 @@ def stream_events(req: Request, task_id: UUID, after: int = Query(default=0, ge=
             dict(id=task_id, space=space, user=user)).first()
         if not state:
             return reply(req, status=404, code="missing")
-        rows = db.execute(text("""SELECT seq,attempt,type,created_at FROM task_events
+        rows = db.execute(text("""SELECT seq,attempt,type,payload,created_at FROM task_events
             WHERE task_id=:id AND seq>:cursor AND seq<=:end ORDER BY seq"""),
             dict(id=task_id, cursor=cursor, end=state.event_seq)).all()
         if len(rows) != state.event_seq - cursor:
@@ -459,7 +459,7 @@ def stream_events(req: Request, task_id: UUID, after: int = Query(default=0, ge=
             for row in rows:
                 cursor = row.seq
                 data = dict(schema_version=1, task_id=str(task_id), seq=cursor, attempt=row.attempt,
-                            type=row.type, payload={}, occurred_at=row.created_at.isoformat())
+                            type=row.type, payload=row.payload, occurred_at=row.created_at.isoformat())
                 yield f"id: {cursor}\ndata: {json.dumps(data)}\n\n"
             if done:
                 return

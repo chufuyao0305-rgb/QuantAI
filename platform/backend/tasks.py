@@ -6,14 +6,14 @@ from uuid import uuid4
 from sqlalchemy import text
 
 
-def event(db, task, attempt, status):
+def event(db, task, attempt, status, payload=None):
     db.execute(text("""
         WITH next_event AS (
             UPDATE tasks SET event_seq=event_seq+1 WHERE id=:id RETURNING id,event_seq
         )
-        INSERT INTO task_events(task_id,attempt,seq,type)
-        SELECT id,:n,event_seq,:status FROM next_event
-    """), dict(id=task, n=attempt, status=status))
+        INSERT INTO task_events(task_id,attempt,seq,type,payload)
+        SELECT id,:n,event_seq,:status,CAST(:payload AS jsonb) FROM next_event
+    """), dict(id=task, n=attempt, status=status, payload=json.dumps(payload or {})))
 
 
 def enqueue(db, task, attempt):

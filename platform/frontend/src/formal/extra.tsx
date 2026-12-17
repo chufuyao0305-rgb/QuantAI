@@ -744,7 +744,7 @@ export function ScreenRunDetailPage() {
 /* 任务 / AI 运行详情                                                  */
 /* ------------------------------------------------------------------ */
 
-type TaskEvent = { seq: number; attempt: number; type: string }
+type TaskEvent = { seq: number; attempt: number; type: string; created_at?: string; payload?: { node_id?: string; kind?: string } }
 type TaskDetailData = {
   task_id: string
   run_id: string
@@ -815,6 +815,28 @@ function TaskDetailView({ id }: { id: string }) {
   const { space } = useFormal()
   const { data, loading, error, reload } = useLoad<TaskDetailData>(id ? 'tasks/' + id : null)
   const mismatch = data && (data.task_id !== id || data.workspace_id !== space)
+  const steps = useMemo(() => {
+    const rows = new Map<string, { key: string; node: string; status: string; started?: string; ended?: string }>()
+    for (const event of data?.events ?? []) {
+      if (event.attempt !== data?.attempt || !event.payload?.node_id || !['step.started', 'step.completed'].includes(event.type)) continue
+      const key = event.payload.node_id
+      const row = rows.get(key) ?? { key, node: key, status: 'running' }
+      if (event.type === 'step.started') row.started = event.created_at
+      else { row.status = 'succeeded'; row.ended = event.created_at }
+      rows.set(key, row)
+    }
+    for (const row of rows.values()) {
+      if (row.status === 'running' && ['failed', 'cancelled'].includes(data?.status ?? '')) row.status = data!.status
+    }
+    return [...rows.values()]
+  }, [data])
+  // Keep details current even after reconnecting or opening a running task directly.
+  // Poll only nonterminal tasks; useLoad owns request and workspace isolation.
+  useEffect(() => {
+    if (!data || mismatch || loading || error || !['queued', 'running', 'cancel_requested'].includes(data.status)) return
+    const timer = window.setTimeout(reload, 3000)
+    return () => window.clearTimeout(timer)
+  }, [data, mismatch, loading, error, reload])
   return (
     <Loadable loading={loading} error={mismatch ? 'missing' : error} reload={reload}>
       {data && !mismatch && (
@@ -842,6 +864,15 @@ function TaskDetailView({ id }: { id: string }) {
             </Descriptions>
             {data.error_code && <Alert type="error" showIcon message={term(t, data.error_code)} className="formal-inner-alert" />}
           </Panel>
+          {data.operation === 'analysis' && <Panel title={tf('progress.title')} testId="analysis-progress">
+            <Table rowKey="key" size="small" pagination={false} dataSource={steps}
+              locale={{ emptyText: tf('progress.empty') }} columns={[
+                { title: tf('progress.title'), dataIndex: 'node' },
+                { title: tf('ui.status'), dataIndex: 'status', render: (value: string) => term(t, value) },
+                { title: tf('progress.started'), dataIndex: 'started', render: (value?: string) => value ?? '—' },
+                { title: tf('progress.ended'), dataIndex: 'ended', render: (value?: string) => value ?? '—' },
+              ]} />
+          </Panel>}
           <div className="formal-grid-2">
             <Panel title={t('taskResult')} testId="task-result">
               <TaskResult data={data} />
@@ -854,7 +885,9 @@ function TaskDetailView({ id }: { id: string }) {
                   {data.events.map((event) => (
                     <li key={event.seq}>
                       <span className="qa-mono">#{event.seq}</span> · {t('attempt', { n: event.attempt })} ·{' '}
-                      {term(t, event.type)}
+                      {event.type.startsWith('step.') ? tf('progress.' + event.type) : term(t, event.type)}
+                      {event.payload?.node_id && <> · <span className="qa-mono">{event.payload.node_id}</span> · {event.payload.kind}</>}
+                      {event.created_at && <> · <time>{event.created_at}</time></>}
                     </li>
                   ))}
                 </ol>

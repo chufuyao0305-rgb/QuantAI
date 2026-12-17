@@ -109,7 +109,7 @@ def execute(workflow, inputs):
     return {"mode": "offline_workflow", "steps": results}
 
 
-def execute_graph(workflow, inputs, run_model, check_live):
+def execute_graph(workflow, inputs, run_model, check_live, on_progress=None):
     nodes = {node["id"]: node for node in workflow["graph"]}
     sequence = TopologicalSorter({key: node["dependencies"] for key, node in nodes.items()})
     evidence = {key: inputs[key] for key in ("instrument_id", "as_of", "dataset_sha256")}
@@ -120,6 +120,8 @@ def execute_graph(workflow, inputs, run_model, check_live):
             raise ValueError("ANALYSIS_STOPPED")
         node = nodes[key]
         kind = node["kind"]
+        if on_progress:
+            on_progress('step.started', {'node_id': key, 'kind': kind})
         dependencies = {identifier: outputs[identifier] for identifier in node["dependencies"]}
         if kind == "evidence":
             result = evidence
@@ -138,4 +140,6 @@ def execute_graph(workflow, inputs, run_model, check_live):
             result = {"limitations": ["SYNTHETIC_ONLY", "HISTORICAL_AVAILABILITY_UNVERIFIED"]}
         outputs[key] = result
         steps.append({"id": key, "node": kind, "output": result})
+        if on_progress:
+            on_progress('step.completed', {'node_id': key, 'kind': kind})
     return {"mode": "offline_workflow", "steps": steps}
