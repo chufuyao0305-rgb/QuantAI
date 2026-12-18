@@ -5,7 +5,7 @@ import { useState } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { short, term } from '../shared'
+import { fmtCnTime, short, term } from '../shared'
 import { PitLakePanel } from './pit-lake-panel'
 
 function useLabels() {
@@ -63,7 +63,7 @@ function QualityDetailModal({ path, onClose }: { path: string; onClose: () => vo
               </Descriptions.Item>
               <Descriptions.Item label={tf('ui.source')}>{term(t, report.source_id)}</Descriptions.Item>
               <Descriptions.Item label={tf('ui.outcome')}>{term(t, report.outcome)}</Descriptions.Item>
-              <Descriptions.Item label={tf('ui.createdAt')}>{report.created_at}</Descriptions.Item>
+              <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(report.created_at)}</Descriptions.Item>
               <Descriptions.Item label={t('qualityRuleVersion')}>
                 <code>{report.rule_version ?? t('qualityRuleUnknown')}</code>
               </Descriptions.Item>
@@ -142,7 +142,7 @@ export function DataSyncsPage() {
                     dataIndex: 'source_id',
                     render: (v: string | null) => (v ? term(t, v) : '—'),
                   },
-                  { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                  { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 ]}
               />
             </Loadable>
@@ -176,7 +176,7 @@ export function DataSyncsPage() {
                 dataSource={quality.data?.items ?? []}
                 locale={{ emptyText: t('qualityEmpty') }}
                 columns={[
-                  { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                  { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                   {
                     title: tf('ui.taskId'),
                     dataIndex: 'task_id',

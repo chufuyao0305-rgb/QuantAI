@@ -4,7 +4,7 @@ import i18n from '../../i18n'
 import { Button, Alert, Spin, Descriptions, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { BarsResponse, ReportItem, short } from '../shared'
+import { BarsResponse, ReportItem, fmtCnTime, short } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -146,7 +146,7 @@ export function StockReports({ instrumentId }: { instrumentId: string }) {
       <Table<ReportItem> size="small" rowKey="id" dataSource={reports.data?.items}
         locale={{ emptyText: tf('ui.reportsEmpty') }} columns={[
           { title: tf('ui.id'), render: (_, report) => <Link to={'/reports/' + report.id}>{short(report.id)}</Link> },
-          { title: tn('common.createdAt'), dataIndex: 'created_at' },
+          { title: tn('common.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
         ]} />
     </Loadable>
   </Panel>

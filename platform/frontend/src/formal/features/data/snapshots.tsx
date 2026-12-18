@@ -6,7 +6,7 @@ import { Button, Alert, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import MarketReference from '@/identity/MarketReference'
-import { short, term } from '../shared'
+import { fmtCnTime, short, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -99,7 +99,7 @@ export function DataSnapshotsPage() {
                     </Link>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.actions'),
                   width: 140,
