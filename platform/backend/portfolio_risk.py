@@ -2,8 +2,10 @@
 from collections import defaultdict
 import math
 
+import official_market_data as omd
 import paper
 import pit_backtest
+import portfolio_attribution as pa
 import portfolios
 import portfolio_optimize as po
 
@@ -220,6 +222,8 @@ def analyze_portfolio(db, space, user, portfolio_id) -> dict:
     weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
 
     analysis = analyze_weights(prices, weights)
+    as_of = max((d for s in weights if s in prices for d in prices[s]), default=None)
+    sw_rows = omd.load_sw_history()
     return dict(
         portfolio_id=info["id"],
         portfolio_name=info["name"],
@@ -227,6 +231,7 @@ def analyze_portfolio(db, space, user, portfolio_id) -> dict:
         synthetic=bool(account.get("synthetic", True)),
         price_basis=price_basis,
         weight_source=weight_source,
+        industry_exposure=pa.compute_industry_exposure(weights, sw_rows, as_of=as_of),
         **analysis,
     )
 
@@ -306,4 +311,105 @@ def optimize_portfolio(db, space, user, portfolio_id, method, max_weight) -> dic
         price_basis=price_basis,
         weight_source=weight_source,
         **result,
+    )
+
+
+def _portfolio_daily_returns(prices: dict[str, dict[str, float]], weights: dict[str, float]) -> tuple[dict[str, float], dict[str, float], list[str]]:
+    """Compute portfolio daily return series and per-symbol cumulative returns on aligned dates."""
+    active = sorted(s for s, w in weights.items() if w > 1e-9 and s in prices)
+    if not active:
+        return {}, {}, []
+    all_dates = sorted({d for s in active for d in prices[s]})
+    last_seen: dict[str, float] = {}
+    valid_dates: list[str] = []
+    closes: dict[str, list[float]] = {s: [] for s in active}
+    for dt in all_dates:
+        for s in active:
+            if dt in prices[s]:
+                last_seen[s] = prices[s][dt]
+        if all(s in last_seen for s in active):
+            valid_dates.append(dt)
+            for s in active:
+                closes[s].append(last_seen[s])
+    if len(valid_dates) < 2:
+        return {}, {}, valid_dates
+    total_w = sum(weights[s] for s in active)
+    norm_w = {s: weights[s] / total_w for s in active} if total_w > 1e-12 else {s: 0.0 for s in active}
+    daily: dict[str, float] = {}
+    for i in range(1, len(valid_dates)):
+        daily[valid_dates[i]] = sum(
+            norm_w[s] * (closes[s][i] / closes[s][i - 1] - 1.0 if closes[s][i - 1] > 0 else 0.0)
+            for s in active
+        )
+    cum_by_sym = {
+        s: (closes[s][-1] / closes[s][0] - 1.0 if closes[s][0] > 0 else 0.0)
+        for s in active
+    }
+    return daily, cum_by_sym, valid_dates
+
+
+def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "000300", allow_fetch: bool = False) -> dict:
+    """Compute benchmark active metrics, PIT SW industry exposure, and Brinson attribution."""
+    code = str(benchmark_code).strip().upper()
+    if code not in omd.SUPPORTED_BENCHMARKS:
+        raise ValueError("PORTFOLIO_BENCHMARK_UNSUPPORTED")
+    info = portfolios.describe(db, space, user, portfolio_id)
+    account = paper.read(db, space, user, info["account_id"])
+    prices, price_basis = _load_price_history(db, space, account)
+    weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
+    port_daily, cum_by_sym, valid_dates = _portfolio_daily_returns(prices, weights)
+    as_of = valid_dates[-1] if valid_dates else None
+    sw_rows = omd.load_sw_history()
+    exposure = pa.compute_industry_exposure(weights, sw_rows, as_of=as_of)
+
+    bench_rows = []
+    if len(valid_dates) >= 2:
+        bench_rows = omd.get_benchmark_daily(code, valid_dates[0], valid_dates[-1], allow_fetch=allow_fetch)
+
+    bench_daily: dict[str, float] = {}
+    for i in range(1, len(bench_rows)):
+        prev_c = bench_rows[i - 1]["close"]
+        curr_c = bench_rows[i]["close"]
+        if prev_c > 0:
+            bench_daily[bench_rows[i]["date"]] = curr_c / prev_c - 1.0
+
+    comparison = pa.benchmark_comparison(port_daily, bench_daily)
+    brinson = None
+    benchmark_sector_mode = None
+    if exposure["status"] == "OK" and comparison["benchmark_cumulative_return"] is not None:
+        # Aggregate portfolio sector weights & weighted returns
+        port_w: dict[str, float] = {}
+        port_r: dict[str, float] = {}
+        names: dict[str, str] = {}
+        total_w = sum(weights.get(s, 0.0) for item in exposure["items"] for s in item["symbols"])
+        for item in exposure["items"]:
+            sec = item["l1_code"]
+            names[sec] = item["l1_name"]
+            sw = sum(weights.get(s, 0.0) for s in item["symbols"])
+            norm_sw = sw / total_w if total_w > 1e-12 else 0.0
+            port_w[sec] = norm_sw
+            port_r[sec] = (
+                sum(weights.get(s, 0.0) * cum_by_sym.get(s, 0.0) for s in item["symbols"]) / sw
+                if sw > 1e-12 else 0.0
+            )
+        bench_ret = comparison["benchmark_cumulative_return"]
+        bench_w = {sec: 1.0 / len(port_w) for sec in port_w} if port_w else {}
+        bench_r = {sec: bench_ret for sec in port_w}
+        benchmark_sector_mode = "index_flat_reference"
+        brinson = pa.brinson_attribution(port_w, port_r, bench_w, bench_r, names=names)
+
+    return dict(
+        portfolio_id=info["id"],
+        portfolio_name=info["name"],
+        account_id=account["id"],
+        synthetic=bool(account.get("synthetic", True)),
+        price_basis=price_basis,
+        weight_source=weight_source,
+        benchmark_code=code,
+        benchmark_name=omd.SUPPORTED_BENCHMARKS[code],
+        benchmark_status="OK" if len(bench_rows) >= 2 else "BENCHMARK_DATA_NOT_SYNCED",
+        benchmark_sector_mode=benchmark_sector_mode,
+        industry_exposure=exposure,
+        benchmark_comparison=comparison,
+        brinson=brinson,
     )
