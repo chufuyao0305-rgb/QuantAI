@@ -781,6 +781,12 @@ def sync_market_tdx_range(
             meta_refreshed = len(snap)
         except Exception as exc:
             meta_error = str(exc)[:160]
+        try:
+            import official_market_data as omd
+            if not omd.load_sw_history():
+                omd.fetch_sw_industry_history()
+        except Exception:
+            pass
 
     synced_days: list[str] = []
     skipped_cached: list[str] = []

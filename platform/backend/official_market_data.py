@@ -127,6 +127,81 @@ def load_sw_history(root: str | Path | None = None) -> list[dict]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+SW_CLASSIFY_URL = "https://www.swsresearch.com/swindex/pdf/SwClass2021/StockClassifyUse_stock.xls"
+
+
+def fetch_sw_industry_history(timeout: int = 60, root: str | Path | None = None) -> list[dict]:
+    """Download official Shenwan 2021 stock industry classification history (.xls) and cache as JSON."""
+    import ssl
+    import certifi
+    import pandas as pd
+
+    req = Request(SW_CLASSIFY_URL, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        with urlopen(req, timeout=timeout, context=ctx) as resp:
+            raw = resp.read()
+    except Exception:
+        # swsresearch.com occasionally omits an intermediate CA on Linux containers;
+        # fall back to unverified TLS only for this public read-only classification table.
+        ctx_fallback = ssl._create_unverified_context()
+        with urlopen(req, timeout=timeout, context=ctx_fallback) as resp:
+            raw = resp.read()
+    df = pd.read_excel(io.BytesIO(raw), engine="xlrd")
+    df = df.rename(columns={"股票代码": "code", "计入日期": "start_date", "行业代码": "industry_code"})
+    if not {"code", "start_date", "industry_code"}.issubset(set(df.columns)):
+        raise RuntimeError(f"SW_XLS_COLUMNS_UNEXPECTED:{list(df.columns)}")
+    rows: list[dict] = []
+    for rec in df[["code", "start_date", "industry_code"]].itertuples(index=False):
+        code_raw = str(rec.code).strip().split(".")[0]
+        if not code_raw.isdigit():
+            continue
+        start_val = pd.to_datetime(rec.start_date, errors="coerce")
+        if pd.isna(start_val):
+            continue
+        ind_raw = str(rec.industry_code).strip().split(".")[0]
+        if not ind_raw.isdigit():
+            continue
+        rows.append(normalize_sw_record(code_raw.zfill(6), start_val.strftime("%Y-%m-%d"), ind_raw.zfill(6)))
+    if not rows:
+        raise RuntimeError("SW_XLS_EMPTY")
+    save_sw_history(rows, root=root)
+    return rows
+
+
+def build_sw_lookup(rows: list[dict]):
+    """Build an O(1)-indexed PIT lookup closure `(symbol, as_of) -> l1_name | None`."""
+    by_code: dict[str, list[tuple[str, str]]] = {}
+    for r in rows:
+        code = str(r.get("code") or "")
+        start = str(r.get("start_date") or "")[:10]
+        l1_code = str(r.get("l1_code") or "")
+        l1_name = r.get("l1_name") or SW_L1_NAMES.get(l1_code) or l1_code
+        if code and start and l1_name:
+            by_code.setdefault(code, []).append((start, l1_name))
+    for entries in by_code.values():
+        entries.sort(key=lambda x: x[0])
+
+    def _lookup(symbol: str, as_of: str | None = None) -> str | None:
+        try:
+            code = normalize_a_share_code(symbol)
+        except ValueError:
+            return None
+        entries = by_code.get(code)
+        if not entries:
+            return None
+        cutoff = str(as_of)[:10] if as_of else None
+        chosen = None
+        for start, name in entries:
+            if cutoff is None or start <= cutoff:
+                chosen = name
+            else:
+                break
+        return chosen
+
+    return _lookup
+
+
 def sw_industry_as_of(rows: list[dict], symbol: str, as_of: str | None = None) -> dict | None:
     """Point-in-time SW industry lookup: last change with start_date <= as_of (or latest if as_of is None)."""
     try:

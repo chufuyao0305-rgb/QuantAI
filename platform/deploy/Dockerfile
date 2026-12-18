@@ -17,7 +17,7 @@ RUN curl -fsSL https://registry.npmmirror.com/-/binary/node/v22.20.0/node-v22.20
 WORKDIR /app/platform
 COPY platform/backend/requirements.lock /tmp/requirements.lock
 RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/requirements.lock \
-    && pip install -i https://pypi.tuna.tsinghua.edu.cn/simple duckdb==2.0.1 polars==2.2.0 pandas baostock \
+    && pip install -i https://pypi.tuna.tsinghua.edu.cn/simple duckdb==2.0.1 polars==2.2.0 pandas baostock xlrd \
     && rm -f /tmp/requirements.lock
 
 COPY platform/.tmp/m0-tradingagents /app/platform/.tmp/m0-tradingagents

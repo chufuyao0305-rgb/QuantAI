@@ -98,6 +98,19 @@ def compute_overview(items: list[dict], *, as_of: str, engine: str, top_n: int =
     )
 
 
+def _get_sw_lookup():
+    import official_market_data as omd
+
+    rows = omd.load_sw_history()
+    if not rows:
+        try:
+            rows = omd.fetch_sw_industry_history()
+        except Exception:
+            rows = []
+    return omd.build_sw_lookup(rows) if rows else None
+
+
 def lake_overview(as_of: str | date | None = None, top_n: int = 15) -> dict:
-    panel = pit_lake_engine.query_lake_cross_section(as_of=as_of)
+    lookup = _get_sw_lookup()
+    panel = pit_lake_engine.query_lake_cross_section(as_of=as_of, industry_lookup=lookup)
     return compute_overview(panel["items"], as_of=panel["as_of"], engine=panel["engine"], top_n=top_n)
