@@ -2,17 +2,22 @@
 
 Official / zero-auth sources:
 - SW 2021 stock classification history (swsresearch.com `StockClassifyUse_stock.xls`): point-in-time industry changes.
-- CSI constituent weights (oss-ch.csindex.com.cn `{code}closeweight.xls`): latest snapshot only, not point-in-time.
+- CSI constituent weights (oss-ch.csindex.com.cn `{code}closeweight.xls`): the latest official month-end snapshot.
+  CSI publishes no historical weight query, so history is built by syncing one snapshot per month.
 - Constituent daily closes (Tencent `newfqkline/get`, unadjusted): rate-limited, so they are synced offline.
 
-Network access happens only in `fetch_*` / `sync_benchmark_sector_inputs`. Attribution reads the local cache.
+Cache layout (QUANTAI_ARTIFACT_ROOT/market_reference/):
+- benchmark_weights_{code}_{weight_date}.json: one snapshot per CSI weight date (constituents + SW L1 mapping).
+- benchmark_closes_{code}.json: constituent closes accumulated across syncs, with `synced_through`.
 
-Limitation: CSI weights are a single latest snapshot (`weight_date`). The cache is only valid for windows that start
-on or after `weight_date`; `portfolio_risk._brinson_block` enforces this and fails closed for earlier windows.
+Network access happens only in `fetch_*` / `sync_benchmark_sector_inputs`. Attribution reads the cache only.
+A snapshot is effective from its weight_date close; attribution windows must start on/after that date and must not
+run past the next snapshot (see portfolio_risk._brinson_block).
 """
 from __future__ import annotations
 
 import json
+import re
 import ssl
 import time
 from datetime import date, datetime, timedelta
@@ -31,8 +36,9 @@ CSI_CLOSEWEIGHT_URL = (
 SW_INTERMEDIATE_CA = Path(__file__).resolve().parent / "certs" / "swsresearch_intermediate_geotrust_g2_tls_cn_rsa4096_2022_ca1.pem"
 TENCENT_KLINE_HOSTS = ("https://web.ifzq.gtimg.cn", "https://ifzq.gtimg.cn")
 TENCENT_KLINE_PATH = "/appstock/app/newfqkline/get"
-MAX_WINDOW_DAYS = 400  # one Tencent request returns at most 640 bars; ~400 calendar days stays well inside that
+MAX_SYNC_SPAN_DAYS = 700  # one Tencent request returns at most 640 trading bars (~2.5 years)
 _SW_REQUIRED_COLUMNS = ("股票代码", "计入日期", "行业代码")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 # ---------- low-level helpers ----------
@@ -80,6 +86,10 @@ def _text(value) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value or "").strip()
+
+
+def _days_between(a: str, b: str) -> int:
+    return abs((datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days)
 
 
 # ---------- SW industry history ----------
@@ -203,32 +213,70 @@ def fetch_tencent_closes(code6: str, start_date: str, end_date: str, timeout: in
     raise RuntimeError(f"TENCENT_KLINE_FETCH_FAILED:{code6}") from last_error
 
 
-# ---------- cache ----------
+# ---------- cache: weight snapshots ----------
 
-def _constituents_path(index_code: str, root: str | Path | None) -> Path:
-    return omd._reference_dir(root) / f"benchmark_constituents_{str(index_code).strip()}.json"
+def _snapshot_path(index_code: str, weight_date: str, root: str | Path | None) -> Path:
+    return omd._reference_dir(root) / f"benchmark_weights_{str(index_code).strip()}_{weight_date}.json"
 
 
-def save_benchmark_constituents(index_code: str, doc: dict, root: str | Path | None = None) -> Path:
-    path = _constituents_path(index_code, root)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    tmp.replace(path)
+def save_weight_snapshot(index_code: str, doc: dict, root: str | Path | None = None) -> Path:
+    path = _snapshot_path(index_code, doc["weight_date"], root)
+    omd._atomic_write_json(path, doc)
     return path
 
 
-def load_benchmark_constituents(index_code: str, root: str | Path | None = None) -> dict | None:
-    path = _constituents_path(index_code, root)
+def list_weight_snapshots(index_code: str, root: str | Path | None = None) -> list[str]:
+    code = str(index_code).strip()
+    prefix, suffix = f"benchmark_weights_{code}_", ".json"
+    dates = []
+    for path in omd._reference_dir(root).glob(f"{prefix}*{suffix}"):
+        candidate = path.name[len(prefix):-len(suffix)]
+        if _DATE_RE.fullmatch(candidate):
+            dates.append(candidate)
+    return sorted(dates)
+
+
+def load_weight_snapshot(index_code: str, weight_date: str, root: str | Path | None = None) -> dict | None:
+    path = _snapshot_path(index_code, weight_date, root)
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def select_weight_snapshot(index_code: str, first_date: str, root: str | Path | None = None) -> tuple[dict | None, str | None]:
+    """Snapshot effective at first_date (latest weight_date <= first_date), plus the next snapshot date if any."""
+    dates = list_weight_snapshots(index_code, root)
+    eligible = [d for d in dates if d <= first_date]
+    if not eligible:
+        return None, dates[0] if dates else None
+    chosen = eligible[-1]
+    following = next((d for d in dates if d > chosen), None)
+    return load_weight_snapshot(index_code, chosen, root), following
+
+
+# ---------- cache: constituent closes ----------
+
+def _closes_path(index_code: str, root: str | Path | None) -> Path:
+    return omd._reference_dir(root) / f"benchmark_closes_{str(index_code).strip()}.json"
+
+
+def load_benchmark_closes(index_code: str, root: str | Path | None = None) -> dict:
+    path = _closes_path(index_code, root)
+    if not path.exists():
+        return {"index_code": str(index_code).strip(), "synced_through": None, "closes": {}}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_benchmark_closes(index_code: str, doc: dict, root: str | Path | None = None) -> Path:
+    path = _closes_path(index_code, root)
+    omd._atomic_write_json(path, doc)
+    return path
+
+
 # ---------- sync (offline, explicit) ----------
 
-def build_constituent_doc(index_code: str, weights: dict, sw_rows: list[dict], closes_by_code: dict[str, dict[str, float]],
-                          failed: list[str], start_date: str, end_date: str) -> dict:
-    """Assemble the cached document: constituents mapped to SW L1 as of the weight date, plus their closes."""
+def build_weight_snapshot(index_code: str, weights: dict, sw_rows: list[dict], synced_at: str) -> dict:
+    """Constituents mapped to SW L1 as of the CSI weight date (the mapping used for this snapshot's period)."""
     constituents = []
     for member in weights["constituents"]:
         info = omd.sw_industry_as_of(sw_rows, member["code"], as_of=weights["weight_date"])
@@ -242,47 +290,59 @@ def build_constituent_doc(index_code: str, weights: dict, sw_rows: list[dict], c
     return {
         "index_code": index_code,
         "weight_date": weights["weight_date"],
-        "window": {"start": start_date, "end": end_date},
-        "synced_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "synced_at": synced_at,
         "constituents": constituents,
-        "closes": closes_by_code,
-        "failed_codes": sorted(failed),
     }
 
 
-def sync_benchmark_sector_inputs(index_code: str, start_date: str, end_date: str, *, root: str | Path | None = None,
+def sync_benchmark_sector_inputs(index_code: str, *, end_date: str | None = None, root: str | Path | None = None,
                                  sleep_seconds: float = 0.25) -> dict:
-    """Fetch CSI weights, SW history and constituent closes; cache them for Brinson. Network-heavy (~300 requests)."""
+    """Save the current CSI weight snapshot and extend constituent closes up to end_date. Network-heavy (~300 requests
+    on the first run, far fewer afterwards because closes are incremental)."""
     code = str(index_code).strip()
     if code not in omd.SUPPORTED_BENCHMARKS:
         raise ValueError("BENCHMARK_UNSUPPORTED")
-    first, last = str(start_date)[:10], str(end_date)[:10]
-    if first > last:
-        raise ValueError("BENCHMARK_DATE_RANGE_INVALID")
-    if (datetime.strptime(last, "%Y-%m-%d") - datetime.strptime(first, "%Y-%m-%d")).days > MAX_WINDOW_DAYS:
-        raise ValueError("BENCHMARK_SYNC_WINDOW_TOO_LONG")
+    end = str(end_date or date.today().isoformat())[:10]
+    datetime.strptime(end, "%Y-%m-%d")
 
     weights = fetch_csi_closeweight(code)
     sw_rows = fetch_sw_classify()
     omd.save_sw_history(sw_rows, root=root)
+    snapshot = build_weight_snapshot(code, weights, sw_rows, datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
+    save_weight_snapshot(code, snapshot, root=root)
 
-    closes_by_code: dict[str, dict[str, float]] = {}
+    snapshot_dates = list_weight_snapshots(code, root)
+    earliest = snapshot_dates[0]
+    cache = load_benchmark_closes(code, root)
+    closes_by_code: dict[str, dict[str, float]] = cache.get("closes") or {}
+    members = [c["code"] for c in snapshot["constituents"]]
     failed: list[str] = []
-    for index, member in enumerate(weights["constituents"]):
-        try:
-            closes_by_code[member["code"]] = fetch_tencent_closes(member["code"], first, last)
-        except RuntimeError:
-            failed.append(member["code"])
-        if sleep_seconds and index + 1 < len(weights["constituents"]):
+    for index, member_code in enumerate(members):
+        existing = closes_by_code.get(member_code, {})
+        if existing:
+            start = (datetime.strptime(max(existing), "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        else:
+            start = earliest
+        if start <= end:
+            if _days_between(start, end) > MAX_SYNC_SPAN_DAYS:
+                raise ValueError("BENCHMARK_SYNC_SPAN_TOO_LONG")
+            try:
+                existing.update(fetch_tencent_closes(member_code, start, end))
+            except RuntimeError:
+                failed.append(member_code)
+        if existing:
+            closes_by_code[member_code] = existing
+        if sleep_seconds and index + 1 < len(members):
             time.sleep(sleep_seconds)
 
-    doc = build_constituent_doc(code, weights, sw_rows, closes_by_code, failed, first, last)
-    path = save_benchmark_constituents(code, doc, root=root)
+    cache.update({"index_code": code, "synced_through": end, "closes": closes_by_code, "failed_codes": sorted(failed)})
+    save_benchmark_closes(code, cache, root=root)
     return {
         "index_code": code,
-        "weight_date": weights["weight_date"],
-        "constituents": len(weights["constituents"]),
-        "with_closes": len(closes_by_code),
-        "failed_codes": failed,
-        "path": str(path),
+        "weight_date": snapshot["weight_date"],
+        "snapshot_dates": snapshot_dates,
+        "constituents": len(members),
+        "with_closes": sum(1 for m in members if closes_by_code.get(m)),
+        "synced_through": end,
+        "failed_codes": sorted(failed),
     }

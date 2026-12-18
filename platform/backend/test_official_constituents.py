@@ -1,4 +1,4 @@
-"""GAP-21 Brinson inputs: SW/CSI table parsing, Tencent closes, and offline sync cache (no network)."""
+"""GAP-21 Brinson inputs: SW/CSI table parsing, Tencent closes, snapshot cache and incremental sync (no network)."""
 import json
 
 import pytest
@@ -19,6 +19,17 @@ CSI_ROWS = [
     ["20261130", "000300", "沪深300", "CSI 300", "600519", "贵州茅台", "Kweichow", "上海证券交易所", "SSE", 60.0],
     ["20261130", "000300", "沪深300", "CSI 300", "000001", "平安银行", "Ping An", "深圳证券交易所", "SZSE", 40.0],
 ]
+
+
+def _weights(weight_date: str) -> dict:
+    return {
+        "index_code": "000300",
+        "weight_date": weight_date,
+        "constituents": [
+            {"code": "000001", "name": "平安银行", "weight_pct": 40.0},
+            {"code": "600519", "name": "贵州茅台", "weight_pct": 60.0},
+        ],
+    }
 
 
 def test_excel_serial_dates_are_converted():
@@ -117,44 +128,61 @@ def test_fetch_tencent_closes_raises_when_every_host_fails(monkeypatch):
         oc.fetch_tencent_closes("600519", "2026-01-01", "2026-01-31")
 
 
-def test_sync_caches_constituents_with_sw_mapping_and_reports_failures(monkeypatch, tmp_path):
-    weights = {
-        "index_code": "000300",
-        "weight_date": "2026-11-30",
-        "constituents": [
-            {"code": "000001", "name": "平安银行", "weight_pct": 40.0},
-            {"code": "600519", "name": "贵州茅台", "weight_pct": 60.0},
-        ],
-    }
-    monkeypatch.setattr(oc, "fetch_csi_closeweight", lambda code, timeout=60: weights)
+def test_snapshot_selection_is_point_in_time(tmp_path):
+    for weight_date in ("2026-10-30", "2026-11-30"):
+        oc.save_weight_snapshot("000300", {"index_code": "000300", "weight_date": weight_date, "constituents": []}, root=tmp_path)
+
+    snap, following = oc.select_weight_snapshot("000300", "2026-11-02", root=tmp_path)
+    assert snap["weight_date"] == "2026-10-30" and following == "2026-11-30"
+    snap, following = oc.select_weight_snapshot("000300", "2026-12-01", root=tmp_path)
+    assert snap["weight_date"] == "2026-11-30" and following is None
+    # Before the first snapshot nothing is effective.
+    assert oc.select_weight_snapshot("000300", "2026-09-01", root=tmp_path) == (None, "2026-10-30")
+    assert oc.list_weight_snapshots("000300", root=tmp_path) == ["2026-10-30", "2026-11-30"]
+
+
+def test_sync_saves_snapshot_then_extends_closes_incrementally(monkeypatch, tmp_path):
+    monkeypatch.setattr(oc, "fetch_csi_closeweight", lambda code, timeout=60: _weights("2026-11-30"))
     monkeypatch.setattr(oc, "fetch_sw_classify", lambda timeout=60: oc.parse_sw_classify_table(SW_ROWS))
+    calls = []
 
     def fake_closes(code, start, end, timeout=20):
+        calls.append((code, start, end))
         if code == "000001":
             raise RuntimeError("TENCENT_KLINE_FETCH_FAILED:000001")
-        return {"2026-01-02": 100.0, "2026-06-30": 120.0}
+        return {start: 100.0, end: 120.0} if start != end else {end: 120.0}
 
     monkeypatch.setattr(oc, "fetch_tencent_closes", fake_closes)
-    result = oc.sync_benchmark_sector_inputs("000300", "2026-01-01", "2026-12-18", root=tmp_path, sleep_seconds=0)
-    assert result["failed_codes"] == ["000001"]
-    assert result["with_closes"] == 1 and result["constituents"] == 2
+    first = oc.sync_benchmark_sector_inputs("000300", end_date="2026-12-10", root=tmp_path, sleep_seconds=0)
+    assert first["failed_codes"] == ["000001"] and first["with_closes"] == 1
+    assert {c[1] for c in calls if c[0] == "600519"} == {"2026-11-30"}  # first fetch starts at the snapshot date
 
-    doc = oc.load_benchmark_constituents("000300", root=tmp_path)
-    assert doc["window"] == {"start": "2026-01-01", "end": "2026-12-18"}
-    assert doc["weight_date"] == "2026-11-30"
-    mapped = {c["code"]: c["l1_code"] for c in doc["constituents"]}
-    assert mapped == {"000001": "480000", "600519": "340000"}
-    assert doc["closes"] == {"600519": {"2026-01-02": 100.0, "2026-06-30": 120.0}}
-    assert doc["failed_codes"] == ["000001"]
+    snap = oc.load_weight_snapshot("000300", "2026-11-30", root=tmp_path)
+    assert {c["code"]: c["l1_code"] for c in snap["constituents"]} == {"000001": "480000", "600519": "340000"}
+    closes_doc = oc.load_benchmark_closes("000300", root=tmp_path)
+    assert closes_doc["synced_through"] == "2026-12-10"
+    assert set(closes_doc["closes"]["600519"]) == {"2026-11-30", "2026-12-10"}
+    assert closes_doc["failed_codes"] == ["000001"]
+
+    # Second run: only days after the last cached close are requested.
+    calls.clear()
+    second = oc.sync_benchmark_sector_inputs("000300", end_date="2026-12-18", root=tmp_path, sleep_seconds=0)
+    assert second["synced_through"] == "2026-12-18"
+    assert [c for c in calls if c[0] == "600519"] == [("600519", "2026-12-11", "2026-12-18")]
+    assert oc.load_benchmark_closes("000300", root=tmp_path)["synced_through"] == "2026-12-18"
     assert omd.load_sw_history(root=tmp_path)
 
 
-def test_sync_rejects_unsupported_benchmark_and_overlong_window(tmp_path):
+def test_sync_rejects_unsupported_benchmark_and_overlong_span(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="BENCHMARK_UNSUPPORTED"):
-        oc.sync_benchmark_sector_inputs("399300", "2026-01-01", "2026-12-18", root=tmp_path)
-    with pytest.raises(ValueError, match="WINDOW_TOO_LONG"):
-        oc.sync_benchmark_sector_inputs("000300", "2024-01-01", "2026-12-18", root=tmp_path)
+        oc.sync_benchmark_sector_inputs("399300", end_date="2026-12-18", root=tmp_path)
+    monkeypatch.setattr(oc, "fetch_csi_closeweight", lambda code, timeout=60: _weights("2024-01-31"))
+    monkeypatch.setattr(oc, "fetch_sw_classify", lambda timeout=60: oc.parse_sw_classify_table(SW_ROWS))
+    with pytest.raises(ValueError, match="SYNC_SPAN_TOO_LONG"):
+        oc.sync_benchmark_sector_inputs("000300", end_date="2026-12-18", root=tmp_path, sleep_seconds=0)
 
 
-def test_load_missing_benchmark_cache_returns_none(tmp_path):
-    assert oc.load_benchmark_constituents("000300", root=tmp_path) is None
+def test_missing_cache_is_empty_not_error(tmp_path):
+    assert oc.list_weight_snapshots("000300", root=tmp_path) == []
+    assert oc.load_weight_snapshot("000300", "2026-11-30", root=tmp_path) is None
+    assert oc.load_benchmark_closes("000300", root=tmp_path) == {"index_code": "000300", "synced_through": None, "closes": {}}

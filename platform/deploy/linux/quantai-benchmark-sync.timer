@@ -1,0 +1,11 @@
+[Unit]
+Description=Monthly QuantAI benchmark weight snapshot sync (GAP-21)
+
+[Timer]
+# CSI publishes month-end sample weights in the first days of the next month; sync after that, on the 5th.
+OnCalendar=*-*-05 18:30:00
+Persistent=true
+Unit=quantai-benchmark-sync.service
+
+[Install]
+WantedBy=timers.target

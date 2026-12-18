@@ -5,9 +5,16 @@
 - Benchmark comparison: cumulative excess return, annualized tracking error, information ratio, beta, alpha.
 """
 from collections import defaultdict
+from datetime import datetime
 import math
 
 import official_market_data as omd
+
+EDGE_TOLERANCE_DAYS = 5  # max calendar-day gap between a window edge and the constituent's first/last close
+
+
+def _calendar_gap(a: str, b: str) -> int:
+    return abs((datetime.strptime(b, "%Y-%m-%d") - datetime.strptime(a, "%Y-%m-%d")).days)
 
 
 def compute_industry_exposure(weights: dict[str, float], sw_rows: list[dict], as_of: str | None = None) -> dict:
@@ -159,7 +166,11 @@ def benchmark_sector_returns(constituents: list[dict], closes: dict[str, dict[st
     for c in constituents:
         series = closes.get(c["code"]) or {}
         dates = sorted(d for d in series if start <= d <= end)
-        if len(dates) < 2 or series[dates[0]] <= 0:
+        # A constituent must trade near both window edges; otherwise (new listing, suspension, sync lag)
+        # its return would silently cover a shorter period.
+        if (len(dates) < 2 or series[dates[0]] <= 0
+                or _calendar_gap(start, dates[0]) > EDGE_TOLERANCE_DAYS
+                or _calendar_gap(dates[-1], end) > EDGE_TOLERANCE_DAYS):
             excluded.append(c["code"])
             continue
         w = float(c["weight_pct"])

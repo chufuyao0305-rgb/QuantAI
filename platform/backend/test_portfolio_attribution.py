@@ -121,35 +121,60 @@ def test_brinson_block_fails_closed_until_snapshot_is_effective(monkeypatch, tmp
     assert pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-18"], comparison)[:2] == (
         None, "BENCHMARK_SECTOR_DATA_NOT_SYNCED")
 
-    doc = {
-        "index_code": "000300", "weight_date": "2026-11-30",
-        "window": {"start": "2026-01-02", "end": "2026-12-18"}, "synced_at": "2026-12-18T10:00:00",
+    snapshot = {
+        "index_code": "000300", "weight_date": "2026-11-30", "synced_at": "2026-12-18T10:00:00",
         "constituents": [
             {"code": "600519", "name": "贵州茅台", "weight_pct": 60.0, "l1_code": "340000", "l1_name": "食品饮料"},
             {"code": "000001", "name": "平安银行", "weight_pct": 40.0, "l1_code": "480000", "l1_name": "银行"},
         ],
-        "closes": {
-            "600519": {"2026-12-01": 100.0, "2026-12-18": 110.0},   # +10%
-            "000001": {"2026-12-01": 10.0, "2026-12-18": 9.5},      # -5%
-        },
-        "failed_codes": [],
     }
-    oc.save_benchmark_constituents("000300", doc, root=tmp_path)
+    oc.save_weight_snapshot("000300", snapshot, root=tmp_path)
+    closes = {
+        "600519": {"2026-12-01": 100.0, "2026-12-14": 105.0, "2026-12-18": 110.0},
+        "000001": {"2026-12-01": 10.0, "2026-12-14": 10.4, "2026-12-18": 9.5},
+    }
+    oc.save_benchmark_closes("000300", {"index_code": "000300", "synced_through": "2026-12-18", "closes": closes},
+                             root=tmp_path)
 
-    # 2) Window starts before the weight snapshot date: fail closed.
-    brinson, status, meta = pr._brinson_block(exposure, weights, cum, "000300", ["2026-06-01", "2026-12-18"], comparison)
-    assert (brinson, status, meta) == (None, "BENCHMARK_WEIGHTS_NOT_EFFECTIVE", None)
+    # 2) Window starts before the snapshot is effective: fail closed.
+    assert pr._brinson_block(exposure, weights, cum, "000300", ["2026-06-01", "2026-12-14"], comparison) == (
+        None, "BENCHMARK_WEIGHTS_NOT_EFFECTIVE", None)
 
-    # 3) Window after the snapshot: Brinson computed from constituent sectors.
-    brinson, status, meta = pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-18"], comparison)
+    # 3) Closes not synced to the window end: fail closed.
+    assert pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-31"], comparison)[:2] == (
+        None, "BENCHMARK_CLOSES_NOT_SYNCED_TO_WINDOW_END")
+
+    # 4) A later snapshot (2026-12-15) would change holdings inside the window: fail closed.
+    oc.save_weight_snapshot("000300", dict(snapshot, weight_date="2026-12-15"), root=tmp_path)
+    assert pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-18"], comparison)[:2] == (
+        None, "BENCHMARK_WEIGHTS_CROSS_SNAPSHOT")
+
+    # 5) Window inside the effective period: Brinson from constituent sectors.
+    brinson, status, meta = pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-14"], comparison)
     assert status == "OK"
-    # Benchmark = 0.6*0.10 + 0.4*(-0.05) = 0.04; portfolio = 0.5*0.10 + 0.5*0.05 = 0.075; active = 0.035.
-    assert brinson["benchmark_return"] == pytest.approx(0.04, abs=1e-6)
+    # Benchmark = 0.6*0.05 + 0.4*0.04 = 0.046; portfolio = 0.5*0.10 + 0.5*0.05 = 0.075; active = 0.029.
+    assert brinson["benchmark_return"] == pytest.approx(0.046, abs=1e-6)
     assert brinson["portfolio_return"] == pytest.approx(0.075, abs=1e-6)
-    assert brinson["active_return"] == pytest.approx(0.035, abs=1e-6)
+    assert brinson["active_return"] == pytest.approx(0.029, abs=1e-6)
     parts = brinson["allocation_effect"] + brinson["selection_effect"] + brinson["interaction_effect"]
     assert parts == pytest.approx(brinson["active_return"], abs=1e-6)
-    assert meta["weight_date"] == "2026-11-30" and meta["covered_weight_ratio"] == pytest.approx(1.0)
+    assert meta["weight_date"] == "2026-11-30" and meta["next_weight_date"] == "2026-12-15"
+    assert meta["covered_weight_ratio"] == pytest.approx(1.0)
+
+
+def test_benchmark_sector_returns_excludes_constituents_not_trading_near_edges():
+    constituents = [
+        {"code": "600519", "weight_pct": 50.0, "l1_code": "340000", "l1_name": "食品饮料"},
+        {"code": "300750", "weight_pct": 50.0, "l1_code": "630000", "l1_name": "电力设备"},
+    ]
+    closes = {
+        "600519": {"2026-01-02": 100.0, "2026-06-30": 120.0},
+        # Listed 2026-03: first close is far from the window start, so the return would cover a shorter period.
+        "300750": {"2026-03-02": 50.0, "2026-06-30": 60.0},
+    }
+    agg = pa.benchmark_sector_returns(constituents, closes, "2026-01-02", "2026-06-30")
+    assert agg["excluded_codes"] == ["300750"]
+    assert agg["benchmark_return"] == pytest.approx(0.20)
 
 
 def test_benchmark_comparison_metrics():

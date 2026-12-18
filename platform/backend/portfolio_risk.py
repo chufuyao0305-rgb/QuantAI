@@ -384,30 +384,35 @@ def _brinson_for(exposure: dict, weights: dict, cum_by_sym: dict, agg: dict) -> 
 def _brinson_block(exposure: dict, weights: dict, cum_by_sym: dict, code: str, valid_dates: list[str],
                    comparison: dict) -> tuple[dict | None, str, dict | None]:
     """Return (brinson, status, benchmark_sector_meta). Fails closed with a status code instead of guessing."""
-    doc = oc.load_benchmark_constituents(code)
-    if doc is None:
+    snapshot_dates = oc.list_weight_snapshots(code)
+    if not snapshot_dates:
         return None, "BENCHMARK_SECTOR_DATA_NOT_SYNCED", None
     if len(valid_dates) < 2:
         return None, "PORTFOLIO_HISTORY_TOO_SHORT", None
     first, last = valid_dates[0], valid_dates[-1]
-    window = doc.get("window") or {}
-    if str(window.get("start", "")) > first or str(window.get("end", "")) < last:
-        return None, "BENCHMARK_SECTOR_WINDOW_NOT_COVERED", None
-    # CSI publishes only the latest weight snapshot. Applying it to an earlier window gave a ~3.5pp error
-    # in validation (Sep-Nov 2026 vs the 2026-11-30 snapshot), so earlier windows fail closed.
-    if first < str(doc.get("weight_date", "")):
+    # A snapshot is effective from its weight_date close; a window must start on/after it and must not run
+    # past the next snapshot (the holdings change there). Earlier or crossing windows fail closed.
+    snapshot, following = oc.select_weight_snapshot(code, first)
+    if snapshot is None:
         return None, "BENCHMARK_WEIGHTS_NOT_EFFECTIVE", None
+    if following is not None and last >= following:
+        return None, "BENCHMARK_WEIGHTS_CROSS_SNAPSHOT", None
+    closes_doc = oc.load_benchmark_closes(code)
+    if (closes_doc.get("synced_through") or "") < last:
+        return None, "BENCHMARK_CLOSES_NOT_SYNCED_TO_WINDOW_END", None
     if exposure["status"] != "OK":
         return None, "PORTFOLIO_INDUSTRY_NOT_AVAILABLE", None
-    agg = pa.benchmark_sector_returns(doc["constituents"], doc["closes"], first, last)
+    agg = pa.benchmark_sector_returns(snapshot["constituents"], closes_doc.get("closes") or {}, first, last)
     if agg["status"] != "OK" or agg["covered_weight_ratio"] < BRINSON_MIN_COVERAGE:
         return None, "BENCHMARK_SECTOR_COVERAGE_LOW", None
     brinson = _brinson_for(exposure, weights, cum_by_sym, agg)
     cum_index = comparison["benchmark_cumulative_return"]
     meta = dict(
-        weight_date=doc["weight_date"],
-        synced_at=doc.get("synced_at"),
-        window=window,
+        weight_date=snapshot["weight_date"],
+        next_weight_date=following,
+        synced_at=snapshot.get("synced_at"),
+        closes_synced_through=closes_doc.get("synced_through"),
+        window={"start": first, "end": last},
         covered_weight_ratio=agg["covered_weight_ratio"],
         excluded_codes=agg["excluded_codes"],
         benchmark_return_constituents=round(agg["benchmark_return"], 6),

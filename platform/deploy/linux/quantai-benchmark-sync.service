@@ -1,0 +1,16 @@
+[Unit]
+Description=QuantAI benchmark weight snapshot sync (CSI 000300, GAP-21)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=quantai
+Group=quantai
+WorkingDirectory=/opt/quantai/current/platform/backend
+EnvironmentFile=/etc/quantai/quantai.env
+ExecStart=/opt/quantai/current/platform/.tmp/m1/bin/python sync_benchmark_sectors.py --index 000300
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+TimeoutStartSec=1800
