@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
 import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
+import { fmtCnTime } from '../shared'
 
 type NewsTopic = { instrument: string; total: number; positive: number; negative: number; mixed: number; unassessed: number }
 type EventSummary = {
@@ -109,10 +110,8 @@ function TopicArticles({ topic, cutoff }: { topic: NewsTopic; cutoff: string }) 
             { title: t('completion.source'), render: (_, row) => row.sources[0]?.source_id ?? '—' },
             {
               title: t('completion.publishedAt'),
-              render: (_, row) =>
-                row.sources[0]?.published_at
-                  ? new Date(row.sources[0].published_at).toLocaleString(language === 'en' ? 'en-US' : 'zh-CN', { hour12: false })
-                  : '—',
+              width: 170,
+              render: (_, row) => fmtCnTime(row.sources[0]?.published_at),
             },
             {
               title: t('completion.originalLink'),

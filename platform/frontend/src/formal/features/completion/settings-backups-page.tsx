@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { FormalPage, Guard } from '../../components'
 import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
+import { fmtCnTime } from '../shared'
 
 type Backup = {
   release_id: string
@@ -19,12 +20,6 @@ type ApplicationBackupList = {
   items: { id: string }[]
 }
 type RehearsalBackupList = { enabled: boolean; configured: boolean; items: { id: string }[] }
-
-function timestamp(value: string | null, timeZone = 'Asia/Shanghai', locale: 'zh' | 'en' = 'zh') {
-  return value
-    ? new Date(value).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', { timeZone, hour12: false })
-    : '—'
-}
 
 function applicationStatusKey(data: ApplicationBackupList | undefined) {
   if (!data) return '—'
@@ -211,7 +206,8 @@ export function SettingsBackupsPage() {
                 {
                   title: t('completion.appliedAt'),
                   dataIndex: 'applied_at',
-                  render: (value: string | null) => timestamp(value),
+                  width: 170,
+                  render: (value: string | null) => fmtCnTime(value),
                 },
               ]}
             />

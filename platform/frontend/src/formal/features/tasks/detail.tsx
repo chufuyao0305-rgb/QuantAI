@@ -6,7 +6,7 @@ import { useLoad, Loadable, KpiRow, KpiCard, Panel } from '../../kit'
 import { useMemo, useEffect, useState } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { ReloadOutlined } from '@ant-design/icons'
-import { BackLink, TaskDetailData, term } from '../shared'
+import { BackLink, TaskDetailData, fmtCnTime, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -100,7 +100,7 @@ function TaskDetailView({ id }: { id: string }) {
             <KpiCard label={tf('ui.status')} value={term(t, data.status)} />
             <KpiCard label={tf('ui.taskOperation')} value={term(t, data.operation)} />
             <KpiCard label={tf('ui.attemptLabel')} value={t('attempt', { n: data.attempt })} />
-            <KpiCard label={tf('ui.createdAt')} value={<span className="formal-kpi-small">{data.created_at ?? '—'}</span>} />
+            <KpiCard label={tf('ui.createdAt')} value={<span className="formal-kpi-small">{fmtCnTime(data.created_at)}</span>} />
           </KpiRow>
           <Panel title={t('taskDetails')}>
             <Descriptions column={1} size="small" bordered>
@@ -124,8 +124,8 @@ function TaskDetailView({ id }: { id: string }) {
               locale={{ emptyText: tf('progress.empty') }} columns={[
                 { title: tf('progress.title'), dataIndex: 'node' },
                 { title: tf('ui.status'), dataIndex: 'status', render: (value: string) => term(t, value) },
-                { title: tf('progress.started'), dataIndex: 'started', render: (value?: string) => value ?? '—' },
-                { title: tf('progress.ended'), dataIndex: 'ended', render: (value?: string) => value ?? '—' },
+                { title: tf('progress.started'), dataIndex: 'started', render: (value?: string) => fmtCnTime(value) },
+                { title: tf('progress.ended'), dataIndex: 'ended', render: (value?: string) => fmtCnTime(value) },
               ]} />
           </Panel>}
           <div className="formal-grid-2">
@@ -142,7 +142,7 @@ function TaskDetailView({ id }: { id: string }) {
                       <span className="qa-mono">#{event.seq}</span> · {t('attempt', { n: event.attempt })} ·{' '}
                       {event.type.startsWith('step.') ? tf('progress.' + event.type) : term(t, event.type)}
                       {event.payload?.node_id && <> · <span className="qa-mono">{event.payload.node_id}</span> · {event.payload.kind}</>}
-                      {event.created_at && <> · <time>{event.created_at}</time></>}
+                      {event.created_at && <> · {fmtCnTime(event.created_at)}</>}
                     </li>
                   ))}
                 </ol>

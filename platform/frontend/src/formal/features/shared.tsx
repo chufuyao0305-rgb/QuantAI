@@ -1,7 +1,7 @@
 import i18n from '../i18n'
 import { Link } from 'react-router-dom'
 import { ArrowLeftOutlined } from '@ant-design/icons'
-import { useRef, useEffect } from 'react'
+import { useRef, useEffect, type ReactNode } from 'react'
 
 export function term(t: (key: string) => string, value: string): string {
   return i18n.exists(value, { ns: 'identity' }) ? t(value) : value
@@ -10,6 +10,43 @@ export function term(t: (key: string) => string, value: string): string {
 export function short(value: string | null | undefined, n = 12): string {
   if (!value) return '—'
   return value.length > n ? value.slice(0, n) + '…' : value
+}
+
+/**
+ * 显示时区与语言解耦：时区来自用户偏好（默认 Asia/Shanghai，由 FormalRoot 通过 setDisplayTimezone 同步），
+ * 语言只决定日期文字格式（中文「2026年12月18日 14:57:39」/ 英文「Dec 18, 2026, 14:57:39」）。
+ */
+let displayTimezone = 'Asia/Shanghai'
+
+export function setDisplayTimezone(timezone: string): void {
+  displayTimezone = timezone
+}
+
+/** 纯文本时间：`<日期时间> <时区标识>`，如 `2026年12月18日 14:57:39 GMT+8`。 */
+export function fmtTimeText(value: string | null | undefined): string {
+  if (!value) return '—'
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return value
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return value
+  const locale = i18n.language?.startsWith('en') ? 'en-US' : 'zh-CN'
+  const main = new Intl.DateTimeFormat(locale, {
+    timeZone: displayTimezone,
+    dateStyle: 'medium',
+    timeStyle: 'medium',
+    hour12: false,
+  }).format(d)
+  const zone =
+    new Intl.DateTimeFormat(locale, { timeZone: displayTimezone, timeZoneName: 'short' })
+      .formatToParts(d)
+      .find((part) => part.type === 'timeZoneName')?.value ?? displayTimezone
+  return `${main} ${zone}`
+}
+
+/** 表格/详情中的时间单元：显示本地化时间，悬停提示原始 ISO 时间戳便于追溯。 */
+export function fmtCnTime(value: string | null | undefined): ReactNode {
+  const text = fmtTimeText(value)
+  if (!value || text === '—') return text
+  return <span title={value}>{text}</span>
 }
 
 export function BackLink({ to, label }: { to: string; label: string }) {

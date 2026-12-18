@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
 import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
+import { fmtCnTime } from '../shared'
 
 type ScheduleKind = 'login_summary' | 'fixture_import' | 'news_import' | 'online_sync' | 'pit_prepare' | 'alert_evaluate'
 type Schedule = {
@@ -27,16 +28,10 @@ function scheduleKey(row: Schedule) {
   return row.kind + ':' + row.days
 }
 
-function timestamp(value: string | null, timeZone = 'Asia/Shanghai', locale: 'zh' | 'en' = 'zh') {
-  return value
-    ? new Date(value).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN', { timeZone, hour12: false })
-    : '—'
-}
-
 export function TaskSchedulesPage() {
   const { t: tn } = useTranslation('translation')
   const { t, i18n } = useTranslation('formal')
-  const { api, onExpired, prefs } = useFormal()
+  const { api, onExpired } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules', 'audit.summary')
   const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts', 'paper.manage')
   const [saving, setSaving] = useState<string>()
@@ -302,14 +297,14 @@ export function TaskSchedulesPage() {
                 {
                   title: tn('tasks.lastRun'),
                   dataIndex: 'last_run_at',
-                  width: 150,
-                  render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale),
+                  width: 170,
+                  render: (value: string | null) => fmtCnTime(value),
                 },
                 {
                   title: tn('tasks.nextRun'),
                   dataIndex: 'next_run_at',
-                  width: 150,
-                  render: (value: string | null) => timestamp(value, prefs.timezone, prefs.locale),
+                  width: 170,
+                  render: (value: string | null) => fmtCnTime(value),
                 },
                 {
                   title: tn('tasks.enabled'),

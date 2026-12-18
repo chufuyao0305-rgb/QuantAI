@@ -1,6 +1,6 @@
 import { Space, Table, Tag, Popconfirm } from 'antd'
 import { Link } from 'react-router-dom'
-import { term } from '../shared'
+import { fmtCnTime, term } from '../shared'
 
 export type TaskRow = {
   source_id: string | null
@@ -27,7 +27,6 @@ export function statusColor(status: string): string | undefined {
 
 export function TasksTable({
   items,
-  language,
   t,
   tf,
   onRetry,
@@ -72,8 +71,8 @@ export function TasksTable({
         {
           title: tf('ui.createdAt'),
           dataIndex: 'created_at',
-          width: 190,
-          render: (v: string) => new Date(v).toLocaleString(language),
+          width: 170,
+          render: (v: string) => fmtCnTime(v),
         },
         {
           title: tf('ui.attemptLabel'),

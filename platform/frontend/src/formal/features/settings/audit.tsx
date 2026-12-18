@@ -5,6 +5,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Select, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { HealthPanel } from '../dashboard/overview'
+import { fmtCnTime } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -78,7 +79,7 @@ export function SettingsAuditPage() {
               pagination={false}
               locale={{ emptyText: t('auditEmpty') }}
               columns={[
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 200 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.actions'),
                   dataIndex: 'action',

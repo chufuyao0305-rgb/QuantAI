@@ -8,6 +8,7 @@ import { applyTheme, getAntdTheme } from '@/theme/tokens'
 import i18n, { defaultLocale } from './i18n'
 import { FormalContext } from './context'
 import type { Api, FormalContextValue, Prefs, Session } from './context'
+import { setDisplayTimezone } from './features/shared'
 import { FormalShell } from './shell'
 import { formalRoutes } from './routes'
 
@@ -80,6 +81,8 @@ export function FormalRoot() {
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const current = session?.workspaces.find((w) => w.id === session.workspace_id)
+  // 在渲染阶段同步显示时区，保证子组件首次渲染即使用用户偏好（幂等，仅写入模块变量）。
+  setDisplayTimezone(prefs.timezone)
 
   const setPrefs = useCallback((patch: Partial<Prefs>) => {
     setPrefsState((old) => ({ ...old, ...patch }))

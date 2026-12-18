@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from './context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from './kit'
+import { fmtCnTime } from './features/shared'
 
 export function ModelConnectivity() {
   const { api, onExpired, can } = useFormal()
@@ -54,7 +55,7 @@ export function ModelUsage() {
         { title: t('model.member'), dataIndex: 'member_id' }, { title: t('model.model'), dataIndex: 'model' },
         { title: t('ui.versionHash'), dataIndex: 'model_id' },
         { title: t('ui.status'), dataIndex: 'status' }, { title: t('model.actual'), dataIndex: 'actual' },
-        { title: t('model.pending'), dataIndex: 'pending' }, { title: t('ui.createdAt'), dataIndex: 'created_at' },
+        { title: t('model.pending'), dataIndex: 'pending' }, { title: t('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
       ]} />
       <Button disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>{t('model.previous')}</Button>
       <Button disabled={data?.next_offset == null} onClick={() => setOffset(data!.next_offset!)}>{t('model.next')}</Button>
