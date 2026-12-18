@@ -14,15 +14,17 @@ function describeError(e: unknown, t: (key: string) => string): string {
 }
 
 export function WatchlistsPage() {
-  const { api, space, onExpired } = useFormal()
+  const { api, space, onExpired, can } = useFormal()
   const { t: tn } = useTranslation('translation')
   const { t: tf } = useTranslation('formal')
   const { t } = useTranslation()
+  const canSnapshots = can('snapshots.manage')
   type Snapshots = ComponentProps<typeof DailyHistory>['snapshots']
   const [snaps, setSnaps] = useState<Snapshots>()
   const [error, setError] = useState('')
   const [revision, reload] = useState(0)
   useEffect(() => {
+    if (!canSnapshots) return
     let stale = false
     setError('')
     api<{ items: Snapshots }>('snapshots')
@@ -40,7 +42,7 @@ export function WatchlistsPage() {
     return () => {
       stale = true
     }
-  }, [api, onExpired, revision])
+  }, [api, onExpired, revision, canSnapshots])
   return (
     <FormalPage
       title={`${tn('nav.market')} · ${tn('nav.marketWatchlists')}`}
@@ -49,7 +51,7 @@ export function WatchlistsPage() {
     >
       <Guard perm="market.read">
         <WatchlistGroupsPanel />
-        {error && (
+        {canSnapshots && error && (
           <FormalPanel>
             <Alert
               type="error"
@@ -62,12 +64,12 @@ export function WatchlistsPage() {
             />
           </FormalPanel>
         )}
-        {!snaps && !error && (
+        {canSnapshots && !snaps && !error && (
           <FormalPanel>
             <Spin />
           </FormalPanel>
         )}
-        {snaps && (
+        {canSnapshots && snaps && (
           <FormalPanel>
             <DailyHistory snapshots={snaps} api={api} onExpired={onExpired} space={space} />
           </FormalPanel>

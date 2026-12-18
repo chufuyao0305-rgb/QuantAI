@@ -7,7 +7,21 @@ from collections import defaultdict
 from datetime import date
 import math
 
+import os
+import threading
+import time
 import pit_lake_engine
+
+_CACHE_TTL = float(os.environ.get("QUANTAI_OVERVIEW_CACHE_TTL_SEC", "30"))
+_SW_TTL = 3600.0
+_lock = threading.Lock()
+_sw_cache: tuple[float, object] | None = None
+_overview_cache: dict[tuple[str | None, int], tuple[float, dict]] = {}
+
+
+def invalidate_overview_cache() -> None:
+    with _lock:
+        _overview_cache.clear()
 
 
 def compute_overview(items: list[dict], *, as_of: str, engine: str, top_n: int = 15) -> dict:
@@ -99,6 +113,11 @@ def compute_overview(items: list[dict], *, as_of: str, engine: str, top_n: int =
 
 
 def _get_sw_lookup():
+    global _sw_cache
+    now = time.monotonic()
+    with _lock:
+        if _sw_cache is not None and (now - _sw_cache[0]) < _SW_TTL:
+            return _sw_cache[1]
     import official_market_data as omd
 
     rows = omd.load_sw_history()
@@ -107,10 +126,33 @@ def _get_sw_lookup():
             rows = omd.fetch_sw_industry_history()
         except Exception:
             rows = []
-    return omd.build_sw_lookup(rows) if rows else None
+    lookup = omd.build_sw_lookup(rows) if rows else None
+    if lookup is not None:
+        with _lock:
+            _sw_cache = (time.monotonic(), lookup)
+    return lookup
 
 
 def lake_overview(as_of: str | date | None = None, top_n: int = 15) -> dict:
+    import pit_lake
+
+    root = pit_lake.lake_root()
+    sig = pit_lake_engine._bars_signature(root / "bars")
+    as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
+    key = (str(root), sig, as_of_key, int(top_n))
+    now = time.monotonic()
+    with _lock:
+        cached = _overview_cache.get(key)
+        if cached is not None and (now - cached[0]) < _CACHE_TTL:
+            return cached[1]
     lookup = _get_sw_lookup()
-    panel = pit_lake_engine.query_lake_cross_section(as_of=as_of, industry_lookup=lookup)
-    return compute_overview(panel["items"], as_of=panel["as_of"], engine=panel["engine"], top_n=top_n)
+    with _lock:
+        cached = _overview_cache.get(key)
+        if cached is not None and (time.monotonic() - cached[0]) < _CACHE_TTL:
+            return cached[1]
+        panel = pit_lake_engine.query_lake_cross_section(as_of=as_of, industry_lookup=lookup)
+        result = compute_overview(panel["items"], as_of=panel["as_of"], engine=panel["engine"], top_n=top_n)
+        if len(_overview_cache) > 64:
+            _overview_cache.clear()
+        _overview_cache[key] = (time.monotonic(), result)
+        return result

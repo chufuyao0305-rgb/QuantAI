@@ -15,12 +15,48 @@ from collections import defaultdict
 from datetime import date, timedelta
 import json
 import math
+import os
 from pathlib import Path
+import threading
+import time
 from typing import Callable
 
 import pyarrow.parquet as pq
 
 import pit_lake
+
+_CS_CACHE_TTL = float(os.environ.get("QUANTAI_LAKE_CACHE_TTL_SEC", "30"))
+_cs_lock = threading.Lock()
+_cs_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def _bars_signature(bars_dir: Path) -> tuple[int, int]:
+    """Fast O(files) signature (count, max_mtime_ns) so cross-process writes auto-invalidate."""
+    try:
+        cnt = 0
+        max_mt = 0
+        with os.scandir(bars_dir) as it:
+            for entry in it:
+                if entry.name.endswith(".parquet"):
+                    cnt += 1
+                    mt = entry.stat().st_mtime_ns
+                    if mt > max_mt:
+                        max_mt = mt
+        return (cnt, max_mt)
+    except OSError:
+        return (0, 0)
+
+
+def invalidate_cross_section_cache() -> None:
+    """Clear in-process TTL cache for lake cross-section queries and overview."""
+    with _cs_lock:
+        _cs_cache.clear()
+    try:
+        import market_overview
+
+        market_overview.invalidate_overview_cache()
+    except Exception:
+        pass
 
 try:
     import duckdb  # type: ignore
@@ -415,6 +451,44 @@ def query_lake_cross_section(
 ) -> dict:
     """Query the local PIT Parquet lake and compute cross-sectional metrics as of `as_of`."""
     root = pit_lake.lake_root()
+    sig = _bars_signature(root / "bars")
+    as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
+    inst_key = tuple(sorted(str(x) for x in instruments)) if instruments else None
+    cache_key = (str(root), sig, as_of_key, inst_key, int(lookback_days), industry_lookup is not None)
+    if _CS_CACHE_TTL > 0:
+        with _cs_lock:
+            cached = _cs_cache.get(cache_key)
+            if cached is not None and (time.monotonic() - cached[0]) < _CS_CACHE_TTL:
+                return cached[1]
+            # Single-flight compute under lock so concurrent cold requests don't stampede DuckDB
+            result = _compute_lake_cross_section(
+                root=root,
+                as_of=as_of,
+                instruments=instruments,
+                lookback_days=lookback_days,
+                industry_lookup=industry_lookup,
+            )
+            if len(_cs_cache) > 64:
+                _cs_cache.clear()
+            _cs_cache[cache_key] = (time.monotonic(), result)
+            return result
+    return _compute_lake_cross_section(
+        root=root,
+        as_of=as_of,
+        instruments=instruments,
+        lookback_days=lookback_days,
+        industry_lookup=industry_lookup,
+    )
+
+
+def _compute_lake_cross_section(
+    *,
+    root: Path,
+    as_of: str | date | None = None,
+    instruments: list[str] | None = None,
+    lookback_days: int = 60,
+    industry_lookup: Callable[[str, str], str | None] | None = None,
+) -> dict:
     bars_dir = root / "bars"
     caps = engine_capabilities()
 
@@ -716,6 +790,9 @@ def sync_universe_incremental(
         except Exception as exc:
             failed.append(dict(instrument_id=inst, error=str(exc)[:160]))
 
+    if rows_written > 0:
+        invalidate_cross_section_cache()
+
     return dict(
         engine=engine_capabilities()["primary"],
         requested=len(bounded),
@@ -854,6 +931,8 @@ def sync_market_tdx_range(
             bulk_path,
             json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
         )
+    if total_rows > 0 or meta_refreshed:
+        invalidate_cross_section_cache()
 
     return dict(
         engine=engine_capabilities()["primary"],
