@@ -15,6 +15,15 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 UMask=0077
+# Conservative placeholder ceilings (cgroup v2). Not measured on a Linux host yet; tune per role with a drop-in:
+#   systemctl edit quantai@worker-ai   (e.g. [Service] MemoryMax=6G)
+MemoryHigh=1536M
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=256
+LimitNOFILE=65536
+KillMode=mixed
+TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
