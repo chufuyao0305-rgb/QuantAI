@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync")
 ALERT_RULE_LIMIT = 10
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
@@ -49,6 +49,7 @@ def catalog():
         dict(kind="online_sync", days=0, params={}),
         dict(kind="pit_prepare", days=0, params=dict(codes=["000001.SZ"], lookback_days=45)),
         dict(kind="alert_evaluate", days=0, params={}),
+        dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
     ]
 
 
@@ -112,6 +113,14 @@ def validate_params(kind, params, *, enabled, days=None):
             return dict(account_id=str(UUID(str(account)))), 0
         except (ValueError, TypeError, AttributeError):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
+    if kind == "market_lake_sync":
+        if set(params) - {"lookback_days", "refresh_meta"}:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        lookback = params.get("lookback_days", 5)
+        refresh_meta = params.get("refresh_meta", True)
+        if type(lookback) is not int or not 1 <= lookback <= 30 or type(refresh_meta) is not bool:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(lookback_days=lookback, refresh_meta=refresh_meta), 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -181,6 +190,7 @@ def permission_for(kind):
         "online_sync": "snapshots.manage",
         "pit_prepare": "pit.manage",
         "alert_evaluate": "alerts.manage",
+        "market_lake_sync": "pit.manage",
     }[kind]
 
 
@@ -306,13 +316,33 @@ def dispatch_due(db):
         elif kind == "alert_evaluate":
             task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
             last_outcome = outcome
-        if kind != "alert_evaluate":
+        elif kind == "market_lake_sync":
+            import pit_lake_engine
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            end = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            start = end - timedelta(days=int(params.get("lookback_days", 5)))
+            try:
+                res = pit_lake_engine.sync_market_tdx_range(
+                    start, end, refresh_meta=bool(params.get("refresh_meta", True))
+                )
+                synced_n = len(res.get("synced_days") or [])
+                cached_n = len(res.get("skipped_cached") or [])
+                failed_n = len(res.get("failed_days") or [])
+                rows_n = int(res.get("total_rows_written") or 0)
+                last_outcome = f"synced:{synced_n}:cached:{cached_n}:rows={rows_n}" + (f":failed={failed_n}" if failed_n else "")
+                ran_ok = failed_n == 0
+            except Exception as exc:
+                last_outcome = f"failed:{str(exc)[:120]}"
+                ran_ok = False
+        if kind not in ("alert_evaluate", "market_lake_sync"):
             last_outcome = "submitted" if task is not None else "not_submitted"
+        submitted_flag = ran_ok if kind == "market_lake_sync" else (task is not None)
         db.execute(text(f"""
             UPDATE login_summary_schedules
             SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,
                 last_outcome=:outcome,
                 next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
             WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
-        """), dict(space=space, user=user, kind=kind, days=days, submitted=task is not None,
+        """), dict(space=space, user=user, kind=kind, days=days, submitted=submitted_flag,
                    outcome=last_outcome))
