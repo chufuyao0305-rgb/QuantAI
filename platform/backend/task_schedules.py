@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync")
 ALERT_RULE_LIMIT = 10
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
@@ -50,6 +50,7 @@ def catalog():
         dict(kind="pit_prepare", days=0, params=dict(codes=["000001.SZ"], lookback_days=45)),
         dict(kind="alert_evaluate", days=0, params={}),
         dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
+        dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905"])),
     ]
 
 
@@ -121,6 +122,14 @@ def validate_params(kind, params, *, enabled, days=None):
         if type(lookback) is not int or not 1 <= lookback <= 30 or type(refresh_meta) is not bool:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(lookback_days=lookback, refresh_meta=refresh_meta), 0
+    if kind == "benchmark_sync":
+        if set(params) - {"index_codes"}:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        codes = params.get("index_codes", ["000300"])
+        allowed_idx = {"000300", "000905", "000016", "000852"}
+        if not isinstance(codes, list) or not 1 <= len(codes) <= 4 or any(c not in allowed_idx for c in codes):
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(index_codes=list(dict.fromkeys(codes))), 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -191,6 +200,7 @@ def permission_for(kind):
         "pit_prepare": "pit.manage",
         "alert_evaluate": "alerts.manage",
         "market_lake_sync": "pit.manage",
+        "benchmark_sync": "pit.manage",
     }[kind]
 
 
@@ -335,9 +345,30 @@ def dispatch_due(db):
             except Exception as exc:
                 last_outcome = f"failed:{str(exc)[:120]}"
                 ran_ok = False
-        if kind not in ("alert_evaluate", "market_lake_sync"):
+        elif kind == "benchmark_sync":
+            import official_constituents as oc
+            import official_market_data as omd
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            start_iso = (today - timedelta(days=90)).isoformat()
+            end_iso = today.isoformat()
+            parts: list[str] = []
+            ran_ok = True
+            for idx in params.get("index_codes", ["000300"]):
+                try:
+                    omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
+                    r = oc.sync_benchmark_sector_inputs(idx, end_date=end_iso, sleep_seconds=0.05, prefer_lake=True)
+                    parts.append(f"{idx}:{r['with_closes']}/{r['constituents']}")
+                    if r["failed_codes"]:
+                        ran_ok = False
+                except Exception as exc:
+                    parts.append(f"{idx}:err={str(exc)[:40]}")
+                    ran_ok = False
+            last_outcome = ",".join(parts)[:180]
+        if kind not in ("alert_evaluate", "market_lake_sync", "benchmark_sync"):
             last_outcome = "submitted" if task is not None else "not_submitted"
-        submitted_flag = ran_ok if kind == "market_lake_sync" else (task is not None)
+        submitted_flag = ran_ok if kind in ("market_lake_sync", "benchmark_sync") else (task is not None)
         db.execute(text(f"""
             UPDATE login_summary_schedules
             SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,

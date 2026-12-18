@@ -295,10 +295,61 @@ def build_weight_snapshot(index_code: str, weights: dict, sw_rows: list[dict], s
     }
 
 
+def _load_lake_closes(members: list[str], start_date: str, end_date: str) -> dict[str, dict[str, float]]:
+    """Fast DuckDB bulk read of constituent closes from local PIT Parquet lake to avoid 300+ HTTP calls."""
+    try:
+        import duckdb
+        import pit_lake
+    except Exception:
+        return {}
+    bars_dir = pit_lake.lake_root() / "bars"
+    if not bars_dir.exists() or not any(bars_dir.glob("*.parquet")):
+        return {}
+    glob_path = str(bars_dir / "*.parquet").replace("\\", "/")
+    member_set = set(members)
+    con = duckdb.connect()
+    try:
+        schema_rows = con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+        ).fetchall()
+        cols = {str(r[0]) for r in schema_rows}
+        if "instrument_id" in cols and "instrument" in cols:
+            inst_expr = "COALESCE(instrument_id, instrument)"
+        elif "instrument_id" in cols:
+            inst_expr = "instrument_id"
+        elif "instrument" in cols:
+            inst_expr = "instrument"
+        else:
+            return {}
+        rows = con.execute(
+            f"""
+            SELECT {inst_expr} AS inst, CAST(date AS VARCHAR) AS d, close
+            FROM read_parquet('{glob_path}', union_by_name=true)
+            WHERE CAST(date AS VARCHAR) >= ? AND CAST(date AS VARCHAR) <= ? AND close > 0
+            """,
+            [start_date, end_date],
+        ).fetchall()
+    except Exception:
+        return {}
+    finally:
+        con.close()
+    out: dict[str, dict[str, float]] = {}
+    for inst, d, close in rows:
+        if not inst or close is None:
+            continue
+        code6 = str(inst).split(":")[-1].split(".")[0].zfill(6)
+        if code6 in member_set:
+            out.setdefault(code6, {})[str(d)[:10]] = float(close)
+    return out
+
+
 def sync_benchmark_sector_inputs(index_code: str, *, end_date: str | None = None, root: str | Path | None = None,
-                                 sleep_seconds: float = 0.25) -> dict:
-    """Save the current CSI weight snapshot and extend constituent closes up to end_date. Network-heavy (~300 requests
-    on the first run, far fewer afterwards because closes are incremental)."""
+                                 sleep_seconds: float = 0.25, prefer_lake: bool = True) -> dict:
+    """Save the current CSI weight snapshot and extend constituent closes up to end_date.
+
+    Reuses the local PIT Parquet lake when available so 300/500 constituent closes hydrate in <1s,
+    falling back to Tencent only for missing dates.
+    """
     code = str(index_code).strip()
     if code not in omd.SUPPORTED_BENCHMARKS:
         raise ValueError("BENCHMARK_UNSUPPORTED")
@@ -306,8 +357,13 @@ def sync_benchmark_sector_inputs(index_code: str, *, end_date: str | None = None
     datetime.strptime(end, "%Y-%m-%d")
 
     weights = fetch_csi_closeweight(code)
-    sw_rows = fetch_sw_classify()
-    omd.save_sw_history(sw_rows, root=root)
+    sw_rows = omd.load_sw_history(root=root)
+    if not sw_rows:
+        try:
+            sw_rows = omd.fetch_sw_industry_history(root=root)
+        except Exception:
+            sw_rows = fetch_sw_classify()
+            omd.save_sw_history(sw_rows, root=root)
     snapshot = build_weight_snapshot(code, weights, sw_rows, datetime.now().strftime("%Y-%m-%dT%H:%M:%S"))
     save_weight_snapshot(code, snapshot, root=root)
 
@@ -316,24 +372,37 @@ def sync_benchmark_sector_inputs(index_code: str, *, end_date: str | None = None
     cache = load_benchmark_closes(code, root)
     closes_by_code: dict[str, dict[str, float]] = cache.get("closes") or {}
     members = [c["code"] for c in snapshot["constituents"]]
+
+    lake_hits = 0
+    if prefer_lake:
+        lake_closes = _load_lake_closes(members, earliest, end)
+        for member_code, series in lake_closes.items():
+            if series:
+                existing = closes_by_code.get(member_code, {})
+                existing.update(series)
+                closes_by_code[member_code] = existing
+                lake_hits += 1
+
     failed: list[str] = []
+    http_fetches = 0
     for index, member_code in enumerate(members):
         existing = closes_by_code.get(member_code, {})
         if existing:
             start = (datetime.strptime(max(existing), "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
         else:
             start = earliest
-        if start <= end:
+        if start <= end and (not prefer_lake or not existing or _days_between(start, end) > 4):
             if _days_between(start, end) > MAX_SYNC_SPAN_DAYS:
                 raise ValueError("BENCHMARK_SYNC_SPAN_TOO_LONG")
             try:
                 existing.update(fetch_tencent_closes(member_code, start, end))
+                http_fetches += 1
             except RuntimeError:
                 failed.append(member_code)
+            if sleep_seconds and index + 1 < len(members):
+                time.sleep(sleep_seconds)
         if existing:
             closes_by_code[member_code] = existing
-        if sleep_seconds and index + 1 < len(members):
-            time.sleep(sleep_seconds)
 
     cache.update({"index_code": code, "synced_through": end, "closes": closes_by_code, "failed_codes": sorted(failed)})
     save_benchmark_closes(code, cache, root=root)
@@ -343,6 +412,8 @@ def sync_benchmark_sector_inputs(index_code: str, *, end_date: str | None = None
         "snapshot_dates": snapshot_dates,
         "constituents": len(members),
         "with_closes": sum(1 for m in members if closes_by_code.get(m)),
+        "lake_hits": lake_hits,
+        "http_fetches": http_fetches,
         "synced_through": end,
         "failed_codes": sorted(failed),
     }

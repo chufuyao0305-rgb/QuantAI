@@ -432,3 +432,34 @@ def pit_lake_sync_market(req: Request, body: MarketLakeSyncRequest):
         return reply(req, res)
     return authenticated(req, 'pit_lake_sync_market', task_handler=run, permission='pit.manage')
 
+
+class BenchmarkSyncRequest(BaseModel, extra="forbid"):
+    index_code: Literal["000300", "000905", "000016", "000852"] = "000300"
+    end_date: date | None = None
+    prefer_lake: bool = True
+
+
+@router.post('/api/v1/benchmarks/sync')
+def sync_benchmark_inputs(req: Request, body: BenchmarkSyncRequest):
+    from datetime import timedelta
+    import official_constituents as oc
+    import official_market_data as omd
+
+    def run(db, space, user):
+        end_d = body.end_date or date.today()
+        start_d = end_d - timedelta(days=90)
+        try:
+            daily = omd.get_benchmark_daily(body.index_code, start_d.isoformat(), end_d.isoformat(), allow_fetch=True)
+        except Exception:
+            daily = []
+        res = oc.sync_benchmark_sector_inputs(
+            body.index_code,
+            end_date=end_d.isoformat(),
+            sleep_seconds=0.05,
+            prefer_lake=body.prefer_lake,
+        )
+        res["benchmark_daily_rows"] = len(daily)
+        audit(db, req, 'benchmark_sync', user, space)
+        return reply(req, res)
+    return authenticated(req, 'benchmark_sync', task_handler=run, permission='pit.manage')
+
