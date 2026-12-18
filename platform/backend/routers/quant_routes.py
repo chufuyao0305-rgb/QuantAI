@@ -12,6 +12,69 @@ def list_strategies(req: Request):
         return reply(req, dict(items=strategies.read(db, space)))
     return authenticated(req, 'strategy_read', task_handler=lookup, permission='strategies.read')
 
+@router.get('/api/v1/strategy-deployments')
+def list_strategy_deployments(req: Request):
+    import strategy_deployments
+    def lookup(db, space, user):
+        return reply(req, dict(items=strategy_deployments.list_deployments(db, space, user)))
+    return authenticated(req, 'strategy_deployment_list', task_handler=lookup, permission='strategies.read')
+
+@router.post('/api/v1/strategy-deployments')
+def create_strategy_deployment(req: Request, body: dict):
+    import strategy_deployments
+    try:
+        parsed = strategy_deployments.DeploymentCreate(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_DEPLOYMENT')
+    def save(db, space, user):
+        try:
+            row = strategy_deployments.create_deployment(db, space, user, parsed)
+        except ValueError as error:
+            code = str(error)
+            return reply(req, status=404 if 'MISSING' in code else 409, code=code)
+        audit(db, req, 'strategy_deployment_created', user, space)
+        return reply(req, row, 201)
+    return authenticated(req, 'strategy_deployment_create', task_handler=save, permission='strategies.manage')
+
+@router.patch('/api/v1/strategy-deployments/{deployment_id}/status')
+def update_strategy_deployment_status(req: Request, deployment_id: UUID, body: dict):
+    import strategy_deployments
+    try:
+        parsed = strategy_deployments.DeploymentStatusUpdate(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_DEPLOYMENT_STATUS')
+    def save(db, space, user):
+        try:
+            row = strategy_deployments.set_status(db, space, user, deployment_id, parsed.status)
+        except ValueError as error:
+            return reply(req, status=404, code=str(error))
+        audit(db, req, 'strategy_deployment_status', user, space)
+        return reply(req, row)
+    return authenticated(req, 'strategy_deployment_status', task_handler=save, permission='strategies.manage')
+
+@router.post('/api/v1/strategy-deployments/{deployment_id}/run')
+def run_strategy_deployment(req: Request, deployment_id: UUID, idempotency_key: UUID = Header()):
+    import strategy_deployments
+    def execute(db, space, user):
+        try:
+            row = strategy_deployments.run_deployment(db, space, user, deployment_id, idempotency_key)
+        except ValueError as error:
+            code = str(error)
+            return reply(req, status=404 if 'MISSING' in code else 409, code=code)
+        audit(db, req, 'strategy_deployment_run', user, space)
+        return reply(req, row)
+    return authenticated(req, 'strategy_deployment_run', task_handler=execute, permission='strategies.manage')
+
+@router.get('/api/v1/strategy-deployments/{deployment_id}/runs')
+def list_strategy_deployment_runs(req: Request, deployment_id: UUID):
+    import strategy_deployments
+    def lookup(db, space, user):
+        try:
+            return reply(req, dict(items=strategy_deployments.list_runs(db, space, user, deployment_id)))
+        except ValueError as error:
+            return reply(req, status=404, code=str(error))
+    return authenticated(req, 'strategy_deployment_runs', task_handler=lookup, permission='strategies.read')
+
 @router.post('/api/v1/strategies')
 def create_strategy(req: Request, body: strategies.Strategy):
     import strategies

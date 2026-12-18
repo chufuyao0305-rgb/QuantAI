@@ -2,43 +2,18 @@ import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 import { useState, useEffect } from 'react'
 import { FormalPage, Guard } from '../../components'
-import { Button, Alert, Select, Space, Spin, Table, Tag, Popconfirm } from 'antd'
+import { Button, Alert, Select, Space, Spin } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { KpiRow, KpiCard, Panel } from '../../kit'
 import { Link } from 'react-router-dom'
 import { term } from '../shared'
+import { TaskRow, TasksTable } from './task-table'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
   const { t: tf } = useTranslation('formal')
   const { t, i18n: instance } = useTranslation()
   return { tn, tf, t, instance }
-}
-
-function statusColor(status: string): string | undefined {
-  if (status === 'succeeded' || status === 'complete' || status === 'filled' || status === 'enabled') return 'success'
-  if (['failed', 'cancelled', 'error', 'blocked'].includes(status)) return 'error'
-  if (['queued', 'running', 'cancel_requested', 'retry_wait', 'partial', 'open'].includes(status)) return 'processing'
-  return undefined
-}
-
-/* ------------------------------------------------------------------ */
-/* 任务中心                                                            */
-/* ------------------------------------------------------------------ */
-type TaskRow = {
-  source_id: string | null
-  last_event_id: number
-  can_cancel: boolean
-  can_retry: boolean
-  batch_id: string | null
-  batch_counts: { total: number; succeeded: number; failed: number; cancelled: number } | null
-  task_id: string
-  days: number
-  status: string
-  created_at: string
-  attempt: number
-  result: { logins: number; accounts: number } | null
-  error_code: string | null
 }
 
 export function TasksPage() {
@@ -309,86 +284,13 @@ export function TasksPage() {
             </div>
           )}
           {items && (
-            <Table<TaskRow>
-              className="qa-table"
-              rowKey="task_id"
-              size="small"
-              pagination={{ pageSize: 20, hideOnSinglePage: true }}
-              dataSource={rows}
-              locale={{ emptyText: t('noTasks') }}
-              columns={[
-                {
-                  title: t('taskFilterType'),
-                  width: 210,
-                  render: (_v, item) => (
-                    <div>
-                      <strong>{item.source_id ? term(t, item.source_id) : t('days', { days: item.days })}</strong>
-                      {item.batch_counts && (
-                        <div className="qa-dim formal-note" style={{ margin: 0 }}>
-                          {t('totals', { ...item.batch_counts })}
-                        </div>
-                      )}
-                    </div>
-                  ),
-                },
-                {
-                  title: tf('ui.status'),
-                  dataIndex: 'status',
-                  width: 130,
-                  render: (v: string) => <Tag color={statusColor(v)}>{term(t, v)}</Tag>,
-                },
-                {
-                  title: tf('ui.createdAt'),
-                  dataIndex: 'created_at',
-                  width: 190,
-                  render: (v: string) => new Date(v).toLocaleString(instance.language),
-                },
-                {
-                  title: tf('ui.attemptLabel'),
-                  dataIndex: 'attempt',
-                  width: 110,
-                  render: (v: number) => t('attempt', { n: v }),
-                },
-                {
-                  title: t('summary'),
-                  width: 180,
-                  render: (_v, item) =>
-                    !item.source_id && item.result ? t('numbers', { ...item.result }) : '—',
-                },
-                {
-                  title: tf('ui.status'),
-                  dataIndex: 'error_code',
-                  width: 170,
-                  render: (v: string | null) =>
-                    v ? <Tag color="error">{term(t, v)}</Tag> : <span className="qa-dim">—</span>,
-                },
-                {
-                  title: tf('ui.actions'),
-                  width: 230,
-                  render: (_v, item) => (
-                    <Space size={8} wrap>
-                      <Link to={'/tasks/' + item.task_id} className="qa-link">
-                        {t('taskDetails')}
-                      </Link>
-                      {item.can_retry && (
-                        <Popconfirm title={t('retryAsk')} onConfirm={() => retry(item)}>
-                          <a className="qa-link">{t('retryTask')}</a>
-                        </Popconfirm>
-                      )}
-                      {item.can_cancel && (
-                        <Popconfirm
-                          title={t('confirmText')}
-                          okText={t('confirm')}
-                          cancelText={t('keep')}
-                          onConfirm={() => cancel(item)}
-                        >
-                          <a className="qa-link">{t('cancelTask')}</a>
-                        </Popconfirm>
-                      )}
-                    </Space>
-                  ),
-                },
-              ]}
+            <TasksTable
+              items={rows}
+              language={instance.language}
+              t={t}
+              tf={tf}
+              onRetry={retry}
+              onCancel={cancel}
             />
           )}
           <div className="formal-pager">

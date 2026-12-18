@@ -37,10 +37,15 @@ def analyze(history):
             # length = hit max_tokens; still usable when content is present.
             if choice['finish_reason'] not in ('stop', 'length') or not isinstance(content, str) or not content.strip():
                 raise ValueError
+            import ai_hallucination_guard
+            verification = ai_hallucination_guard.verify_market_report(
+                content, history['items'], history.get('provider_symbol'),
+            )
             return dict(kind='deepseek_market_report', schema_version=1, provider='DeepSeek',
                         model=payload['model'], usage=payload['usage'], analysis=content,
                         truncated=choice['finish_reason'] == 'length',
-                        as_of=history['items'][-1]['trade_date'], evidence=history)
+                        as_of=history['items'][-1]['trade_date'], evidence=history,
+                        verification=verification, risks=verification['risks'])
     except httpx.HTTPStatusError as exc:
         code = {401: 'DEEPSEEK_KEY_REJECTED', 402: 'DEEPSEEK_BALANCE_REQUIRED',
                 429: 'DEEPSEEK_RATE_LIMITED'}.get(exc.response.status_code, 'DEEPSEEK_FAILED')

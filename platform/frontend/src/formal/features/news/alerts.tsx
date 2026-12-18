@@ -22,132 +22,23 @@ function statusColor(status: string): string | undefined {
   return undefined
 }
 
-/* ------------------------------------------------------------------ */
-/* 合成资讯、预警与站内通知                                             */
-/* ------------------------------------------------------------------ */
-type NewsArticle = {
-  id: string
-  sha256: string
-  content: {
-    title: Record<string, string>
-    summary: Record<string, string>
-    body: Record<string, string> | null
-    instruments: string[]
-    origin?: string
-  }
-  annotation: {
-    algorithm: string
-    label: string
-    matched_terms: string[]
-    coverage: { matched_occurrences: number; token_count: number }
-  }
-  sources: {
-    id: string
-    source_id: string
-    canonical_uri: string
-    published_at: string
-    available_at: string
-    retrieved_at: string
-  }[]
-  as_of: string
-}
-
-type AlertVersion = {
-  id: string
-  ordinal: number
-  config: {
-    kind: string
-    instrument: string | null
-    comparator: string
-    threshold: string
-    label: string | null
-    lookback_days: number | null
-  }
-}
-
-type AlertRule = {
-  id: string
-  name: string
-  account_id: string
-  enabled: boolean
-  muted_until: string | null
-  control_revision: number
-  versions: AlertVersion[]
-}
-
-type AlertObservation = {
-  kind: string
-  instrument: string | null
-  value: string
-  threshold: string
-  comparator: string
-  source: { account_id: string; as_of: string; items?: { id: string; sha256: string }[] }
-}
-
-type AlertDetail = {
-  id: string
-  sha256: string
-  payload: {
-    rule_version: { id: string; name: string }
-    observation: AlertObservation
-    observed_at: string
-    evaluated_at: string
-  }
-  acknowledged_at: string | null
-  delivery: {
-    id: string
-    task_id: string
-    status: string
-    error_code: string | null
-    generation: number
-    can_retry: boolean
-  } | null
-}
-
-type AlertEvaluation = {
-  task_id: string
-  status: string
-  error_code: string | null
-  as_of: string
-  result: {
-    outcomes: { rule_version_id: string; decision: string; observation: AlertObservation; alert_id: string | null }[]
-  } | null
-}
-
-type InboxNotice = {
-  id: string
-  read_at: string | null
-  created_at: string
-  payload: {
-    alert_id: string
-    rule_name: string
-    metric: string
-    value: string
-    threshold: string
-    comparator: string
-    observed_at: string
-  }
-}
-
-type AlertEntry = { id: string; integrity_valid: boolean; alert: AlertDetail | null }
-
-type EvaluationEntry = { task_id: string; status: string; integrity_valid: boolean }
-
-type InboxEntry = { id: string; integrity_valid: boolean; notification: InboxNotice | null }
-
-const NEWS_INSTRUMENTS = ['SYNTH_0', 'SYNTH_1', 'SYNTH_2', 'SYNTH_3']
-
-const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
-
-const NEWS_SOURCES = ['fixture', 'cninfo', 'eastmoney', 'cls', 'wallstreetcn']
-
-const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
-
-const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'
-
-const newsLabelKey = (n: NewsArticle) => (isPublicNews(n) ? 'm4c_cnlabel_' : 'm4c_label_') + n.annotation.label
-
-const shanghaiNow = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19)
+import {
+  AlertDetail,
+  AlertEntry,
+  AlertEvaluation,
+  AlertObservation,
+  AlertRule,
+  EvaluationEntry,
+  InboxEntry,
+  isPublicNews,
+  NEWS_INSTRUMENTS,
+  NEWS_LABELS,
+  NEWS_SOURCES,
+  NewsArticle,
+  newsLabelKey,
+  PER_STOCK_SOURCES,
+  shanghaiNow,
+} from './alerts-types'
 
 export function NewsAlertsPage() {
   const { api, onExpired } = useFormal()

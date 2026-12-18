@@ -1,0 +1,116 @@
+export type NewsArticle = {
+  id: string
+  sha256: string
+  content: {
+    title: Record<string, string>
+    summary: Record<string, string>
+    body: Record<string, string> | null
+    instruments: string[]
+    origin?: string
+  }
+  annotation: {
+    algorithm: string
+    label: string
+    matched_terms: string[]
+    coverage: { matched_occurrences: number; token_count: number }
+  }
+  sources: {
+    id: string
+    source_id: string
+    canonical_uri: string
+    published_at: string
+    available_at: string
+    retrieved_at: string
+  }[]
+  as_of: string
+}
+
+export type AlertVersion = {
+  id: string
+  ordinal: number
+  config: {
+    kind: string
+    instrument: string | null
+    comparator: string
+    threshold: string
+    label: string | null
+    lookback_days: number | null
+  }
+}
+
+export type AlertRule = {
+  id: string
+  name: string
+  account_id: string
+  enabled: boolean
+  muted_until: string | null
+  control_revision: number
+  versions: AlertVersion[]
+}
+
+export type AlertObservation = {
+  kind: string
+  instrument: string | null
+  value: string
+  threshold: string
+  comparator: string
+  source: { account_id: string; as_of: string; items?: { id: string; sha256: string }[] }
+}
+
+export type AlertDetail = {
+  id: string
+  sha256: string
+  payload: {
+    rule_version: { id: string; name: string }
+    observation: AlertObservation
+    observed_at: string
+    evaluated_at: string
+  }
+  acknowledged_at: string | null
+  delivery: {
+    id: string
+    task_id: string
+    status: string
+    error_code: string | null
+    generation: number
+    can_retry: boolean
+  } | null
+}
+
+export type AlertEvaluation = {
+  task_id: string
+  status: string
+  error_code: string | null
+  as_of: string
+  result: {
+    outcomes: { rule_version_id: string; decision: string; observation: AlertObservation; alert_id: string | null }[]
+  } | null
+}
+
+export type InboxNotice = {
+  id: string
+  read_at: string | null
+  created_at: string
+  payload: {
+    alert_id: string
+    rule_name: string
+    metric: string
+    value: string
+    threshold: string
+    comparator: string
+    observed_at: string
+  }
+}
+
+export type AlertEntry = { id: string; integrity_valid: boolean; alert: AlertDetail | null }
+export type EvaluationEntry = { task_id: string; status: string; integrity_valid: boolean }
+export type InboxEntry = { id: string; integrity_valid: boolean; notification: InboxNotice | null }
+
+export const NEWS_INSTRUMENTS = ['SYNTH_0', 'SYNTH_1', 'SYNTH_2', 'SYNTH_3']
+export const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
+export const NEWS_SOURCES = ['fixture', 'cninfo', 'eastmoney', 'cls', 'wallstreetcn']
+export const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
+
+export const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'
+export const newsLabelKey = (n: NewsArticle) => (isPublicNews(n) ? 'm4c_cnlabel_' : 'm4c_label_') + n.annotation.label
+export const shanghaiNow = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19)
