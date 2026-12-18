@@ -33,6 +33,61 @@ export function StrategiesListPage() {
   const [source, setSource] = useState(search.get('source') ?? '')
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
+  const [aiPrompt, setAiPrompt] = useState('')
+  const [aiName, setAiName] = useState('')
+  const [aiDraft, setAiDraft] = useState<{
+    name: string
+    kind: string
+    params: Record<string, unknown>
+    rationale: string[]
+    warnings: string[]
+    validation: { valid: boolean; safe_no_exec: boolean }
+  } | null>(null)
+  const [aiBusy, setAiBusy] = useState(false)
+  const [aiError, setAiError] = useState('')
+
+  async function generateAiDraft() {
+    setAiBusy(true)
+    setAiError('')
+    try {
+      const res = await api('strategies/ai-draft', {
+        prompt: aiPrompt.trim(),
+        ...(aiName.trim() ? { name: aiName.trim() } : {}),
+        mode: 'offline',
+      })
+      setAiDraft(res as typeof aiDraft)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setAiError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setAiBusy(false)
+    }
+  }
+
+  async function confirmAiDraft() {
+    if (!aiDraft) return
+    setAiBusy(true)
+    setAiError('')
+    try {
+      const saved = (await api('strategies', {
+        name: aiDraft.name,
+        kind: aiDraft.kind,
+        params: aiDraft.params,
+      })) as { id: string }
+      setAiDraft(null)
+      setAiPrompt('')
+      setAiName('')
+      reload()
+      if (saved?.id && can('backtests.submit')) {
+        navigate('/backtests/new?strategy=' + saved.id + '&engine=pit')
+      }
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setAiError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setAiBusy(false)
+    }
+  }
 
   async function create() {
     setBusy(true)
@@ -106,7 +161,9 @@ export function StrategiesListPage() {
                   render: (_v, row) =>
                     row.kind === 'valuation_value'
                       ? `${row.params.field} · top ${row.params.top_n} · hold ${row.params.hold_days}`
-                      : String(row.params.window ?? '—'),
+                      : row.kind === 'dsl_rules'
+                        ? `DSL · rank ${row.params.rank_by} · top ${row.params.top_n} · hold ${row.params.hold_days}`
+                        : String(row.params.window ?? '—'),
                 },
                 {
                   title: t('strategySource'),
@@ -135,7 +192,7 @@ export function StrategiesListPage() {
                             navigate(
                               '/backtests/new?strategy=' +
                                 row.id +
-                                (row.kind === 'valuation_value' ? '&engine=pit' : ''),
+                                (row.kind === 'valuation_value' || row.kind === 'dsl_rules' ? '&engine=pit' : ''),
                             )
                           }
                         >
@@ -236,6 +293,54 @@ export function StrategiesListPage() {
               <p className="qa-dim formal-note">{t('strategyValuationNote')}</p>
             )}
             {actionError && <Alert type="error" showIcon message={term(t, actionError)} />}
+          </Panel>
+        )}
+        {can('strategies.manage') && (
+          <Panel title="AI 策略草稿（声明式 DSL · 人工确认落库）" testId="strategy-ai-draft-panel">
+            <div className="formal-toolbar">
+              <Input
+                placeholder="输入策略需求，如：低估值 PE<25 且动量上涨，选前3只，持有5天，止损8%"
+                aria-label="AI Strategy Prompt"
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                style={{ width: 420 }}
+              />
+              <Input
+                placeholder="草稿名称（可选）"
+                aria-label="AI Draft Name"
+                value={aiName}
+                onChange={(e) => setAiName(e.target.value)}
+                style={{ width: 180 }}
+              />
+              <Button type="primary" disabled={aiBusy || aiPrompt.trim().length < 2} onClick={() => void generateAiDraft()}>
+                生成 DSL 草稿
+              </Button>
+            </div>
+            {aiError && <Alert type="error" showIcon message={term(t, aiError)} />}
+            {aiDraft && (
+              <div style={{ marginTop: 12 }}>
+                <Alert
+                  type="info"
+                  showIcon
+                  message={`已通过静态安全校验（无 eval/exec）：${aiDraft.name}，请审阅参数后手动确认保存`}
+                />
+                {aiDraft.rationale.length > 0 && (
+                  <p className="qa-dim formal-note">{aiDraft.rationale.join(' ')}</p>
+                )}
+                {aiDraft.warnings.length > 0 && (
+                  <Alert type="warning" showIcon message={aiDraft.warnings.join(' ')} style={{ marginBottom: 8 }} />
+                )}
+                <pre className="formal-pre">{JSON.stringify(aiDraft.params, null, 2)}</pre>
+                <Space>
+                  <Button type="primary" disabled={aiBusy} onClick={() => void confirmAiDraft()}>
+                    确认保存策略并去回测
+                  </Button>
+                  <Button disabled={aiBusy} onClick={() => setAiDraft(null)}>
+                    取消草稿
+                  </Button>
+                </Space>
+              </div>
+            )}
           </Panel>
         )}
       </Guard>

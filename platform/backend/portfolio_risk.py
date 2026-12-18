@@ -2,6 +2,7 @@
 from collections import defaultdict
 import math
 
+import official_constituents as oc
 import official_market_data as omd
 import paper
 import pit_backtest
@@ -348,6 +349,75 @@ def _portfolio_daily_returns(prices: dict[str, dict[str, float]], weights: dict[
     return daily, cum_by_sym, valid_dates
 
 
+BRINSON_MIN_COVERAGE = 0.9  # share of index weight whose constituent closes must be synced
+
+
+def _brinson_for(exposure: dict, weights: dict, cum_by_sym: dict, agg: dict) -> dict:
+    """Brinson-Fachler on SW L1 sectors. The portfolio side is normalized over its invested part,
+    the same convention as the excess-return comparison."""
+    port_w: dict[str, float] = {}
+    port_r: dict[str, float] = {}
+    names: dict[str, str] = {}
+    invested = sum(weights.get(s, 0.0) for item in exposure["items"] for s in item["symbols"])
+    for item in exposure["items"]:
+        sec = item["l1_code"]
+        names[sec] = item["l1_name"]
+        sw = sum(weights.get(s, 0.0) for s in item["symbols"])
+        port_w[sec] = sw / invested if invested > 1e-12 else 0.0
+        port_r[sec] = (
+            sum(weights.get(s, 0.0) * cum_by_sym.get(s, 0.0) for s in item["symbols"]) / sw
+            if sw > 1e-12 else 0.0
+        )
+    bench_w = {sec: v["weight"] for sec, v in agg["sectors"].items()}
+    bench_r = {sec: v["return"] for sec, v in agg["sectors"].items()}
+    for sec, v in agg["sectors"].items():
+        names.setdefault(sec, v["l1_name"])
+    # Sector missing on one side: zero allocation (benchmark side) or zero selection (portfolio side).
+    for sec in set(port_w) | set(bench_w):
+        if sec not in bench_r:
+            bench_r[sec] = agg["benchmark_return"]
+        if sec not in port_r:
+            port_r[sec] = bench_r[sec]
+    return pa.brinson_attribution(port_w, port_r, bench_w, bench_r, names=names)
+
+
+def _brinson_block(exposure: dict, weights: dict, cum_by_sym: dict, code: str, valid_dates: list[str],
+                   comparison: dict) -> tuple[dict | None, str, dict | None]:
+    """Return (brinson, status, benchmark_sector_meta). Fails closed with a status code instead of guessing."""
+    doc = oc.load_benchmark_constituents(code)
+    if doc is None:
+        return None, "BENCHMARK_SECTOR_DATA_NOT_SYNCED", None
+    if len(valid_dates) < 2:
+        return None, "PORTFOLIO_HISTORY_TOO_SHORT", None
+    first, last = valid_dates[0], valid_dates[-1]
+    window = doc.get("window") or {}
+    if str(window.get("start", "")) > first or str(window.get("end", "")) < last:
+        return None, "BENCHMARK_SECTOR_WINDOW_NOT_COVERED", None
+    # CSI publishes only the latest weight snapshot. Applying it to an earlier window gave a ~3.5pp error
+    # in validation (Sep-Nov 2026 vs the 2026-11-30 snapshot), so earlier windows fail closed.
+    if first < str(doc.get("weight_date", "")):
+        return None, "BENCHMARK_WEIGHTS_NOT_EFFECTIVE", None
+    if exposure["status"] != "OK":
+        return None, "PORTFOLIO_INDUSTRY_NOT_AVAILABLE", None
+    agg = pa.benchmark_sector_returns(doc["constituents"], doc["closes"], first, last)
+    if agg["status"] != "OK" or agg["covered_weight_ratio"] < BRINSON_MIN_COVERAGE:
+        return None, "BENCHMARK_SECTOR_COVERAGE_LOW", None
+    brinson = _brinson_for(exposure, weights, cum_by_sym, agg)
+    cum_index = comparison["benchmark_cumulative_return"]
+    meta = dict(
+        weight_date=doc["weight_date"],
+        synced_at=doc.get("synced_at"),
+        window=window,
+        covered_weight_ratio=agg["covered_weight_ratio"],
+        excluded_codes=agg["excluded_codes"],
+        benchmark_return_constituents=round(agg["benchmark_return"], 6),
+        # Self-check: constituent-weighted return vs the official CSI index return over the same window.
+        constituent_index_gap=round(agg["benchmark_return"] - cum_index, 6) if cum_index is not None else None,
+        sector_count=len(agg["sectors"]),
+    )
+    return brinson, "OK", meta
+
+
 def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "000300", allow_fetch: bool = False) -> dict:
     """Compute benchmark active metrics, PIT SW industry exposure, and Brinson attribution."""
     code = str(benchmark_code).strip().upper()
@@ -374,12 +444,8 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
             bench_daily[bench_rows[i]["date"]] = curr_c / prev_c - 1.0
 
     comparison = pa.benchmark_comparison(port_daily, bench_daily)
-    # Brinson needs benchmark sector weights (CSI constituents mapped to SW) and benchmark sector returns
-    # (constituent prices). Neither is synced yet, so no attribution numbers are returned: a flat
-    # placeholder would look like real excess-return attribution.
-    brinson = None
-    benchmark_sector_mode = "NOT_AVAILABLE"
-    brinson_status = "BENCHMARK_SECTOR_DATA_NOT_SYNCED"
+    brinson, brinson_status, benchmark_sector = _brinson_block(exposure, weights, cum_by_sym, code, valid_dates, comparison)
+    benchmark_sector_mode = "CSI_CONSTITUENT_SW_L1" if brinson is not None else "NOT_AVAILABLE"
 
     return dict(
         portfolio_id=info["id"],
@@ -396,4 +462,5 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
         benchmark_comparison=comparison,
         brinson=brinson,
         brinson_status=brinson_status,
+        benchmark_sector=benchmark_sector,
     )

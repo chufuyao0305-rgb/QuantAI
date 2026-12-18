@@ -1,9 +1,10 @@
 import { useTranslation } from 'react-i18next'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, Link, useNavigate } from 'react-router-dom'
+import { useFormal } from '../../context'
 import { useLoad, Loadable, KpiRow, KpiCard, Panel } from '../../kit'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { FormalPage, Guard } from '../../components'
-import { Button, Alert, Table } from 'antd'
+import { Button, Alert, Table, Space } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { BackLink, short, term } from '../shared'
 
@@ -50,10 +51,54 @@ type BacktestDetail = {
 
 export function BacktestDetailPage() {
   const { backtestId = '' } = useParams()
+  const { api, onExpired, can } = useFormal()
+  const navigate = useNavigate()
   const { tn, tf, t } = useLabels()
   const detail = useLoad<BacktestDetail>(backtestId ? 'backtests/' + backtestId : null)
   const view = detail.data?.result
   const m = view?.metrics
+  const [diagBusy, setDiagBusy] = useState(false)
+  const [diagError, setDiagError] = useState('')
+  const [diag, setDiag] = useState<{
+    diagnosis: { code: string; severity: string; summary: string; evidence: string }[]
+    suggested_draft: { name: string; kind: string; params: Record<string, unknown> }
+  } | null>(null)
+
+  async function runDiagnose() {
+    if (!backtestId) return
+    setDiagBusy(true)
+    setDiagError('')
+    try {
+      const res = await api(`backtests/${backtestId}/ai-diagnose`, { mode: 'offline' })
+      setDiag(res as typeof diag)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setDiagError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setDiagBusy(false)
+    }
+  }
+
+  async function confirmOptimizedDraft() {
+    if (!diag) return
+    setDiagBusy(true)
+    setDiagError('')
+    try {
+      const saved = (await api('strategies', {
+        name: diag.suggested_draft.name,
+        kind: diag.suggested_draft.kind,
+        params: diag.suggested_draft.params,
+      })) as { id: string }
+      if (saved?.id) {
+        navigate('/backtests/new?strategy=' + saved.id + '&engine=pit')
+      }
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setDiagError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setDiagBusy(false)
+    }
+  }
 
   useEffect(() => {
     if (!detail.data || !['queued', 'running', 'cancel_requested'].includes(detail.data.status)) return
@@ -71,6 +116,39 @@ export function BacktestDetailPage() {
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
+  function exportMarkdown() {
+    if (!view || !detail.data) return
+    const lines = [
+      `# Backtest Report (${detail.data.run_id})`,
+      '',
+      `- **Status**: ${detail.data.status}`,
+      `- **Mode**: ${view.mode ?? 'baseline'}`,
+      `- **Result SHA-256**: \`${detail.data.result_sha256 ?? 'N/A'}\``,
+      `- **Return Rate**: ${m?.return_rate ?? 'N/A'}`,
+      `- **Final Equity**: ${m?.final_equity ?? 'N/A'}`,
+      `- **Final Cash**: ${m?.final_cash ?? 'N/A'}`,
+      `- **Orders**: ${m?.orders ?? 0} | **Sessions**: ${m?.sessions ?? 0}`,
+      '',
+      '## Strategy',
+      '```json',
+      JSON.stringify(view.strategy ?? {}, null, 2),
+      '```',
+      '',
+      '## Orders',
+      '| Date | Instrument | Side | Price | Shares | Fee |',
+      '| --- | --- | --- | ---: | ---: | ---: |',
+      ...(view.orders ?? []).slice(0, 100).map(
+        (o) => `| ${o.date} | ${o.instrument_id} | ${o.side} | ${o.price} | ${o.shares} | ${o.fee} |`,
+      ),
+    ]
+    const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `backtest-${detail.data.run_id.slice(0, 8)}.md`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
   return (
     <FormalPage
       title={`${tn('nav.backtests')} · ${tf('title.backtestDetail')}`}
@@ -83,8 +161,18 @@ export function BacktestDetailPage() {
             {t('reload')}
           </Button>
           {view && (
-            <Button size="small" onClick={exportJson}>
-              {t('backtestExport')}
+            <>
+              <Button size="small" onClick={exportJson}>
+                {t('backtestExport')}
+              </Button>
+              <Button size="small" onClick={exportMarkdown}>
+                Export Markdown
+              </Button>
+            </>
+          )}
+          {view && detail.data?.status === 'succeeded' && (
+            <Button size="small" type="primary" disabled={diagBusy} onClick={() => void runDiagnose()}>
+              AI 诊断与优化建议
             </Button>
           )}
         </>
@@ -183,6 +271,35 @@ export function BacktestDetailPage() {
                     )}
                     <pre className="formal-pre">{JSON.stringify({ result_sha256: detail.data?.result_sha256, reproducible: detail.data?.reproducible, reason: detail.data?.reason, strategy: view.strategy }, null, 2)}</pre>
                   </Panel>
+                  {(diagError || diag) && (
+                    <Panel title="AI 回测诊断与优化策略草稿（人工确认落库）" testId="backtest-ai-diagnose-panel">
+                      {diagError && <Alert type="error" showIcon message={term(t, diagError)} />}
+                      {diag && (
+                        <>
+                          {diag.diagnosis.map((item, idx) => (
+                            <Alert
+                              key={idx}
+                              type={item.severity === 'high' ? 'warning' : 'info'}
+                              showIcon
+                              style={{ marginBottom: 8 }}
+                              message={`${item.summary}（依据：${item.evidence}）`}
+                            />
+                          ))}
+                          <pre className="formal-pre">{JSON.stringify(diag.suggested_draft, null, 2)}</pre>
+                          {can('strategies.manage') && (
+                            <Space>
+                              <Button type="primary" disabled={diagBusy} onClick={() => void confirmOptimizedDraft()}>
+                                确认保存优化策略并重新回测
+                              </Button>
+                              <Button disabled={diagBusy} onClick={() => setDiag(null)}>
+                                放弃建议
+                              </Button>
+                            </Space>
+                          )}
+                        </>
+                      )}
+                    </Panel>
+                  )}
                 </>
               )}
             </>

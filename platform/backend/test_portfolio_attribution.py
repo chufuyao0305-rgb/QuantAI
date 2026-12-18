@@ -74,6 +74,84 @@ def test_brinson_fachler_identity_matches_closed_form():
     assert res["interaction_effect"] == pytest.approx(0.002, abs=1e-6)
 
 
+def test_benchmark_sector_returns_aggregates_and_reports_coverage():
+    constituents = [
+        {"code": "600519", "weight_pct": 60.0, "l1_code": "340000", "l1_name": "食品饮料"},
+        {"code": "000001", "weight_pct": 30.0, "l1_code": "480000", "l1_name": "银行"},
+        {"code": "300750", "weight_pct": 10.0, "l1_code": "630000", "l1_name": "电力设备"},
+    ]
+    closes = {
+        "600519": {"2026-01-02": 100.0, "2026-06-30": 120.0},  # +20%
+        "000001": {"2026-01-02": 10.0, "2026-06-30": 9.0},     # -10%
+        # 300750 has no closes: excluded, weights renormalized over the covered 90%
+    }
+    agg = pa.benchmark_sector_returns(constituents, closes, "2026-01-02", "2026-06-30")
+    assert agg["status"] == "OK"
+    assert agg["excluded_codes"] == ["300750"]
+    assert agg["covered_weight_ratio"] == pytest.approx(0.9)
+    assert agg["sectors"]["340000"]["weight"] == pytest.approx(60.0 / 90.0)
+    assert agg["sectors"]["480000"]["return"] == pytest.approx(-0.10)
+    # (60 * 0.20 + 30 * -0.10) / 90 = 0.10
+    assert agg["benchmark_return"] == pytest.approx(0.10)
+
+
+def test_benchmark_sector_returns_ignores_closes_outside_window_and_reports_no_coverage():
+    constituents = [{"code": "600519", "weight_pct": 100.0, "l1_code": "340000", "l1_name": "食品饮料"}]
+    closes = {"600519": {"2025-12-31": 90.0, "2026-07-01": 200.0}}  # only out-of-window dates
+    agg = pa.benchmark_sector_returns(constituents, closes, "2026-01-02", "2026-06-30")
+    assert agg["status"] == "NO_COVERAGE"
+    assert agg["excluded_codes"] == ["600519"]
+    assert agg["sectors"] == {}
+
+
+def test_brinson_block_fails_closed_until_snapshot_is_effective(monkeypatch, tmp_path):
+    import official_constituents as oc
+    import portfolio_risk as pr
+
+    monkeypatch.setenv("QUANTAI_ARTIFACT_ROOT", str(tmp_path))
+    exposure = {"status": "OK", "items": [
+        {"l1_code": "340000", "l1_name": "食品饮料", "symbols": ["CN:SH:600519"]},
+        {"l1_code": "480000", "l1_name": "银行", "symbols": ["CN:SZ:000001"]},
+    ]}
+    weights = {"CN:SH:600519": 0.5, "CN:SZ:000001": 0.5}
+    cum = {"CN:SH:600519": 0.10, "CN:SZ:000001": 0.05}
+    comparison = {"benchmark_cumulative_return": None}
+
+    # 1) No synced benchmark: explicit status, no numbers.
+    assert pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-18"], comparison)[:2] == (
+        None, "BENCHMARK_SECTOR_DATA_NOT_SYNCED")
+
+    doc = {
+        "index_code": "000300", "weight_date": "2026-11-30",
+        "window": {"start": "2026-01-02", "end": "2026-12-18"}, "synced_at": "2026-12-18T10:00:00",
+        "constituents": [
+            {"code": "600519", "name": "贵州茅台", "weight_pct": 60.0, "l1_code": "340000", "l1_name": "食品饮料"},
+            {"code": "000001", "name": "平安银行", "weight_pct": 40.0, "l1_code": "480000", "l1_name": "银行"},
+        ],
+        "closes": {
+            "600519": {"2026-12-01": 100.0, "2026-12-18": 110.0},   # +10%
+            "000001": {"2026-12-01": 10.0, "2026-12-18": 9.5},      # -5%
+        },
+        "failed_codes": [],
+    }
+    oc.save_benchmark_constituents("000300", doc, root=tmp_path)
+
+    # 2) Window starts before the weight snapshot date: fail closed.
+    brinson, status, meta = pr._brinson_block(exposure, weights, cum, "000300", ["2026-06-01", "2026-12-18"], comparison)
+    assert (brinson, status, meta) == (None, "BENCHMARK_WEIGHTS_NOT_EFFECTIVE", None)
+
+    # 3) Window after the snapshot: Brinson computed from constituent sectors.
+    brinson, status, meta = pr._brinson_block(exposure, weights, cum, "000300", ["2026-12-01", "2026-12-18"], comparison)
+    assert status == "OK"
+    # Benchmark = 0.6*0.10 + 0.4*(-0.05) = 0.04; portfolio = 0.5*0.10 + 0.5*0.05 = 0.075; active = 0.035.
+    assert brinson["benchmark_return"] == pytest.approx(0.04, abs=1e-6)
+    assert brinson["portfolio_return"] == pytest.approx(0.075, abs=1e-6)
+    assert brinson["active_return"] == pytest.approx(0.035, abs=1e-6)
+    parts = brinson["allocation_effect"] + brinson["selection_effect"] + brinson["interaction_effect"]
+    assert parts == pytest.approx(brinson["active_return"], abs=1e-6)
+    assert meta["weight_date"] == "2026-11-30" and meta["covered_weight_ratio"] == pytest.approx(1.0)
+
+
 def test_benchmark_comparison_metrics():
     bench = {"2025-01-02": 0.01, "2025-01-03": -0.01, "2025-01-06": 0.02, "2025-01-07": 0.00}
     port = {d: r + 0.002 for d, r in bench.items()}

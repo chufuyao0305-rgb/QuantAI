@@ -49,6 +49,37 @@ export function ReportDetailPage() {
   const detail = useLoad<ReportDetail>(reportId ? 'reports/' + reportId : null)
   const report = detail.data?.report
   const mismatch = detail.data && detail.data.id !== reportId
+
+  function exportMarkdown() {
+    if (!report || !detail.data) return
+    const lines = [
+      `# Research Report (${detail.data.id})`,
+      '',
+      `- **Created At**: ${detail.data.created_at}`,
+      `- **As Of**: ${report.inputs.as_of}`,
+      `- **Dataset Version**: \`${report.inputs.dataset_version_id}\``,
+      `- **Model Config**: \`${report.inputs.model_config_version_id}\``,
+      `- **SHA-256**: \`${detail.data.sha256}\``,
+      '',
+      '## Facts',
+      ...(report.facts.length ? report.facts.map((f) => `- \`${f.code}\` (snapshot \`${f.snapshot_id}\`)`) : ['- None']),
+      '',
+      '## Inferences',
+      ...(report.inferences.length ? report.inferences.map((x) => `- ${x}`) : ['- None']),
+      '',
+      '## Risks',
+      ...(report.risks.length ? report.risks.map((x) => `- ${x}`) : ['- None']),
+      '',
+      '## Uncertainties',
+      ...(report.uncertainties.length ? report.uncertainties.map((x) => `- ${x}`) : ['- None']),
+    ]
+    const url = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `report-${detail.data.id.slice(0, 8)}.md`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
   return (
     <FormalPage
       title={`${tn('nav.reports')} · ${tf('title.reportDetail')}`}
@@ -61,9 +92,14 @@ export function ReportDetailPage() {
             {t('reload')}
           </Button>
           {detail.data && (
-            <Button size="small" href={'/api/v1/reports/' + reportId + '/download'}>
-              {t('reportDownload')}
-            </Button>
+            <>
+              <Button size="small" href={'/api/v1/reports/' + reportId + '/download'}>
+                {t('reportDownload')}
+              </Button>
+              <Button size="small" onClick={exportMarkdown}>
+                Export Markdown
+              </Button>
+            </>
           )}
         </>
       }

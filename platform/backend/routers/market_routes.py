@@ -10,6 +10,11 @@ router = APIRouter()
 def list_snapshots(req: Request):
     return access_snapshots(req)
 
+@router.get("/api/v1/data-sources/compliance")
+def data_sources_compliance(req: Request):
+    import data_compliance
+    return authenticated(req, "data_sources_compliance", task_handler=lambda db, space, user: reply(req, data_compliance.catalog()))
+
 @router.get("/api/v1/snapshots/{snapshot_id}")
 def snapshot_detail(req: Request, snapshot_id: UUID):
     return access_snapshots(req, snapshot=snapshot_id)

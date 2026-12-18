@@ -55,6 +55,26 @@ def login(req: Request, body: Login):
 def me(req: Request):
     return authenticated(req, "me")
 
+@router.get("/api/v1/user/preferences")
+def get_user_preferences(req: Request):
+    import user_preferences
+    def lookup(db, space, user):
+        return reply(req, user_preferences.get_prefs(db, user))
+    return authenticated(req, "user_preferences_read", task_handler=lookup)
+
+@router.put("/api/v1/user/preferences")
+def put_user_preferences(req: Request, body: dict):
+    import user_preferences
+    try:
+        parsed = user_preferences.PreferencesPatch(**body)
+    except Exception:
+        return reply(req, status=422, code="INVALID_PREFERENCES")
+    def save(db, space, user):
+        data = user_preferences.save_prefs(db, user, parsed)
+        audit(db, req, "user_preferences_updated", user, space)
+        return reply(req, data)
+    return authenticated(req, "user_preferences_write", task_handler=save)
+
 @router.post("/api/v1/auth/workspace")
 def switch(req: Request, body: Switch):
     return authenticated(req, "switch", body.workspace_id)

@@ -24,6 +24,42 @@ def create_strategy(req: Request, body: strategies.Strategy):
         return reply(req, row, 201 if created else 200)
     return authenticated(req, 'strategy_create', task_handler=save, permission='strategies.manage')
 
+@router.post('/api/v1/strategies/ai-draft')
+def ai_draft_strategy(req: Request, body: dict):
+    import strategy_ai_draft
+    try:
+        parsed = strategy_ai_draft.DraftRequest(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_DRAFT_REQUEST')
+    def draft(db, space, user):
+        try:
+            result = strategy_ai_draft.generate_draft(parsed)
+        except ValueError as error:
+            code = str(error)
+            status = 409 if code == 'DEEPSEEK_DISABLED' else 422
+            return reply(req, status=status, code=code)
+        audit(db, req, 'strategy_ai_draft', user, space)
+        return reply(req, result, 200)
+    return authenticated(req, 'strategy_ai_draft', task_handler=draft, permission='strategies.manage')
+
+@router.post('/api/v1/backtests/{task_id}/ai-diagnose')
+def ai_diagnose_backtest(req: Request, task_id: UUID, body: dict | None = None):
+    import strategy_ai_draft
+    try:
+        parsed = strategy_ai_draft.DiagnoseRequest(**(body or {}))
+    except Exception:
+        return reply(req, status=422, code='INVALID_DIAGNOSE_REQUEST')
+    def run(db, space, user):
+        try:
+            result = strategy_ai_draft.diagnose_backtest(db, space, user, task_id, parsed)
+        except ValueError as error:
+            code = str(error)
+            status = 404 if code == 'BACKTEST_MISSING' else (422 if code == 'AI_DRAFT_INVALID' else 409)
+            return reply(req, status=status, code=code)
+        audit(db, req, 'backtest_ai_diagnose', user, space)
+        return reply(req, result, 200)
+    return authenticated(req, 'backtest_ai_diagnose', task_handler=run, permission='backtests.submit')
+
 @router.post('/api/v1/backtests')
 def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = Header()):
     import backtests

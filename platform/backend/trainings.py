@@ -143,23 +143,26 @@ def result(db, task, engine_result):
                             adapter_sha256=engine_result.get('adapter_sha256'),
                             packages=engine_result.get('packages'), python=engine_result.get('python')))
     windows = []
+    import artifact_store
     for w in engine_result['windows']:
-        artifacts = w['artifacts']
-        model_sha = sha256(artifacts['model_text'].encode('utf-8')).hexdigest()
-        predictions_sha = sha256(json.dumps(artifacts['predictions'], sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        artifacts = dict(w['artifacts'])
+        stored_model, model_sha = artifact_store.maybe_externalize_text(artifacts['model_text'])
+        stored_preds, predictions_sha = artifact_store.maybe_externalize_json(artifacts['predictions'])
+        as_of = max(r_['datetime'] for r_ in artifacts['predictions'])
+        artifacts['model_text'] = stored_model
+        artifacts['predictions'] = stored_preds
         window_lineage = dict(lineage, window_index=w['index'], segments=w['segments'],
                               preprocessing_sha256=sha256(json.dumps(artifacts['preprocessing'], sort_keys=True,
                                                                      separators=(',', ':')).encode()).hexdigest())
         model = db.execute(text("""INSERT INTO models(workspace_id,training_task_id,artifact_sha256,lineage)
             VALUES (:space,:task,:hash,CAST(:lineage AS jsonb)) RETURNING id"""),
             dict(space=space, task=task, hash=model_sha, lineage=json.dumps(window_lineage))).scalar()
-        as_of = max(r_['datetime'] for r_ in artifacts['predictions'])
         prediction = db.execute(text("""INSERT INTO predictions(workspace_id,model_id,artifact_sha256,as_of)
             VALUES (:space,:model,:hash,:as_of) RETURNING id"""),
             dict(space=space, model=model, hash=predictions_sha, as_of=as_of)).scalar()
         windows.append(dict(index=w['index'], model_id=str(model), model_sha256=model_sha,
                             prediction_id=str(prediction), prediction_sha256=predictions_sha, as_of=as_of,
-                            artifacts=w['artifacts'], segments=w['segments'], attempts=w['attempts'],
+                            artifacts=artifacts, segments=w['segments'], attempts=w['attempts'],
                             test_usage='evaluation_after_frozen_prediction_and_backtest; no_parameter_selection',
                             metrics=dict(orders=w['attempts'][0]['orders'],
                                          sessions=w['attempts'][0]['sessions'],
@@ -206,9 +209,8 @@ def list_models(db, space):
         payload = db.scalar(text('SELECT payload FROM task_results WHERE task_id=:id'),
                             dict(id=r.training_task_id))
         artifacts = _window_artifacts(payload, r.lineage)
-        model_text = artifacts.get('model_text')
-        if model_text is None or sha256(model_text.encode('utf-8')).hexdigest() != r.artifact_sha256:
-            raise ValueError('MODEL_INTEGRITY_FAILED')
+        import artifact_store
+        artifact_store.load_text(artifacts.get('model_text'), r.artifact_sha256)
         if r.lineage.get('preprocessing_sha256') and sha256(json.dumps(artifacts.get('preprocessing'), sort_keys=True,
                                                                      separators=(',', ':')).encode()).hexdigest() != r.lineage['preprocessing_sha256']:
             raise ValueError('MODEL_INTEGRITY_FAILED')
@@ -226,9 +228,8 @@ def list_predictions(db, space):
         payload = db.scalar(text('SELECT payload FROM task_results WHERE task_id=:id'),
                             dict(id=r.training_task_id))
         artifacts = _window_artifacts(payload, r.lineage)
-        predictions = artifacts.get('predictions')
-        if predictions is None or sha256(json.dumps(predictions, sort_keys=True, separators=(',', ':')).encode()).hexdigest() != r.artifact_sha256:
-            raise ValueError('PREDICTION_INTEGRITY_FAILED')
+        import artifact_store
+        artifact_store.load_json(artifacts.get('predictions'), r.artifact_sha256)
         items.append(dict(id=str(r.id), model_id=str(r.model_id), training_task_id=str(r.training_task_id),
                           lineage=r.lineage, artifact_sha256=r.artifact_sha256,
                           as_of=r.as_of.isoformat(), created_at=r.created_at.isoformat()))

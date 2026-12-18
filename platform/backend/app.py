@@ -12,6 +12,7 @@ from routers.joint_routes import router as joint_router
 from routers.paper_routes import router as paper_router
 from routers.portfolio_routes import router as portfolio_router
 from routers.alerts_routes import router as alerts_router
+from routers.open_api_routes import router as open_api_router
 
 app = FastAPI()
 
@@ -28,11 +29,16 @@ async def unavailable(req, _):
 async def validate_request(req: Request, call_next):
     req.state.rid = uuid4()
     if req.method not in ("GET", "HEAD", "OPTIONS"):
-        token = req.headers.get("X-CSRF-Token", "")
-        cookie = req.cookies.get(CSRF, "")
-        if (req.headers.get("origin") != origin or not token or
-                not secrets.compare_digest(token.encode(), cookie.encode())):
-            return reply(req, status=403, code="forbidden")
+        is_open_bearer = (
+            req.url.path.startswith("/api/v1/open/")
+            and (req.headers.get("authorization") or "").startswith("Bearer ")
+        )
+        if not is_open_bearer:
+            token = req.headers.get("X-CSRF-Token", "")
+            cookie = req.cookies.get(CSRF, "")
+            if (req.headers.get("origin") != origin or not token or
+                    not secrets.compare_digest(token.encode(), cookie.encode())):
+                return reply(req, status=403, code="forbidden")
     return await call_next(req)
 
 
@@ -47,3 +53,4 @@ app.include_router(joint_router)
 app.include_router(paper_router)
 app.include_router(portfolio_router)
 app.include_router(alerts_router)
+app.include_router(open_api_router)

@@ -144,6 +144,54 @@ def brinson_attribution(
     )
 
 
+def benchmark_sector_returns(constituents: list[dict], closes: dict[str, dict[str, float]], start: str, end: str) -> dict:
+    """Aggregate benchmark constituents into SW L1 sector weights & buy-and-hold sector returns over [start, end].
+
+    constituents: [{code, weight_pct, l1_code, l1_name}]; closes: {code: {date: close}}.
+    Constituents without a close on both ends of the window are excluded and weights are renormalized
+    over the covered set; `covered_weight_ratio` reports how much of the index that leaves.
+    """
+    total_w = sum(float(c["weight_pct"]) for c in constituents)
+    buckets: dict[str, dict] = {}
+    covered_w = 0.0
+    covered_wr = 0.0
+    excluded: list[str] = []
+    for c in constituents:
+        series = closes.get(c["code"]) or {}
+        dates = sorted(d for d in series if start <= d <= end)
+        if len(dates) < 2 or series[dates[0]] <= 0:
+            excluded.append(c["code"])
+            continue
+        w = float(c["weight_pct"])
+        r = series[dates[-1]] / series[dates[0]] - 1.0
+        covered_w += w
+        covered_wr += w * r
+        bucket = buckets.setdefault(c["l1_code"], {"l1_name": c["l1_name"], "weight": 0.0, "wr": 0.0, "n": 0})
+        bucket["weight"] += w
+        bucket["wr"] += w * r
+        bucket["n"] += 1
+    if covered_w <= 1e-12 or total_w <= 1e-12:
+        return dict(status="NO_COVERAGE", covered_weight_ratio=0.0, benchmark_return=None,
+                    sectors={}, excluded_codes=sorted(excluded))
+    sectors = {
+        code: {
+            "l1_code": code,
+            "l1_name": b["l1_name"],
+            "weight": b["weight"] / covered_w,
+            "return": b["wr"] / b["weight"],
+            "constituents": b["n"],
+        }
+        for code, b in buckets.items()
+    }
+    return dict(
+        status="OK",
+        covered_weight_ratio=round(covered_w / total_w, 6),
+        benchmark_return=covered_wr / covered_w,
+        sectors=sectors,
+        excluded_codes=sorted(excluded),
+    )
+
+
 def benchmark_comparison(
     port_daily_returns: dict[str, float],
     bench_daily_returns: dict[str, float],

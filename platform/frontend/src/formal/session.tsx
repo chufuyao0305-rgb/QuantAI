@@ -83,7 +83,29 @@ export function FormalRoot() {
 
   const setPrefs = useCallback((patch: Partial<Prefs>) => {
     setPrefsState((old) => ({ ...old, ...patch }))
-  }, [])
+    if (session) {
+      void api('user/preferences', patch, undefined, 'PUT').catch(() => {
+        /* Fallback to localStorage when offline or unauthenticated. */
+      })
+    }
+  }, [session])
+
+  useEffect(() => {
+    if (!session) return
+    let active = true
+    void api<{ prefs: Partial<Prefs>; synced: boolean }>('user/preferences')
+      .then((res) => {
+        if (active && res?.synced && res.prefs) {
+          setPrefsState((old) => ({ ...old, ...res.prefs }))
+        }
+      })
+      .catch(() => {
+        /* Keep localStorage prefs if server sync is unavailable. */
+      })
+    return () => {
+      active = false
+    }
+  }, [session?.user?.id])
 
   useEffect(() => {
     savePrefs(prefs)
