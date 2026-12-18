@@ -6,7 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Table, Input, Alert } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { term } from '../shared'
+import { fmtCnTime, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -89,7 +89,7 @@ export function QuantDatasetsTablePage() {
                     </Link>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
               ]}
             />
           </Loadable>

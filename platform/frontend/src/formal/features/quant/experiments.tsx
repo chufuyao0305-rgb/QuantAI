@@ -6,7 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Select, Input, Space, Alert, Descriptions, Table, Tag, Popconfirm } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { errorLabel, term, useAutoReload } from '../shared'
+import { errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
 import { TrainingAdvancedConfig, TrainingInsightsBlock, type CustomExprRow, type FeatureImportanceItem, type FeatureSet, type ModelType, type OosMetrics } from './training-advanced'
 
 function useLabels() {
@@ -303,7 +303,7 @@ export function QuantExperimentsPage() {
                     </Link>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.status'),
                   dataIndex: 'status',

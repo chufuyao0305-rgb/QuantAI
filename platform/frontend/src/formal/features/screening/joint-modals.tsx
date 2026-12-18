@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { Alert, Button, Checkbox, Descriptions, Modal, Table } from 'antd'
 import { KpiCard, KpiRow } from '../../kit'
-import { term } from '../shared'
+import { fmtCnTime, term } from '../shared'
 import { useJointLabels } from './joint-controller'
 import { JointMapDetails } from './joint-mapping-panel'
 import type { JointCandidate, JointDetail, JointDraft } from './joint-types'
@@ -138,7 +138,7 @@ export function JointDetailModal({
                     {t('jointChildEvidence')}: <span className="qa-mono qa-small">{row.evidence_sha256}</span> ·{' '}
                     {view.result?.as_of} · <span className="qa-mono qa-small">{row.child_task_id}</span>
                   </p>
-                  <p className="qa-dim formal-note">{row.evidence.available_at}</p>
+                  <p className="qa-dim formal-note">{fmtCnTime(row.evidence.available_at)}</p>
                   {row.assessment && <p>{row.assessment}</p>}
                   <Table
                     className="qa-table"

@@ -6,7 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Table, Alert, Tag, Space, Descriptions } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { errorLabel, short, term, useAutoReload } from '../shared'
+import { errorLabel, fmtCnTime, short, term, useAutoReload } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -151,7 +151,7 @@ export function QuantModelsPage() {
                     </span>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
               ]}
             />
           </Loadable>

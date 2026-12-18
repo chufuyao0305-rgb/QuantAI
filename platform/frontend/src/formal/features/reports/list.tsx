@@ -5,7 +5,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Table, Space } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { ReportItem, short } from '../shared'
+import { ReportItem, fmtCnTime, short } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -52,7 +52,7 @@ export function ReportsListPage() {
                     </Link>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 200 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: t('reportHash'),
                   dataIndex: 'sha256',

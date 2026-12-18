@@ -6,7 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Alert, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Loadable, KpiRow, KpiCard, Panel } from '../../kit'
-import { BackLink, term } from '../shared'
+import { BackLink, fmtCnTime, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -105,7 +105,7 @@ export function ScreenRunDetailPage() {
                 <KpiCard label={tf('ui.status')} value={term(t, task.status)} />
                 <KpiCard label={tf('ui.screenRunTotal')} value={task.result?.total ?? '—'} />
                 <KpiCard label={tf('ui.screenRunAsOf')} value={task.result?.as_of ?? '—'} />
-                <KpiCard label={tf('ui.createdAt')} value={<span className="formal-kpi-small">{task.created_at}</span>} />
+                <KpiCard label={tf('ui.createdAt')} value={<span className="formal-kpi-small">{fmtCnTime(task.created_at)}</span>} />
               </KpiRow>
               <Panel title={tf('ui.screenRunCandidates')} flush testId="screen-run-candidates">
                 {task.error_code && <Alert type="error" message={task.error_code} className="formal-inner-alert" />}

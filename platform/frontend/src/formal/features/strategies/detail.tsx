@@ -4,7 +4,7 @@ import { useLoad, Loadable, Panel } from '../../kit'
 import { FormalPage, Guard } from '../../components'
 import { Button, Alert, Descriptions, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import { BackLink, Strategy, short } from '../shared'
+import { BackLink, Strategy, fmtCnTime, short } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -63,7 +63,7 @@ export function StrategyDetailPage() {
                 <Descriptions.Item label={t('strategyWindow')}>
                   {String(strategy.params.window ?? JSON.stringify(strategy.params))}
                 </Descriptions.Item>
-                <Descriptions.Item label={tf('ui.createdAt')}>{strategy.created_at}</Descriptions.Item>
+                <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(strategy.created_at)}</Descriptions.Item>
                 <Descriptions.Item label={t('strategySource')} span={2}>
                   {strategy.provenance?.report_id ? (
                     <Link to={'/reports/' + strategy.provenance.report_id} className="qa-link">
@@ -121,7 +121,7 @@ export function StrategyDetailPage() {
                   dataIndex: 'parent_version_id',
                   render: (v: string | null) => <span className="qa-mono qa-small">{short(v, 8)}</span>,
                 },
-                { title: tf('ui.versionCreated'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.versionCreated'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
               ]}
             />
           </Loadable>

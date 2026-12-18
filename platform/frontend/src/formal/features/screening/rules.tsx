@@ -6,7 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Select, Input, Alert, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { ACTIVE, errorLabel, term, useAutoReload } from '../shared'
+import { ACTIVE, errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
 import { CrossSectionScreenPanel } from './cross-section-panel'
 
 function useLabels() {
@@ -163,7 +163,7 @@ export function ScreeningRulesPage() {
                   width: 130,
                   render: (v: string) => <Tag color={statusColor(v)}>{term(t, v)}</Tag>,
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: t('screenCandidates'),
                   width: 100,

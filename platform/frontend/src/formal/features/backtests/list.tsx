@@ -4,7 +4,7 @@ import { FormalPage, Guard } from '../../components'
 import { Space, Button, Table, Tag } from 'antd'
 import { Link } from 'react-router-dom'
 import { ReloadOutlined } from '@ant-design/icons'
-import { ACTIVE, term, useAutoReload } from '../shared'
+import { ACTIVE, fmtCnTime, term, useAutoReload } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -79,7 +79,7 @@ export function BacktestsPage() {
                     </Link>
                   ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.status'),
                   dataIndex: 'status',

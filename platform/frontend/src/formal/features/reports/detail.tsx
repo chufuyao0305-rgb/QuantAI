@@ -7,7 +7,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Alert, Descriptions, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { EvidenceDetails } from '@/identity/DailyHistory'
-import { BackLink, short, term } from '../shared'
+import { BackLink, fmtCnTime, fmtTimeText, short, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -55,7 +55,7 @@ export function ReportDetailPage() {
     const lines = [
       `# Research Report (${detail.data.id})`,
       '',
-      `- **Created At**: ${detail.data.created_at}`,
+      `- **Created At**: ${fmtTimeText(detail.data.created_at)}`,
       `- **As Of**: ${report.inputs.as_of}`,
       `- **Dataset Version**: \`${report.inputs.dataset_version_id}\``,
       `- **Model Config**: \`${report.inputs.model_config_version_id}\``,
@@ -114,7 +114,7 @@ export function ReportDetailPage() {
                   <Descriptions.Item label={t('reportSnapshot')}>{report.inputs.dataset_version_id}</Descriptions.Item>
                   <Descriptions.Item label={t('reportModel')}>{report.inputs.model_config_version_id}</Descriptions.Item>
                   <Descriptions.Item label={t('reportAsOf')}>{report.inputs.as_of}</Descriptions.Item>
-                  <Descriptions.Item label={tf('ui.createdAt')}>{detail.data.created_at}</Descriptions.Item>
+                  <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(detail.data.created_at)}</Descriptions.Item>
                   <Descriptions.Item label={t('reportHash')} span={2}>
                     <span className="qa-mono qa-small" style={{ overflowWrap: 'anywhere' }}>
                       {detail.data.sha256}

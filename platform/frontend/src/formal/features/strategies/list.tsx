@@ -6,7 +6,7 @@ import { useState } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { Button, Table, Space, Input, Select, Alert } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import { Strategy, short, term } from '../shared'
+import { Strategy, fmtCnTime, short, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -176,7 +176,7 @@ export function StrategiesListPage() {
                       tf('ui.unknown')
                     ),
                 },
-                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 190 },
+                { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.actions'),
                   width: 170,
