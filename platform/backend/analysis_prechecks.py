@@ -47,7 +47,8 @@ def frozen(db,space,body):
         workflow = workflow_versions.get(db, space, body.workflow_version_id)
         if workflow is None:
             raise AdmissionError('ANALYSIS_INPUT_MISSING')
-    if live and body.workflow_version_id!='offline-evidence-v2':
+    live_graph = bool(workflow and workflow.get("graph") and workflow.get("allow_live") is True)
+    if live and body.workflow_version_id != 'offline-evidence-v2' and not live_graph:
         raise AdmissionError('ANALYSIS_MODE_MISMATCH')
     if row.source_id!='fixture' and (not live or str(space)!=os.environ.get('QUANTAI_ZHITU_WORKSPACE')):
         raise AdmissionError('ANALYSIS_DATA_NOT_AUTHORIZED')
@@ -67,7 +68,8 @@ def frozen(db,space,body):
     if body.workflow_version_id=='offline-evidence-v2':
         values.update(engine_commit='1441337941cfca71085719daa1997cb3a4335694',output_token_limit=model.max_output_tokens)
     if live:
-        values.update(estimated_amount=str(live_budget.maximum_cost(model.max_output_tokens)),
+        model_nodes = len([n for n in (workflow or {}).get('graph', []) if n.get('kind') == 'model']) if live_graph else 1
+        values.update(estimated_amount=str(live_budget.maximum_cost(model.max_output_tokens) * max(1, model_nodes)),
                       price_version=live_budget.PRICE_VERSION, provider_model=live_budget.MODEL)
     fingerprint=sha256(json.dumps(values,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     return values,fingerprint

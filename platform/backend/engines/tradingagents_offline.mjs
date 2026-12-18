@@ -47,7 +47,7 @@ const liveQuestion = jointEvidence
   ? 'Analyze the supplied daily bars and read-only quant_context (never alter quant numbers) and return only JSON in this schema. Verify the session label using the final open and close. Preserve the reference fields. Set ai_stance independently ("bullish", "bearish", or "neutral") and in assessment explain whether you agree or diverge with quant_context based strictly on the supplied evidence. ' + JSON.stringify({...JSON.parse(answer), label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', assessment: '<evidence-based observation noting agreement or divergence with quant_context>'}) + '\nEvidence: ' + JSON.stringify(evidence)
   : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Reply in the requested language. ' + JSON.stringify(evidence);
 if (workflowPrompt !== null) {
-  assert.ok(!live && typeof workflowPrompt === 'string' && Buffer.byteLength(workflowPrompt) <= 16000);
+  assert.ok(typeof workflowPrompt === 'string' && Buffer.byteLength(workflowPrompt) <= 16000);
   answer = 'Offline model fixture. Prompt SHA-256: ' + createHash('sha256').update(workflowPrompt).digest('hex');
 }
 const question=workflowPrompt ?? (live?liveQuestion:evidence?'Return the evidence-bound synthetic session label: '+JSON.stringify(evidence):'Return the fixed offline contract fixture.');
@@ -136,6 +136,12 @@ function deepseekTransport() {
     assert.equal(calls.count, 0, 'Live request limit reached');
     assert.ok(process.env.DEEPSEEK_API_KEY);
     const request = JSON.parse(init.body);
+    if (workflowPrompt !== null) {
+      const userMessage = request.messages.findLast(message => message.role === 'user');
+      const submittedPrompt = typeof userMessage?.content === 'string' ? userMessage.content :
+        userMessage?.content?.map(part => part.text ?? '').join('');
+      calls.promptSha256 = createHash('sha256').update(submittedPrompt).digest('hex');
+    }
     calls.count++;
     return nativeFetch(input, {
       method: 'POST',

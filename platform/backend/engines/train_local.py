@@ -1,29 +1,25 @@
-"""M3-A local Qlib/LightGBM training -> prediction -> backtest bridge.
+"""Formal Qlib local training -> prediction -> backtest bridge (decoupled from experiments/m0).
 
-Runs inside the isolated Qlib venv and reuses the verified M0 model pipeline
-(verify_qlib_model_backtest). No application credentials, no live data, no
-network. Output is isolated per invocation and written only after the engine
-finishes, so a failed run never publishes partial artifacts.
+Supports:
+- Feature sets: `basic_4` (default, backward compatible), `alpha36`, `alpha158`, plus safe custom AST expressions.
+- Models: `lightgbm` (Qlib LGBModel), `ridge` (sklearn Ridge), `mlp` (sklearn MLPRegressor).
+- Out-of-sample IC / Rank IC metrics and top feature importances.
 """
 import argparse
 import json
 from hashlib import sha256 as _digest
 from pathlib import Path
-import sys
 
 import numpy as np
 import pandas as pd
 
-PLATFORM = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PLATFORM / 'experiments' / 'm0'))
-
-import verify_qlib_pipeline as pipeline
-import verify_qlib_model_backtest as m0
+import feature_library as fl
+import qlib_pipeline as pipeline
 from feature_contract import FACTOR_VERSION, FEATURES as CONTRACT_FEATURES
-from verify_qlib_pipeline import encoded, sha256
+from qlib_pipeline import encoded, sha256
 
-FEATURES = m0.FEATURES
-LABEL = m0.LABEL
+FEATURES = fl.BASIC_4_FEATURES
+LABEL = fl.LABEL
 
 
 def to_qlib_symbol(symbol: str) -> str:
@@ -42,72 +38,166 @@ def from_qlib_symbol(symbol: str) -> str:
     return s
 
 
-def validate_selected(features, label_dates, cal, segments, selected):
+def validate_selected(features, label_dates, cal, segments, selected, warmup=3):
     """Independent guard against a regressed splitter admitting crossing labels."""
     days = features.index.get_level_values('datetime')
     actual_labels = days.map(pd.Series(cal[1:], index=cal[:-1]))
     if not pd.DatetimeIndex(label_dates).equals(pd.DatetimeIndex(actual_labels)):
         raise ValueError('LABEL_AVAILABILITY_MISMATCH')
+    min_session = cal[min(warmup, len(cal) - 1)]
     for name, (start, end) in segments.items():
-        mask = (days >= start) & (days <= end) & (days >= cal[3]) & actual_labels.notna() & (actual_labels <= end)
+        mask = (days >= start) & (days <= end) & (days >= min_session) & actual_labels.notna() & (actual_labels <= end)
         if not features.index[mask].equals(selected[name]):
             raise ValueError('LABEL_BOUNDARY_LEAKAGE')
 
 
-def fit_predict(features, targets, selected, run_dir, params):
-    """Train LightGBM with the requested parameters (not the M0 global defaults)."""
-    from lightgbm import Booster
-    from qlib.contrib.model.gbdt import LGBModel
-    from qlib.data.dataset import DatasetH
-    from qlib.data.dataset.handler import DataHandlerLP
-    from qlib.workflow import R
+def _oos_ic_metrics(scores: pd.Series, targets: pd.Series) -> dict:
+    df = pd.DataFrame({'score': scores, 'target': targets.loc[scores.index]}).dropna()
+    if df.empty:
+        return dict(ic_mean=None, rank_ic_mean=None, icir=None, days=0)
+    ics, rics = [], []
+    for _, grp in df.groupby(level='datetime'):
+        if len(grp) < 3 or grp['score'].nunique() < 2 or grp['target'].nunique() < 2:
+            continue
+        ic = float(grp['score'].corr(grp['target'], method='pearson'))
+        ric = float(grp['score'].corr(grp['target'], method='spearman'))
+        if np.isfinite(ic):
+            ics.append(ic)
+        if np.isfinite(ric):
+            rics.append(ric)
+    if not ics:
+        return dict(ic_mean=None, rank_ic_mean=None, icir=None, days=0)
+    ic_mean = float(np.mean(ics))
+    ic_std = float(np.std(ics, ddof=1)) if len(ics) > 1 else 0.0
+    ric_mean = float(np.mean(rics)) if rics else None
+    icir = (ic_mean / ic_std) if ic_std > 1e-12 else None
+    return dict(
+        ic_mean=round(ic_mean, 6),
+        rank_ic_mean=round(ric_mean, 6) if ric_mean is not None else None,
+        icir=round(icir, 6) if icir is not None else None,
+        days=len(ics),
+    )
+
+
+def fit_predict(features, targets, selected, run_dir, params, model_type='lightgbm'):
+    """Train requested model family (`lightgbm`, `ridge`, `mlp`) with strict determinism."""
     from sklearn.preprocessing import StandardScaler
 
     scaler = StandardScaler().fit(features.loc[selected['train']])
-    schema = pd.MultiIndex.from_product([['feature'], features.columns])
-
-    def transformed(index):
-        return pd.DataFrame(scaler.transform(features.loc[index]), index=index, columns=schema)
-
-    def dates(index):
-        day = index.get_level_values('datetime')
-        return day.min(), day.max()
-
-    fit_frame = pd.concat([transformed(selected['train']), transformed(selected['valid'])])
-    fit_labels = targets.loc[fit_frame.index].to_frame()
-    if not np.isfinite(fit_labels.to_numpy()).all():
-        raise ValueError('FIT_LABELS_INVALID')
-    fit_labels.columns = pd.MultiIndex.from_tuples([('label', 'next_session_intraday_return')])
-    learning = DatasetH(handler=DataHandlerLP.from_df(pd.concat([fit_frame, fit_labels], axis=1)),
-                        segments={name: dates(selected[name]) for name in ('train', 'valid')})
-    inference = DatasetH(handler=DataHandlerLP.from_df(transformed(selected['test'])),
-                         segments={'test': dates(selected['test'])})
+    feature_names = list(features.columns)
     model_file = run_dir / 'model.txt'
-    with R.start(experiment_name='m3a-training'):
-        recorder_id = R.get_recorder().id
-        model = LGBModel(**params)
-        model.fit(learning, verbose_eval=False)
-        scores = model.predict(inference).rename('score')
-        model.model.save_model(str(model_file))
-    pd.testing.assert_index_equal(scores.index, selected['test'])
-    if not np.isfinite(scores.to_numpy()).all() or scores.nunique() < 2:
-        raise AssertionError('MODEL_SCORE_COVERAGE_INVALID')
-    model.model = Booster(model_file=str(model_file))
-    pd.testing.assert_series_equal(model.predict(inference).rename('score'), scores, rtol=1e-8, atol=1e-8)
-    # The persisted model must reflect the requested boosting rounds, not a default.
-    persisted = Booster(model_file=str(model_file))
-    actual_rounds = int(persisted.params.get('num_iterations', -1))
-    requested_rounds = int(params.get('num_boost_round', -1))
-    if actual_rounds < 1 or requested_rounds < 1 or actual_rounds > requested_rounds:
-        raise AssertionError('MODEL_PARAMS_MISMATCH')
-    preprocessing = {'features': list(features.columns), 'mean': scaler.mean_.tolist(),
+    importance: list[dict] = []
+
+    if model_type == 'lightgbm':
+        from lightgbm import Booster
+        from qlib.contrib.model.gbdt import LGBModel
+        from qlib.data.dataset import DatasetH
+        from qlib.data.dataset.handler import DataHandlerLP
+        from qlib.workflow import R
+
+        schema = pd.MultiIndex.from_product([['feature'], features.columns])
+
+        def transformed(index):
+            return pd.DataFrame(scaler.transform(features.loc[index]), index=index, columns=schema)
+
+        def dates(index):
+            day = index.get_level_values('datetime')
+            return day.min(), day.max()
+
+        fit_frame = pd.concat([transformed(selected['train']), transformed(selected['valid'])])
+        fit_labels = targets.loc[fit_frame.index].to_frame()
+        if not np.isfinite(fit_labels.to_numpy()).all():
+            raise ValueError('FIT_LABELS_INVALID')
+        fit_labels.columns = pd.MultiIndex.from_tuples([('label', 'next_session_intraday_return')])
+        learning = DatasetH(handler=DataHandlerLP.from_df(pd.concat([fit_frame, fit_labels], axis=1)),
+                            segments={name: dates(selected[name]) for name in ('train', 'valid')})
+        inference = DatasetH(handler=DataHandlerLP.from_df(transformed(selected['test'])),
+                             segments={'test': dates(selected['test'])})
+        with R.start(experiment_name='m3a-training'):
+            recorder_id = R.get_recorder().id
+            model = LGBModel(**params)
+            model.fit(learning, verbose_eval=False)
+            scores = model.predict(inference).rename('score')
+            model.model.save_model(str(model_file))
+        pd.testing.assert_index_equal(scores.index, selected['test'])
+        if not np.isfinite(scores.to_numpy()).all() or scores.nunique() < 2:
+            raise AssertionError('MODEL_SCORE_COVERAGE_INVALID')
+        model.model = Booster(model_file=str(model_file))
+        pd.testing.assert_series_equal(model.predict(inference).rename('score'), scores, rtol=1e-8, atol=1e-8)
+        persisted = Booster(model_file=str(model_file))
+        actual_rounds = int(persisted.params.get('num_iterations', -1))
+        requested_rounds = int(params.get('num_boost_round', -1))
+        if actual_rounds < 1 or requested_rounds < 1 or actual_rounds > requested_rounds:
+            raise AssertionError('MODEL_PARAMS_MISMATCH')
+        gains = persisted.feature_importance(importance_type='gain').tolist()
+        importance = sorted(
+            [dict(feature=f, importance=round(float(g), 6)) for f, g in zip(feature_names, gains)],
+            key=lambda x: -x['importance'],
+        )[:20]
+    elif model_type == 'ridge':
+        from sklearn.linear_model import Ridge
+
+        X_tr = scaler.transform(features.loc[selected['train']])
+        y_tr = targets.loc[selected['train']].to_numpy(dtype='float64')
+        X_te = scaler.transform(features.loc[selected['test']])
+        alpha = float(params.get('alpha', 1.0))
+        reg = Ridge(alpha=alpha, random_state=int(params.get('seed', 42)))
+        reg.fit(X_tr, y_tr)
+        preds = reg.predict(X_te)
+        scores = pd.Series(preds, index=selected['test'], name='score', dtype='float64')
+        if not np.isfinite(scores.to_numpy()).all():
+            raise AssertionError('MODEL_SCORE_COVERAGE_INVALID')
+        model_payload = dict(model_type='ridge', alpha=alpha, coef=reg.coef_.tolist(), intercept=float(reg.intercept_), features=feature_names)
+        model_file.write_bytes(encoded(model_payload))
+        recorder_id = f"ridge-{_digest(model_file.read_bytes()).hexdigest()[:12]}"
+        actual_rounds = 1
+        importance = sorted(
+            [dict(feature=f, importance=round(abs(float(c)), 6)) for f, c in zip(feature_names, reg.coef_.tolist())],
+            key=lambda x: -x['importance'],
+        )[:20]
+    elif model_type == 'mlp':
+        from sklearn.neural_network import MLPRegressor
+
+        X_tr = scaler.transform(features.loc[selected['train']])
+        y_tr = targets.loc[selected['train']].to_numpy(dtype='float64')
+        X_te = scaler.transform(features.loc[selected['test']])
+        mlp = MLPRegressor(
+            hidden_layer_sizes=(32, 16),
+            max_iter=int(params.get('max_iter', 150)),
+            random_state=int(params.get('seed', 42)),
+            learning_rate_init=float(params.get('learning_rate', 0.01)),
+        )
+        mlp.fit(X_tr, y_tr)
+        preds = mlp.predict(X_te)
+        scores = pd.Series(preds, index=selected['test'], name='score', dtype='float64')
+        if not np.isfinite(scores.to_numpy()).all():
+            raise AssertionError('MODEL_SCORE_COVERAGE_INVALID')
+        model_payload = dict(
+            model_type='mlp',
+            hidden_layer_sizes=[32, 16],
+            n_iter=int(mlp.n_iter_),
+            coefs=[c.tolist() for c in mlp.coefs_],
+            intercepts=[b.tolist() for b in mlp.intercepts_],
+            features=feature_names,
+        )
+        model_file.write_bytes(encoded(model_payload))
+        recorder_id = f"mlp-{_digest(model_file.read_bytes()).hexdigest()[:12]}"
+        actual_rounds = int(mlp.n_iter_)
+        w0 = np.abs(mlp.coefs_[0]).mean(axis=1).tolist()
+        importance = sorted(
+            [dict(feature=f, importance=round(float(w), 6)) for f, w in zip(feature_names, w0)],
+            key=lambda x: -x['importance'],
+        )[:20]
+    else:
+        raise ValueError(f'UNSUPPORTED_MODEL_TYPE:{model_type}')
+
+    preprocessing = {'features': feature_names, 'mean': scaler.mean_.tolist(),
                      'scale': scaler.scale_.tolist(), 'fit_rows': int(scaler.n_samples_seen_)}
     (run_dir / 'preprocessing.json').write_bytes(encoded(preprocessing))
-    return scores, recorder_id, actual_rounds
+    return scores, recorder_id, actual_rounds, importance
 
 
 def make_fixture(securities, sessions, seed):
-    """Deterministic invented instruments; explicitly not market evidence."""
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range('2024-01-02', periods=sessions)
     rows = []
@@ -126,16 +216,20 @@ def make_fixture(securities, sessions, seed):
 
 
 def _run_window(features, targets, label_dates, bars, cal, version, feature_version, params,
-                output, segment_idx, window_index):
+                output, segment_idx, window_index, warmup=3, model_type='lightgbm'):
     segments = {name: (cal[idx[0]], cal[idx[1]]) for name, idx in segment_idx.items()}
-    selected, purged = m0.split_rows(features, label_dates, cal, segments)
-    validate_selected(features, label_dates, cal, segments, selected)
+    selected, purged = fl.split_rows(features, label_dates, cal, segments, warmup=warmup)
+    validate_selected(features, label_dates, cal, segments, selected, warmup=warmup)
     attempts = []
     artifacts = {}
+    oos_metrics = {}
+    top_importance = []
     for attempt in (1, 2):
         run_dir = output / f'window-{window_index}' / f'run-{attempt}'
         run_dir.mkdir(parents=True, exist_ok=True)
-        scores, recorder_id, actual_rounds = fit_predict(features, targets, selected, run_dir, params)
+        scores, recorder_id, actual_rounds, importance = fit_predict(
+            features, targets, selected, run_dir, params, model_type=model_type
+        )
         model_sha = sha256(run_dir / 'model.txt')
         predicted = scores.to_frame().assign(snapshot_version=version, feature_version=feature_version,
                                              model_sha256=model_sha)
@@ -143,7 +237,7 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
                                      + pd.Timedelta(hours=15)).tz_localize('Asia/Shanghai')
         forecast = run_dir / 'predictions.parquet'
         predicted.to_parquet(forecast)
-        curve, orders, positions, fills = m0.replay_scores(
+        curve, orders, positions, fills = pipeline.replay_scores(
             forecast, bars, cal, expected_version=version, expected_features=feature_version,
             expected_model=model_sha, expected_index=selected['test'])
         evaluation = pd.DataFrame({'realized_return': targets.loc[scores.index], 'score': scores})
@@ -155,6 +249,8 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
                              orders=len(orders), sessions=len(curve), model_sha256=model_sha,
                              actual_boost_rounds=actual_rounds))
         if attempt == 1:
+            oos_metrics = _oos_ic_metrics(scores, targets)
+            top_importance = importance
             flat = predicted.reset_index()
             flat['instrument'] = flat['instrument'].map(from_qlib_symbol)
             flat['datetime'] = flat['datetime'].dt.strftime('%Y-%m-%d')
@@ -163,8 +259,6 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
             eval_flat['instrument'] = eval_flat['instrument'].map(from_qlib_symbol)
             eval_flat['datetime'] = eval_flat['datetime'].dt.strftime('%Y-%m-%d')
             artifacts = dict(
-                # Preserve Windows CRLF bytes: the prediction references the file
-                # digest, so universal-newline conversion would change identity.
                 model_text=(run_dir / 'model.txt').read_bytes().decode('utf-8'),
                 preprocessing=json.loads((run_dir / 'preprocessing.json').read_text(encoding='utf-8')),
                 predictions=json.loads(flat.to_json(orient='records', date_format='iso')),
@@ -175,14 +269,15 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
     if (run_dir / 'run-1' / 'orders.json').read_bytes() != (run_dir / 'run-2' / 'orders.json').read_bytes():
         raise ValueError('ORDER_REPLAY_MISMATCH')
     pd.testing.assert_frame_equal(pd.read_parquet(run_dir / 'run-1' / 'predictions.parquet'),
-                                  pd.read_parquet(run_dir / 'run-2' / 'predictions.parquet'),rtol=1e-8,atol=1e-8)
+                                  pd.read_parquet(run_dir / 'run-2' / 'predictions.parquet'), rtol=1e-8, atol=1e-8)
     pd.testing.assert_frame_equal(pd.read_csv(run_dir / 'run-1' / 'curve.csv'),
-                                  pd.read_csv(run_dir / 'run-2' / 'curve.csv'),rtol=1e-8,atol=1e-8)
-    for name in ('preprocessing.json','positions.json'):
+                                  pd.read_csv(run_dir / 'run-2' / 'curve.csv'), rtol=1e-8, atol=1e-8)
+    for name in ('preprocessing.json', 'positions.json'):
         if (run_dir / 'run-1' / name).read_bytes() != (run_dir / 'run-2' / name).read_bytes():
             raise ValueError('ARTIFACT_REPLAY_MISMATCH')
     return dict(index=window_index, segments=segment_idx, selected=selected, purged=purged,
-                attempts=attempts, artifacts=artifacts)
+                attempts=attempts, artifacts=artifacts, oos_metrics=oos_metrics,
+                feature_importance=top_importance)
 
 
 def run(output, config):
@@ -191,8 +286,13 @@ def run(output, config):
     sessions = config['sessions']
     seed = config['seed']
     params = config['params']
-    if config.get('factor_version', FACTOR_VERSION) != FACTOR_VERSION or FEATURES != CONTRACT_FEATURES:
-        raise ValueError('FACTOR_VERSION_UNSUPPORTED')
+    feature_set = config.get('feature_set', 'basic_4')
+    custom_expressions = config.get('custom_expressions')
+    model_type = config.get('model_type', 'lightgbm')
+
+    if feature_set == 'basic_4' and not custom_expressions:
+        if config.get('factor_version', FACTOR_VERSION) != FACTOR_VERSION or FEATURES != CONTRACT_FEATURES:
+            raise ValueError('FACTOR_VERSION_UNSUPPORTED')
     bars_rows = config.get('bars_rows')
     is_pit_real = bool(bars_rows)
     if is_pit_real:
@@ -202,11 +302,24 @@ def run(output, config):
     else:
         frame = make_fixture(securities, sessions, seed)
     snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame, allow_cn=is_pit_real)
-    features, targets, label_dates = m0.build_inputs(bars, cal)
-    feature_version = _digest(encoded(list(FEATURES.items()))).hexdigest()
+    features, targets, label_dates, warmup = fl.build_feature_matrix(
+        bars, cal, feature_set=feature_set, custom_expressions=custom_expressions
+    )
+    if feature_set == 'basic_4' and not custom_expressions:
+        feature_version = _digest(encoded(list(FEATURES.items()))).hexdigest()
+        feature_desc = FEATURES
+    else:
+        feature_version = _digest(encoded(dict(
+            feature_set=feature_set,
+            features=list(features.columns),
+            custom_expressions=custom_expressions or {},
+        ))).hexdigest()
+        feature_desc = {c: (custom_expressions.get(c.removeprefix('custom_')) if custom_expressions and c.startswith('custom_') else f'{feature_set}:{c}')
+                        for c in features.columns}
     version = manifest['version']
     windows = [_run_window(features, targets, label_dates, bars, cal, version, feature_version,
-                           params, output, segment_idx, i) for i, segment_idx in enumerate(config['segments'])]
+                           params, output, segment_idx, i, warmup=warmup, model_type=model_type)
+               for i, segment_idx in enumerate(config['segments'])]
     pipeline.verify_snapshot(snapshot)
     frozen_bars = pd.read_parquet(snapshot / 'bars.parquet')
     frozen_bars['instrument_id'] = frozen_bars['instrument_id'].map(from_qlib_symbol)
@@ -222,9 +335,12 @@ def run(output, config):
                    data_kind='pit_real_ohlcv' if is_pit_real else 'synthetic_ohlcv',
                    snapshot_version=version, snapshot_manifest_sha256=sha256(snapshot / 'manifest.json'),
                    input_snapshot=input_snapshot,
-                   feature_version=feature_version, features=FEATURES, label=LABEL,
+                   feature_set=feature_set,
+                   feature_count=len(features.columns),
+                   feature_version=feature_version, features=feature_desc, label=LABEL,
+                   model_type=model_type,
                    label_horizon_sessions=1, securities=securities, sessions=sessions, seed=params['seed'], dataset_seed=seed,
-                   warmup_sessions=3, model=params, num_windows=len(windows),
+                   warmup_sessions=warmup, model=params, num_windows=len(windows),
                    preprocessing='StandardScaler fit on train',
                    score_semantics='regression output for ranking, not a probability',
                    replay_runs=2,
@@ -240,6 +356,8 @@ def run(output, config):
                    windows=[dict(index=w['index'], segments=w['segments'],
                                  rows={name: int(len(w['selected'][name])) for name in ('train', 'valid', 'test')},
                                  purged_rows=w['purged'], attempts=w['attempts'],
+                                 oos_metrics=w['oos_metrics'],
+                                 feature_importance=w['feature_importance'],
                                  artifacts=w['artifacts']) for w in windows])
     artifact = output / 'result.json'
     artifact.write_bytes(encoded(summary))

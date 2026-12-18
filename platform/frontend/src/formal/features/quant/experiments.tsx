@@ -7,6 +7,7 @@ import { Button, Select, Input, Space, Alert, Descriptions, Table, Tag, Popconfi
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { errorLabel, term, useAutoReload } from '../shared'
+import { TrainingAdvancedConfig, TrainingInsightsBlock, type CustomExprRow, type FeatureImportanceItem, type FeatureSet, type ModelType, type OosMetrics } from './training-advanced'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -33,7 +34,13 @@ type TrainingResult = {
   prediction_id: string
   metrics: { train_rows: number; valid_rows: number; test_rows: number; orders: number; fills: number }
   score_semantics: string
-  windows?: { index: number; model_id: string; prediction_id: string }[]
+  windows?: {
+    index: number
+    model_id: string
+    prediction_id: string
+    oos_metrics?: OosMetrics | null
+    feature_importance?: FeatureImportanceItem[] | null
+  }[]
 }
 
 type TrainingTask = { task_id: string; status: string; created_at: string; can_cancel?: boolean; result?: TrainingResult }
@@ -57,6 +64,9 @@ export function QuantExperimentsPage() {
   const [windowSize, setWindowSize] = useState('24')
   const [step, setStep] = useState('10')
   const [numWindows, setNumWindows] = useState('2')
+  const [featureSet, setFeatureSet] = useState<FeatureSet>('basic_4')
+  const [modelType, setModelType] = useState<ModelType>('lightgbm')
+  const [customExprs, setCustomExprs] = useState<CustomExprRow[]>([])
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const [view, setView] = useState<TrainingResult>()
@@ -64,7 +74,7 @@ export function QuantExperimentsPage() {
 
   useEffect(() => {
     submitKey.current = crypto.randomUUID()
-  }, [datasetId, mode, JSON.stringify(segments), windowSize, step, numWindows])
+  }, [datasetId, mode, JSON.stringify(segments), windowSize, step, numWindows, featureSet, modelType, JSON.stringify(customExprs)])
 
   const items = trainings.data?.items ?? []
   const active = items.some((r) => ['queued', 'running', 'cancel_requested'].includes(r.status))
@@ -81,8 +91,15 @@ export function QuantExperimentsPage() {
     setBusy(true)
     setActionError('')
     try {
-      const body = {
+      const customMap: Record<string, string> = {}
+      for (const row of customExprs) {
+        if (row.name.trim() && row.expr.trim()) customMap[row.name.trim()] = row.expr.trim()
+      }
+      const body: Record<string, unknown> = {
         dataset_id: datasetId,
+        feature_set: featureSet,
+        model_type: modelType,
+        ...(Object.keys(customMap).length > 0 ? { custom_expressions: customMap } : {}),
         ...(mode === 'rolling'
           ? { rolling: { window_size: Number(windowSize), step: Number(step), num_windows: Number(numWindows) } }
           : { segments }),
@@ -204,6 +221,15 @@ export function QuantExperimentsPage() {
               ))}
             </div>
           )}
+          <TrainingAdvancedConfig
+            featureSet={featureSet}
+            onFeatureSet={setFeatureSet}
+            modelType={modelType}
+            onModelType={setModelType}
+            customExprs={customExprs}
+            onCustomExprs={setCustomExprs}
+            disabled={busy}
+          />
           {actionError && <Alert type="error" showIcon message={actionError} />}
         </Panel>
         {view && (
@@ -232,6 +258,10 @@ export function QuantExperimentsPage() {
                 <span className="qa-mono qa-small">{view.prediction_id}</span>
               </Descriptions.Item>
             </Descriptions>
+            <TrainingInsightsBlock
+              oosMetrics={view.windows?.[0]?.oos_metrics}
+              importance={view.windows?.[0]?.feature_importance}
+            />
             {view.windows && view.windows.length > 0 && (
               <Table<{ index: number; model_id: string; prediction_id: string }>
                 className="qa-table"

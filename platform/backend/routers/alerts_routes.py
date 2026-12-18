@@ -20,8 +20,31 @@ def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(Non
 
 @router.get('/api/v1/news/topics')
 def list_news_topics(req: Request, as_of: datetime | None = None):
-    return m4c_response(req, lambda db, space, user: (
-        news_alerts.topics(db, space, user, as_of), 200), news=True)
+    import news_events
+    def load(db, space, user):
+        data = news_alerts.topics(db, space, user, as_of)
+        try:
+            recent = news_alerts.news(db, space, user, as_of, None, None, None, 50)
+            data = dict(data, event_summary=news_events.extract_events_batch(recent.get('items', []))['summary'])
+        except Exception:
+            data = dict(data, event_summary=None)
+        return data, 200
+    return m4c_response(req, load, news=True)
+
+@router.post('/api/v1/news/extract-events')
+def extract_news_events(req: Request, body: dict):
+    import news_events
+    def analyze(db, space, user):
+        raw_items = body.get('items') if isinstance(body, dict) else None
+        if isinstance(raw_items, list):
+            return news_events.extract_events_batch(raw_items[:50]), 200
+        as_of_raw = body.get('as_of') if isinstance(body, dict) else None
+        as_of_dt = datetime.fromisoformat(as_of_raw) if isinstance(as_of_raw, str) and as_of_raw else None
+        instrument = body.get('instrument') if isinstance(body, dict) else None
+        limit = min(50, max(1, int(body.get('limit', 30)))) if isinstance(body, dict) else 30
+        fetched = news_alerts.news(db, space, user, as_of_dt, instrument, None, None, limit)
+        return news_events.extract_events_batch(fetched.get('items', [])), 200
+    return m4c_response(req, analyze, news=True)
 
 @router.get('/api/v1/news/{item_id}')
 def read_news(req:Request,item_id:UUID,as_of:datetime|None=None):

@@ -136,7 +136,8 @@ def result(db, task):
     else:
         ohlcv = synthetic_universe.ohlcv()
     orders, equity, final_cash = _run_backtest(strategy, ohlcv)
-    return dict(kind='rule_baseline_backtest', schema_version=1, synthetic=True,
+    import backtest_engine_unified
+    payload = dict(kind='rule_baseline_backtest', schema_version=1, synthetic=True,
                 strategy=strategy, external_calls=0, input_evidence=evidence, mode='exploratory',
                 execution=dict(account=100000,open_cost=0.0005,close_cost=0.0015,
                                min_cost=0,trade_unit=1,tax_model=None,slippage_model=None,
@@ -148,6 +149,7 @@ def result(db, task):
                 orders=orders, equity=equity,
                 risks=['SYNTHETIC_ONLY', 'RULE_BASELINE_NOT_INVESTMENT'],
                 uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])
+    return backtest_engine_unified.enrich_backtest_result(payload, engine_name='baseline', initial_cash=100000.0)
 
 
 def source_rows(db, space, provenance):

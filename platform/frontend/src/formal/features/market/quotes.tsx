@@ -7,6 +7,8 @@ import { FormalPage, Guard } from '../../components'
 import { Alert, Button, Input, Select, Table } from 'antd'
 import { ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import { DailyChange, DailyQuote, Instrument } from '../shared'
+import { MarketOverviewPanel } from './market-overview-panel'
+import { LiveTickerBar } from './live-ticker-bar'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -75,7 +77,9 @@ export function MarketQuotesPage() {
 
   return (
     <FormalPage title={`${tn('nav.market')} · ${tn('nav.marketQuotes')}`} desc={tf('desc.marketQuotes')} status="live">
-      <Guard perm="snapshots.manage">
+      <Guard perm="market.read">
+        <LiveTickerBar />
+        <MarketOverviewPanel />
         <Alert type="info" showIcon message={tf('ui.marketQuoteHint')} />
         <Panel
           title={tf('ui.instrumentList')}

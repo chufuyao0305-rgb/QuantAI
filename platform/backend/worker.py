@@ -224,7 +224,12 @@ def execute(self, task_id, attempt):
             if inputs.get("workflow", {}).get("graph"):
                 from engines.tradingagents import run
                 from workflow_versions import execute_graph
-                workflow_execution = execute_graph(inputs["workflow"], inputs, run, check_live, progress)
+                is_live_graph = inputs.get('mode') == live_budget.LIVE_MODE and inputs["workflow"].get("allow_live") is True
+                def run_graph_model(check_fn, limit, *, evidence, live=False):
+                    if live:
+                        return run_live(task, check_fn, limit, evidence)
+                    return run(check_fn, limit, evidence=evidence)
+                workflow_execution = execute_graph(inputs["workflow"], inputs, run_graph_model, check_live, progress, live=is_live_graph)
             if inputs['workflow_version_id']=='offline-evidence-v2':
                 from engines.tradingagents import run
                 output_limit=inputs.get('output_token_limit',512)
@@ -316,7 +321,11 @@ def execute(self, task_id, attempt):
                           sessions=dataset['config']['sessions'],
                           seed=dataset['config']['seed'],
                           factor_version=row.config.get('factor_version'),
+                          feature_set=row.config.get('feature_set', 'basic_4'),
+                          model_type=row.config.get('model_type', 'lightgbm'),
                           segments=row.config['segments'], params=row.config['params'])
+            if row.config.get('custom_expressions'):
+                config['custom_expressions'] = row.config['custom_expressions']
             if bars_rows is not None:
                 config['bars_rows'] = bars_rows
             engine_result = run(check_live, config)

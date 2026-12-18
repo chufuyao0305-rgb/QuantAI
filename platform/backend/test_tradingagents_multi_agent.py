@@ -1,0 +1,50 @@
+"""Tests for activated TradingAgents multi-agent collaboration and local read-only PIT tools."""
+import ai_hallucination_guard
+from engines import tradingagents
+
+
+def test_tradingagents_multi_agent_tools_and_delegation():
+    evidence = {
+        "kind": "single_stock",
+        "instrument": "CN:SZ:000001",
+        "name": "平安银行",
+        "as_of": "2025-01-15",
+        "bars": [
+            {"instrument_id": "CN:SZ:000001", "date": "2025-01-13", "open": 10.2, "high": 10.4, "low": 10.1, "close": 10.3, "volume": 1200000},
+            {"instrument_id": "CN:SZ:000001", "date": "2025-01-14", "open": 10.3, "high": 10.6, "low": 10.25, "close": 10.5, "volume": 1500000},
+            {"instrument_id": "CN:SZ:000001", "date": "2025-01-15", "open": 10.5, "high": 10.8, "low": 10.4, "close": 10.75, "volume": 1800000},
+        ],
+        "quantitative_summary": {
+            "sessions": 3,
+            "start_date": "2025-01-13",
+            "end_date": "2025-01-15",
+            "latest_close": 10.75,
+            "period_return": 0.043689,
+            "max_drawdown": 0.0,
+        },
+        "fundamental_disclosures": [
+            {"kind": "income", "report_period": "2024-09-30", "disclosed_at": "2024-10-25", "summary": {"net_profit": 39729000000.0}},
+        ],
+        "news": [
+            {"id": "n1", "title": "平安银行发布三季报", "published_at": "2024-10-25", "source": "cninfo", "summary": "净利润稳健增长"},
+        ],
+    }
+
+    res = tradingagents.run_multi_agent(lambda: True, evidence, live=False, max_calls=6)
+    assert res["engine"] == "TradingAgents"
+    assert res["mode"] == "offline_multi"
+    assert res["external_calls"] == 0
+    # All 4 built-in specialist agents + 16 skills must be activated
+    assert set(res["active_agents"]) >= {"equity", "macro", "quant", "risk"}
+    assert res["active_skills_count"] >= 16
+    # Multi-turn transport (> 1 call) with real local PIT tool invocations
+    assert res["transport_calls"] >= 3
+    called_caps = {c["capability"] for c in res["tool_calls"]}
+    assert "quotes" in called_caps
+    assert "priceHistory" in called_caps
+    assert "2025-01-15" in res["answer"]
+    assert "10.75" in res["answer"]
+
+    # Verify hallucination guard accepts verified multi-agent report
+    guard = ai_hallucination_guard.verify_market_report(res["answer"], evidence["bars"], symbol=evidence["instrument"])
+    assert guard["passed"] is True

@@ -86,7 +86,7 @@ export function StockDetailPage() {
         </>
       }
     >
-      <Guard perm="snapshots.manage">
+      <Guard perm="market.read">
         <Loadable loading={detail.loading} error={detail.error} reload={detail.reload}>
           {detail.data && (
             <Panel title={tf('ui.overview')} testId="stock-overview">

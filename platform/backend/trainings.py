@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import math
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -19,6 +20,9 @@ class Training(BaseModel, extra='forbid'):
     segments: dict | None = None
     rolling: dict | None = None
     params: dict = Field(default_factory=lambda: dict(DEFAULT_PARAMS))
+    feature_set: Literal['basic_4', 'alpha36', 'alpha158'] = 'basic_4'
+    custom_expressions: dict[str, str] | None = None
+    model_type: Literal['lightgbm', 'ridge', 'mlp'] = 'lightgbm'
 
     @model_validator(mode='after')
     def check_mode(self):
@@ -108,7 +112,10 @@ def submit(db, space, user, key, body):
         segments_list = rolling_segments(sessions, body.rolling)
     config = dict(segments=segments_list, params=body.params,
                   factor_version=dataset['factor_version'], factor_spec=dataset['factor_spec'],
+                  feature_set=body.feature_set, model_type=body.model_type,
                   env=dict(engine='Qlib', label_horizon_sessions=1, warmup_sessions=3))
+    if body.custom_expressions:
+        config['custom_expressions'] = body.custom_expressions
     fingerprint = sha256(json.dumps(
         {'v': 1, 'dataset': str(body.dataset_id), **config}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     existing = db.execute(text("""SELECT t.id,t.input_hash FROM tasks t
@@ -163,6 +170,8 @@ def result(db, task, engine_result):
         windows.append(dict(index=w['index'], model_id=str(model), model_sha256=model_sha,
                             prediction_id=str(prediction), prediction_sha256=predictions_sha, as_of=as_of,
                             artifacts=artifacts, segments=w['segments'], attempts=w['attempts'],
+                            oos_metrics=w.get('oos_metrics'),
+                            feature_importance=w.get('feature_importance'),
                             test_usage='evaluation_after_frozen_prediction_and_backtest; no_parameter_selection',
                             metrics=dict(orders=w['attempts'][0]['orders'],
                                          sessions=w['attempts'][0]['sessions'],

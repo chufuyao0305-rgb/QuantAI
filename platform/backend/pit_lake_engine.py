@@ -1,0 +1,658 @@
+"""Columnar analytical engine (DuckDB + Polars + PyArrow fallback) and incremental
+full-market sync orchestrator for the local PIT Parquet data lake.
+
+Capabilities:
+- High-speed cross-sectional snapshot computation across all cached A-share instruments
+  using DuckDB SQL / Polars vectorized window operations (with PyArrow fallback).
+- Strict point-in-time (as_of) semantics: bars `date <= as_of`, valuations `date <= as_of`,
+  fundamentals `disclosed_at <= as_of`, listing/delisting guard.
+- Resumable incremental universe sync (`missing_ranges` per instrument, bounded batches,
+  per-instrument fault isolation, worker lease renewal).
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date, timedelta
+import json
+import math
+from pathlib import Path
+from typing import Callable
+
+import pyarrow.parquet as pq
+
+import pit_lake
+
+try:
+    import duckdb  # type: ignore
+except ImportError:  # pragma: no cover
+    duckdb = None
+
+try:
+    import polars as pl  # type: ignore
+except ImportError:  # pragma: no cover
+    pl = None
+
+
+def engine_capabilities() -> dict:
+    return dict(
+        duckdb=getattr(duckdb, "__version__", None) if duckdb is not None else None,
+        polars=getattr(pl, "__version__", None) if pl is not None else None,
+        primary="duckdb+polars" if (duckdb is not None and pl is not None) else (
+            "duckdb" if duckdb is not None else ("polars" if pl is not None else "pyarrow")
+        ),
+    )
+
+
+def _exchange_of(instrument: str) -> str:
+    parts = str(instrument).split(":")
+    if len(parts) == 3 and parts[0] == "CN":
+        return parts[1]
+    if str(instrument).upper().endswith(".SH"):
+        return "SH"
+    if str(instrument).upper().endswith(".SZ"):
+        return "SZ"
+    if str(instrument).upper().endswith(".BJ"):
+        return "BJ"
+    return "UNKNOWN"
+
+
+def _load_meta_map(root: Path) -> dict[str, dict]:
+    meta_dir = root / "meta"
+    out: dict[str, dict] = {}
+    if not meta_dir.exists():
+        return out
+    for path in meta_dir.glob("*.json"):
+        try:
+            m = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        inst = m.get("instrument")
+        if inst:
+            out[str(inst)] = m
+    return out
+
+
+def _compute_metrics_polars(
+    bars_df,
+    as_of_iso: str,
+    meta_map: dict[str, dict],
+    val_map: dict[str, dict],
+    fund_map: dict[str, dict],
+    industry_lookup: Callable[[str, str], str | None] | None = None,
+) -> list[dict]:
+    """Vectorized cross-sectional factor computation using Polars."""
+    assert pl is not None
+    if bars_df.height == 0:
+        return []
+
+    df = (
+        bars_df.with_columns(
+            pl.col("date").cast(pl.Utf8).str.slice(0, 10).alias("date"),
+            pl.col("instrument_id").cast(pl.Utf8),
+            pl.col("open").cast(pl.Float64),
+            pl.col("high").cast(pl.Float64),
+            pl.col("low").cast(pl.Float64),
+            pl.col("close").cast(pl.Float64),
+            pl.col("volume").cast(pl.Float64),
+        )
+        .filter((pl.col("date") <= as_of_iso) & (pl.col("close") > 0))
+        .sort(["instrument_id", "date"])
+    )
+    if df.height == 0:
+        return []
+
+    # Compute rolling technical indicators per instrument strictly causally.
+    df = df.with_columns(
+        (pl.col("close") / pl.col("close").shift(1).over("instrument_id") - 1.0).alias("return_1"),
+        (pl.col("close") / pl.col("close").shift(5).over("instrument_id") - 1.0).alias("return_5"),
+        (pl.col("close") / pl.col("close").shift(20).over("instrument_id") - 1.0).alias("return_20"),
+        pl.col("close").rolling_mean(window_size=5).over("instrument_id").alias("ma_5"),
+        pl.col("close").rolling_mean(window_size=20).over("instrument_id").alias("ma_20"),
+        pl.col("volume").rolling_mean(window_size=5).over("instrument_id").alias("vol_ma_5"),
+        (pl.col("close") - pl.col("close").shift(1).over("instrument_id")).alias("_diff"),
+    ).with_columns(
+        pl.col("return_1").rolling_std(window_size=5).over("instrument_id").alias("volatility_5"),
+        (pl.col("volume") / pl.col("vol_ma_5")).alias("volume_ratio_5"),
+        (pl.col("ma_5") / pl.col("ma_20") - 1.0).alias("ma_ratio_5_20"),
+        pl.when(pl.col("_diff") > 0).then(pl.col("_diff")).otherwise(0.0).alias("_gain"),
+        pl.when(pl.col("_diff") < 0).then(-pl.col("_diff")).otherwise(0.0).alias("_loss"),
+    ).with_columns(
+        pl.col("_gain").rolling_mean(window_size=14).over("instrument_id").alias("_avg_gain"),
+        pl.col("_loss").rolling_mean(window_size=14).over("instrument_id").alias("_avg_loss"),
+    ).with_columns(
+        pl.when(pl.col("_avg_loss") > 1e-12)
+        .then(100.0 - 100.0 / (1.0 + pl.col("_avg_gain") / pl.col("_avg_loss")))
+        .when(pl.col("_avg_gain") > 0)
+        .then(100.0)
+        .otherwise(None)
+        .alias("rsi_14"),
+    )
+
+    # Latest row per instrument up to as_of_iso.
+    latest = df.group_by("instrument_id", maintain_order=True).last()
+    rows = latest.to_dicts()
+    return _attach_metadata(rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+
+
+def _compute_metrics_python(
+    raw_rows: list[dict],
+    as_of_iso: str,
+    meta_map: dict[str, dict],
+    val_map: dict[str, dict],
+    fund_map: dict[str, dict],
+    industry_lookup: Callable[[str, str], str | None] | None = None,
+) -> list[dict]:
+    """Pure-Python fallback when DuckDB/Polars are unavailable."""
+    by_inst: dict[str, list[dict]] = defaultdict(list)
+    for r in raw_rows:
+        d = str(r.get("date") or "")[:10]
+        if not d or d > as_of_iso:
+            continue
+        close = r.get("close")
+        if close is None or float(close) <= 0:
+            continue
+        by_inst[str(r["instrument_id"])].append(dict(
+            instrument_id=str(r["instrument_id"]),
+            date=d,
+            open=float(r.get("open", close)),
+            high=float(r.get("high", close)),
+            low=float(r.get("low", close)),
+            close=float(close),
+            volume=float(r.get("volume", 0.0) or 0.0),
+            amount=float(r["amount"]) if r.get("amount") is not None else None,
+        ))
+
+    latest_rows: list[dict] = []
+    for inst, series in sorted(by_inst.items()):
+        series.sort(key=lambda x: x["date"])
+        n = len(series)
+        last = series[-1]
+        closes = [x["close"] for x in series]
+        vols = [x["volume"] for x in series]
+        ret1 = (closes[-1] / closes[-2] - 1.0) if n >= 2 else None
+        ret5 = (closes[-1] / closes[-6] - 1.0) if n >= 6 else None
+        ret20 = (closes[-1] / closes[-21] - 1.0) if n >= 21 else None
+        ma5 = sum(closes[-5:]) / 5.0 if n >= 5 else None
+        ma20 = sum(closes[-20:]) / 20.0 if n >= 20 else None
+        ma_ratio = (ma5 / ma20 - 1.0) if (ma5 is not None and ma20 and ma20 > 0) else None
+        vol_ma5 = sum(vols[-5:]) / 5.0 if n >= 5 else None
+        vol_ratio = (vols[-1] / vol_ma5) if (vol_ma5 and vol_ma5 > 0) else None
+
+        vol5 = None
+        if n >= 6:
+            r5 = [closes[i] / closes[i - 1] - 1.0 for i in range(n - 5, n)]
+            m = sum(r5) / len(r5)
+            vol5 = math.sqrt(sum((x - m) ** 2 for x in r5) / (len(r5) - 1))
+
+        rsi14 = None
+        if n >= 15:
+            diffs = [closes[i] - closes[i - 1] for i in range(n - 14, n)]
+            avg_g = sum(max(d, 0.0) for d in diffs) / 14.0
+            avg_l = sum(max(-d, 0.0) for d in diffs) / 14.0
+            rsi14 = (100.0 - 100.0 / (1.0 + avg_g / avg_l)) if avg_l > 1e-12 else (100.0 if avg_g > 0 else None)
+
+        latest_rows.append(dict(
+            instrument_id=inst,
+            date=last["date"],
+            open=last["open"],
+            high=last["high"],
+            low=last["low"],
+            close=last["close"],
+            volume=last["volume"],
+            amount=last.get("amount"),
+            return_1=ret1,
+            return_5=ret5,
+            return_20=ret20,
+            ma_5=ma5,
+            ma_20=ma20,
+            ma_ratio_5_20=ma_ratio,
+            volatility_5=vol5,
+            volume_ratio_5=vol_ratio,
+            rsi_14=rsi14,
+        ))
+
+    return _attach_metadata(latest_rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+
+
+def _clean_num(val) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 6) if math.isfinite(f) else None
+
+
+def _attach_metadata(
+    latest_rows: list[dict],
+    as_of_iso: str,
+    meta_map: dict[str, dict],
+    val_map: dict[str, dict],
+    fund_map: dict[str, dict],
+    industry_lookup: Callable[[str, str], str | None] | None,
+) -> list[dict]:
+    out: list[dict] = []
+    for row in latest_rows:
+        inst = str(row["instrument_id"])
+        meta = meta_map.get(inst, {})
+        listing = meta.get("listing_date")
+        delisting = meta.get("delisting_date")
+        if listing and str(listing)[:10] > as_of_iso:
+            continue
+        if delisting and str(delisting)[:10] <= as_of_iso:
+            continue
+
+        val = val_map.get(inst, {})
+        fund = fund_map.get(inst, {})
+        is_st = bool(val.get("is_st")) or ("ST" in str(meta.get("name") or "").upper())
+        # Suspended if the latest bar date lags behind as_of_iso or explicit tradestatus == 0.
+        tradestatus = val.get("tradestatus")
+        suspended = (str(tradestatus) == "0") or (str(row["date"])[:10] < as_of_iso)
+        amount = row.get("amount")
+        if amount is None and row.get("close") and row.get("volume"):
+            amount = float(row["close"]) * float(row["volume"])
+
+        industry = meta.get("industry")
+        if not industry and industry_lookup is not None:
+            try:
+                industry = industry_lookup(inst, as_of_iso)
+            except Exception:
+                industry = None
+
+        out.append(dict(
+            instrument_id=inst,
+            name=meta.get("name") or "",
+            exchange=_exchange_of(inst),
+            industry=industry or "UNKNOWN",
+            trade_date=str(row["date"])[:10],
+            close=_clean_num(row.get("close")),
+            open=_clean_num(row.get("open")),
+            high=_clean_num(row.get("high")),
+            low=_clean_num(row.get("low")),
+            volume=_clean_num(row.get("volume")),
+            turnover=_clean_num(amount),
+            return_1=_clean_num(row.get("return_1")),
+            return_5=_clean_num(row.get("return_5")),
+            return_20=_clean_num(row.get("return_20")),
+            ma_5=_clean_num(row.get("ma_5")),
+            ma_20=_clean_num(row.get("ma_20")),
+            ma_ratio_5_20=_clean_num(row.get("ma_ratio_5_20")),
+            volatility_5=_clean_num(row.get("volatility_5")),
+            volume_ratio_5=_clean_num(row.get("volume_ratio_5")),
+            rsi_14=_clean_num(row.get("rsi_14")),
+            pe_ttm=_clean_num(val.get("pe_ttm")),
+            pb_mrq=_clean_num(val.get("pb_mrq")),
+            ps_ttm=_clean_num(val.get("ps_ttm")),
+            pcf_ncf_ttm=_clean_num(val.get("pcf_ncf_ttm")),
+            net_profit_yoy=_clean_num(fund.get("net_profit_yoy")),
+            is_st=is_st,
+            suspended=suspended,
+            listing_date=listing,
+        ))
+    out.sort(key=lambda r: r["instrument_id"])
+    return out
+
+
+def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: set[str] | None) -> dict[str, dict]:
+    if not val_dir.exists() or not any(val_dir.glob("*.parquet")):
+        return {}
+    if duckdb is not None:
+        glob_path = str(val_dir / "*.parquet").replace("\\", "/")
+        con = duckdb.connect()
+        try:
+            where = "WHERE CAST(date AS VARCHAR) <= ?"
+            params: list = [as_of_iso]
+            if instruments:
+                placeholders = ",".join("?" for _ in instruments)
+                where += f" AND instrument_id IN ({placeholders})"
+                params.extend(sorted(instruments))
+            sql = f"""
+                SELECT * EXCLUDE (rn) FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY date DESC) AS rn
+                    FROM read_parquet('{glob_path}', union_by_name=true)
+                    {where}
+                ) WHERE rn = 1
+            """
+            cur = con.execute(sql, params)
+            cols = [d[0] for d in cur.description]
+            return {str(r[cols.index("instrument_id")]): dict(zip(cols, r)) for r in cur.fetchall()}
+        except Exception:
+            pass
+        finally:
+            con.close()
+
+    # Fallback via PyArrow per file
+    out: dict[str, dict] = {}
+    for p in val_dir.glob("*.parquet"):
+        try:
+            rows = pq.read_table(p).to_pylist()
+        except Exception:
+            continue
+        valid = [r for r in rows if str(r.get("date") or "")[:10] <= as_of_iso]
+        if not valid:
+            continue
+        valid.sort(key=lambda x: str(x.get("date") or "")[:10])
+        last = valid[-1]
+        inst = str(last.get("instrument_id") or "")
+        if inst and (instruments is None or inst in instruments):
+            out[inst] = last
+    return out
+
+
+def _read_latest_fundamentals_pit(fund_dir: Path, as_of_iso: str, instruments: set[str] | None) -> dict[str, dict]:
+    """Compute latest PIT net_profit_yoy strictly respecting `disclosed_at <= as_of_iso`."""
+    if not fund_dir.exists() or not any(fund_dir.glob("*.parquet")):
+        return {}
+    out: dict[str, dict] = {}
+    for p in fund_dir.glob("*.parquet"):
+        try:
+            rows = pq.read_table(p).to_pylist()
+        except Exception:
+            continue
+        income_rows = [
+            r for r in rows
+            if r.get("kind") == "income"
+            and r.get("disclosed_at")
+            and str(r["disclosed_at"])[:10] <= as_of_iso
+            and r.get("net_profit") is not None
+        ]
+        if not income_rows:
+            continue
+        inst = str(income_rows[0].get("instrument_id") or "")
+        if not inst or (instruments is not None and inst not in instruments):
+            continue
+        # Deduplicate restatements by report_period keeping the latest disclosed_at <= as_of_iso.
+        by_period: dict[str, dict] = {}
+        for r in income_rows:
+            rp = str(r.get("report_period") or "")[:10]
+            prev = by_period.get(rp)
+            if prev is None or str(r["disclosed_at"])[:10] > str(prev["disclosed_at"])[:10]:
+                by_period[rp] = r
+        periods = sorted(by_period.keys(), reverse=True)
+        latest = by_period[periods[0]]
+        latest_rp = periods[0]
+        yoy = None
+        try:
+            prev_year_rp = f"{int(latest_rp[:4]) - 1}{latest_rp[4:]}"
+            prior = by_period.get(prev_year_rp)
+            if prior and prior.get("net_profit") and abs(float(prior["net_profit"])) > 1e-6:
+                yoy = (float(latest["net_profit"]) - float(prior["net_profit"])) / abs(float(prior["net_profit"]))
+        except (ValueError, TypeError):
+            yoy = None
+        out[inst] = dict(
+            report_period=latest_rp,
+            disclosed_at=str(latest["disclosed_at"])[:10],
+            net_profit=float(latest["net_profit"]),
+            net_profit_yoy=yoy,
+        )
+    return out
+
+
+def query_lake_cross_section(
+    as_of: str | date | None = None,
+    instruments: list[str] | None = None,
+    lookback_days: int = 60,
+    industry_lookup: Callable[[str, str], str | None] | None = None,
+) -> dict:
+    """Query the local PIT Parquet lake and compute cross-sectional metrics as of `as_of`."""
+    root = pit_lake.lake_root()
+    bars_dir = root / "bars"
+    caps = engine_capabilities()
+
+    if not bars_dir.exists() or not any(bars_dir.glob("*.parquet")):
+        return dict(
+            engine=caps["primary"],
+            as_of=as_of.isoformat() if isinstance(as_of, date) else (as_of or date.today().isoformat()),
+            total_scanned=0,
+            items=[],
+        )
+
+    inst_set = {str(x) for x in instruments} if instruments else None
+    meta_map = _load_meta_map(root)
+
+    # Determine effective as_of date (if omitted, take max trade date present in the lake).
+    if as_of is not None:
+        as_of_date = as_of if isinstance(as_of, date) else date.fromisoformat(str(as_of)[:10])
+    else:
+        max_dates = [m.get("bars_max") for m in meta_map.values() if m.get("bars_max")]
+        as_of_date = date.fromisoformat(max(max_dates)) if max_dates else date.today()
+    as_of_iso = as_of_date.isoformat()
+    min_iso = (as_of_date - timedelta(days=max(lookback_days, 45))).isoformat()
+
+    val_map = _read_latest_valuations_duckdb(root / "valuations", as_of_iso, inst_set)
+    fund_map = _read_latest_fundamentals_pit(root / "fundamentals", as_of_iso, inst_set)
+
+    glob_path = str(bars_dir / "*.parquet").replace("\\", "/")
+
+    if duckdb is not None and pl is not None:
+        con = duckdb.connect()
+        try:
+            where = "WHERE CAST(date AS VARCHAR) >= ? AND CAST(date AS VARCHAR) <= ?"
+            params: list = [min_iso, as_of_iso]
+            if inst_set:
+                placeholders = ",".join("?" for _ in inst_set)
+                where += f" AND instrument_id IN ({placeholders})"
+                params.extend(sorted(inst_set))
+            sql = f"""
+                SELECT instrument_id, date, open, high, low, close, volume
+                FROM read_parquet('{glob_path}', union_by_name=true)
+                {where}
+            """
+            cur = con.execute(sql, params)
+            arrow_tbl = cur.to_arrow_table() if hasattr(cur, "to_arrow_table") else cur.fetch_arrow_table()
+            bars_df = pl.from_arrow(arrow_tbl)
+            items = _compute_metrics_polars(bars_df, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+            return dict(
+                engine="duckdb+polars",
+                as_of=as_of_iso,
+                total_scanned=len(items),
+                items=items,
+            )
+        finally:
+            con.close()
+
+    # Fallback: PyArrow / Python
+    raw_rows: list[dict] = []
+    for p in bars_dir.glob("*.parquet"):
+        try:
+            rows = pq.read_table(p).to_pylist()
+        except Exception:
+            continue
+        for r in rows:
+            inst = str(r.get("instrument_id") or "")
+            if inst_set is not None and inst not in inst_set:
+                continue
+            d = str(r.get("date") or "")[:10]
+            if min_iso <= d <= as_of_iso:
+                raw_rows.append(r)
+
+    items = _compute_metrics_python(raw_rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+    return dict(
+        engine=caps["primary"],
+        as_of=as_of_iso,
+        total_scanned=len(items),
+        items=items,
+    )
+
+
+def cross_section_from_rows(
+    bars: list[dict],
+    valuations: list[dict] | None = None,
+    fundamentals: list[dict] | None = None,
+    as_of: str | date | None = None,
+    meta_map: dict[str, dict] | None = None,
+    industry_lookup: Callable[[str, str], str | None] | None = None,
+) -> dict:
+    """Compute cross-sectional metrics from in-memory rows (e.g. a frozen `pit_dataset`)."""
+    caps = engine_capabilities()
+    if not bars:
+        return dict(
+            engine=caps["primary"],
+            as_of=as_of.isoformat() if isinstance(as_of, date) else (as_of or date.today().isoformat()),
+            total_scanned=0,
+            items=[],
+        )
+    if as_of is not None:
+        as_of_iso = as_of.isoformat() if isinstance(as_of, date) else str(as_of)[:10]
+    else:
+        as_of_iso = max(str(r.get("date") or "")[:10] for r in bars)
+
+    val_map: dict[str, dict] = {}
+    for v in (valuations or []):
+        d = str(v.get("date") or "")[:10]
+        if not d or d > as_of_iso:
+            continue
+        inst = str(v.get("instrument_id") or "")
+        prev = val_map.get(inst)
+        if prev is None or d > str(prev.get("date") or "")[:10]:
+            val_map[inst] = v
+
+    fund_map: dict[str, dict] = {}
+    by_inst_inc: dict[str, list[dict]] = defaultdict(list)
+    for f in (fundamentals or []):
+        if f.get("kind") == "income" and f.get("disclosed_at") and str(f["disclosed_at"])[:10] <= as_of_iso and f.get("net_profit") is not None:
+            by_inst_inc[str(f.get("instrument_id") or "")].append(f)
+    for inst, inc_rows in by_inst_inc.items():
+        by_period: dict[str, dict] = {}
+        for r in inc_rows:
+            rp = str(r.get("report_period") or "")[:10]
+            prev = by_period.get(rp)
+            if prev is None or str(r["disclosed_at"])[:10] > str(prev["disclosed_at"])[:10]:
+                by_period[rp] = r
+        periods = sorted(by_period.keys(), reverse=True)
+        latest = by_period[periods[0]]
+        latest_rp = periods[0]
+        yoy = None
+        try:
+            prior = by_period.get(f"{int(latest_rp[:4]) - 1}{latest_rp[4:]}")
+            if prior and prior.get("net_profit") and abs(float(prior["net_profit"])) > 1e-6:
+                yoy = (float(latest["net_profit"]) - float(prior["net_profit"])) / abs(float(prior["net_profit"]))
+        except (ValueError, TypeError):
+            yoy = None
+        fund_map[inst] = dict(net_profit_yoy=yoy, report_period=latest_rp, disclosed_at=str(latest["disclosed_at"])[:10])
+
+    if pl is not None:
+        normalized = [
+            dict(
+                instrument_id=str(r["instrument_id"]),
+                date=str(r["date"])[:10],
+                open=float(r.get("open", r["close"])),
+                high=float(r.get("high", r["close"])),
+                low=float(r.get("low", r["close"])),
+                close=float(r["close"]),
+                volume=float(r.get("volume", 0.0) or 0.0),
+            )
+            for r in bars
+            if r.get("close") is not None and float(r["close"]) > 0
+        ]
+        if normalized:
+            items = _compute_metrics_polars(
+                pl.DataFrame(normalized), as_of_iso, meta_map or {}, val_map, fund_map, industry_lookup
+            )
+            return dict(engine="polars", as_of=as_of_iso, total_scanned=len(items), items=items)
+
+    items = _compute_metrics_python(bars, as_of_iso, meta_map or {}, val_map, fund_map, industry_lookup)
+    return dict(engine=caps["primary"], as_of=as_of_iso, total_scanned=len(items), items=items)
+
+
+def build_sync_plan(
+    codes: list[str],
+    start_date: date,
+    end_date: date,
+) -> dict:
+    """Inspect the local PIT lake and compute per-instrument incremental missing ranges."""
+    plan_items = []
+    up_to_date = 0
+    needs_sync = 0
+    for code in codes:
+        meta = pit_lake.read_meta(code)
+        gaps = pit_lake.missing_ranges(meta.get("bars_min"), meta.get("bars_max"), start_date, end_date)
+        if not gaps:
+            up_to_date += 1
+        else:
+            needs_sync += 1
+        plan_items.append(dict(
+            instrument_id=code,
+            cached_min=meta.get("bars_min"),
+            cached_max=meta.get("bars_max"),
+            missing_ranges=[[a.isoformat(), b.isoformat()] for a, b in gaps],
+        ))
+    return dict(
+        total=len(codes),
+        up_to_date=up_to_date,
+        needs_sync=needs_sync,
+        start_date=start_date.isoformat(),
+        end_date=end_date.isoformat(),
+        items=plan_items,
+    )
+
+
+def sync_universe_incremental(
+    codes: list[str],
+    start_date: date,
+    end_date: date,
+    *,
+    fetch_bars: Callable[[str, date, date], list[dict]] | None = None,
+    check_live: Callable[[], bool] | None = None,
+    max_instruments: int = 500,
+) -> dict:
+    """Incrementally sync missing bar ranges into the local PIT Parquet lake.
+
+    - Strictly respects `missing_ranges` so already-cached history is never re-fetched.
+    - Isolates per-instrument network/parse errors so a single failure never aborts the batch.
+    - Calls `check_live()` between instruments so worker leases stay healthy.
+    """
+    bounded = list(dict.fromkeys(codes))[:max(1, min(int(max_instruments), 5000))]
+    if fetch_bars is None:
+        import astock_market
+
+        def _default_fetch(inst: str, s: date, e: date) -> list[dict]:
+            parts = inst.split(":")
+            raw_code = f"{parts[2]}.{parts[1]}" if len(parts) == 3 and parts[0] == "CN" else inst
+            rows = astock_market.fetch_tencent_bars(raw_code, s, e)
+            return [dict(r, instrument_id=inst) for r in rows]
+
+        fetch_bars = _default_fetch
+
+    synced = 0
+    skipped = 0
+    failed: list[dict] = []
+    rows_written = 0
+
+    for inst in bounded:
+        if check_live is not None and not check_live():
+            raise ValueError("LAKE_SYNC_STOPPED")
+        meta = pit_lake.read_meta(inst)
+        gaps = pit_lake.missing_ranges(meta.get("bars_min"), meta.get("bars_max"), start_date, end_date)
+        if not gaps:
+            skipped += 1
+            continue
+        try:
+            inst_rows: list[dict] = []
+            for gap_start, gap_end in gaps:
+                fetched = fetch_bars(inst, gap_start, gap_end) or []
+                inst_rows.extend(fetched)
+            if inst_rows:
+                pit_lake.merge_bars(inst, inst_rows, start_date, end_date)
+                rows_written += len(inst_rows)
+            else:
+                pit_lake.write_meta(inst, dict(
+                    bars_min=min(meta.get("bars_min") or start_date.isoformat(), start_date.isoformat()),
+                    bars_max=max(meta.get("bars_max") or end_date.isoformat(), end_date.isoformat()),
+                ))
+            synced += 1
+        except Exception as exc:
+            failed.append(dict(instrument_id=inst, error=str(exc)[:160]))
+
+    return dict(
+        engine=engine_capabilities()["primary"],
+        requested=len(bounded),
+        synced=synced,
+        skipped_up_to_date=skipped,
+        failed_count=len(failed),
+        failed=failed[:50],
+        rows_written=rows_written,
+        start_date=start_date.isoformat(),
+        end_date=end_date.isoformat(),
+    )

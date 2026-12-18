@@ -596,4 +596,5 @@ def result(db, task):
     )
     if valuation_signal is not None:
         payload["valuation_signal"] = valuation_signal
-    return payload
+    import backtest_engine_unified
+    return backtest_engine_unified.enrich_backtest_result(payload, engine_name="pit", initial_cash=INITIAL_CASH)

@@ -1,0 +1,176 @@
+"""Tests for DuckDB/Polars PIT data lake columnar engine, incremental sync, and full-market multi-factor screening."""
+from datetime import date, timedelta
+import pytest
+
+import pit_lake
+import pit_lake_engine
+import screens
+
+
+def _seed_lake(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    start = date(2025, 1, 2)
+    days = []
+    d = start
+    while len(days) < 30:
+        if d.weekday() < 5:
+            days.append(d)
+        d += timedelta(days=1)
+
+    # 3 real A-share stocks + 1 ST stock + 1 suspended stock + 1 not-yet-listed stock
+    specs = [
+        ("CN:SZ:000001", "平安银行", "银行", 10.0, 0.008, 1_000_000, 6.5, 0.65, False, False, date(1991, 4, 3)),
+        ("CN:SH:600519", "贵州茅台", "食品饮料", 1500.0, 0.004, 200_000, 24.0, 7.2, False, False, date(2001, 8, 27)),
+        ("CN:SZ:300750", "宁德时代", "电力设备", 200.0, 0.012, 500_000, 18.0, 3.8, False, False, date(2018, 6, 11)),
+        ("CN:SZ:000004", "*ST国华", "计算机", 12.0, 0.02, 300_000, 15.0, 2.0, True, False, date(1991, 1, 14)),
+        ("CN:SH:600000", "浦发银行", "银行", 9.0, 0.005, 800_000, 5.5, 0.5, False, True, date(1999, 11, 10)),
+        ("CN:BJ:830001", "未来新股", "机械设备", 20.0, 0.01, 100_000, 12.0, 1.5, False, False, date(2026, 1, 1)),
+    ]
+
+    for inst, name, ind, base, drift, vol, pe, pb, is_st, suspended, ipo in specs:
+        bars = []
+        vals = []
+        price = base
+        use_days = days[:-2] if suspended else days
+        for i, day in enumerate(use_days):
+            open_p = round(price, 4)
+            close_p = round(price * (1.0 + drift * (1 if i % 3 != 0 else -0.3)), 4)
+            high_p = round(max(open_p, close_p) * 1.01, 4)
+            low_p = round(min(open_p, close_p) * 0.99, 4)
+            bars.append(dict(
+                instrument_id=inst,
+                date=day.isoformat(),
+                open=open_p,
+                high=high_p,
+                low=low_p,
+                close=close_p,
+                volume=vol * (1.5 if i == len(use_days) - 1 else 1.0),
+            ))
+            vals.append(dict(
+                instrument_id=inst,
+                date=day.isoformat(),
+                pe_ttm=pe,
+                pb_mrq=pb,
+                ps_ttm=2.0,
+                pcf_ncf_ttm=10.0,
+                is_st=is_st,
+                tradestatus="0" if suspended else "1",
+            ))
+            price = close_p
+        pit_lake.merge_bars(inst, bars, use_days[0], use_days[-1])
+        pit_lake.merge_valuations(inst, vals, use_days[0], use_days[-1], basic=dict(name=name, ipo_date=ipo))
+        pit_lake.write_meta(inst, dict(industry=ind))
+        # Seed PIT fundamentals: 2023-12-31 disclosed 2024-03-30, 2024-12-31 disclosed 2025-01-20 (before as_of),
+        # plus a future restatement disclosed 2025-04-01 (must NOT leak at as_of = days[-1]).
+        pit_lake.merge_fundamentals(
+            inst,
+            [
+                dict(instrument_id=inst, kind="income", report_period="2023-12-31", disclosed_at="2024-03-30", net_profit=100.0),
+                dict(instrument_id=inst, kind="income", report_period="2024-12-31", disclosed_at="2025-01-20", net_profit=130.0),
+                dict(instrument_id=inst, kind="income", report_period="2024-12-31", disclosed_at="2025-04-01", net_profit=999.0),
+            ],
+            days[-1],
+        )
+    return days
+
+
+def test_duckdb_polars_cross_section_and_pit_guards(tmp_path, monkeypatch):
+    days = _seed_lake(tmp_path, monkeypatch)
+    caps = pit_lake_engine.engine_capabilities()
+    assert caps["duckdb"] is not None
+    assert caps["polars"] is not None
+    assert caps["primary"] == "duckdb+polars"
+
+    panel = pit_lake_engine.query_lake_cross_section(as_of=days[-1])
+    assert panel["engine"] == "duckdb+polars"
+    by_id = {r["instrument_id"]: r for r in panel["items"]}
+
+    # Future-listed stock must be excluded at as_of
+    assert "CN:BJ:830001" not in by_id
+    assert len(by_id) == 5
+
+    # Fundamental PIT guard: future 2025-04-01 restatement (999) must not leak; YoY = (130-100)/100 = 0.3
+    assert by_id["CN:SZ:000001"]["net_profit_yoy"] == pytest.approx(0.3, abs=1e-4)
+    assert by_id["CN:SZ:000001"]["return_20"] is not None
+    assert by_id["CN:SZ:000001"]["rsi_14"] is not None
+    assert by_id["CN:SZ:000004"]["is_st"] is True
+    assert by_id["CN:SH:600000"]["suspended"] is True
+
+
+def test_cross_section_multi_factor_screen_filters_and_ranking(tmp_path, monkeypatch):
+    days = _seed_lake(tmp_path, monkeypatch)
+    panel = pit_lake_engine.query_lake_cross_section(as_of=days[-1])
+
+    # Default excludes ST and suspended -> 3 tradable stocks left
+    req = screens.Screen(
+        mode="cross_section",
+        source="pit_lake",
+        as_of=days[-1].isoformat(),
+        pe_ttm_min=1.0,
+        pe_ttm_max=30.0,
+        net_profit_yoy_min=0.1,
+        factor_weights={"pe_ttm": -0.6, "return_20": 0.4},
+        standardize="rank",
+        top_n=10,
+    )
+    candidates, matched = screens.execute_cross_section(panel["items"], req.model_dump(mode="json"))
+    assert matched == 3
+    ids = [c["instrument_id"] for c in candidates]
+    assert "CN:SZ:000004" not in ids  # ST excluded
+    assert "CN:SH:600000" not in ids  # suspended excluded
+    # Verify composite_score descending order
+    scores = [c["composite_score"] for c in candidates]
+    assert scores == sorted(scores, reverse=True)
+
+    # Exchange + industry filter
+    req_ind = screens.Screen(
+        mode="cross_section",
+        exchanges=["SZ"],
+        industries=["电力设备"],
+        factor_weights={"return_5": 1.0},
+        standardize="zscore",
+    )
+    c2, m2 = screens.execute_cross_section(panel["items"], req_ind.model_dump(mode="json"))
+    assert m2 == 1
+    assert c2[0]["instrument_id"] == "CN:SZ:300750"
+
+    # Invalid factor weight must be rejected
+    with pytest.raises(Exception):
+        screens.Screen(mode="cross_section", factor_weights={"__import__": 1.0})
+
+
+def test_incremental_sync_plan_and_fault_isolation(tmp_path, monkeypatch):
+    days = _seed_lake(tmp_path, monkeypatch)
+    s_old, e_old = days[0], days[-1]
+    e_new = e_old + timedelta(days=5)
+
+    plan = pit_lake_engine.build_sync_plan(["CN:SZ:000001", "CN:SH:600036"], s_old, e_new)
+    assert plan["total"] == 2
+    assert plan["needs_sync"] == 2
+    # 000001 already covers [s_old, e_old], so missing range should only start after e_old
+    item_001 = next(x for x in plan["items"] if x["instrument_id"] == "CN:SZ:000001")
+    assert len(item_001["missing_ranges"]) == 1
+    assert item_001["missing_ranges"][0][0] == (e_old + timedelta(days=1)).isoformat()
+
+    calls = []
+
+    def fake_fetch(inst, s, e):
+        calls.append((inst, s.isoformat(), e.isoformat()))
+        if inst == "CN:SH:600036":
+            raise RuntimeError("simulated upstream timeout")
+        return [dict(instrument_id=inst, date=e.isoformat(), open=12.0, high=12.5, low=11.8, close=12.3, volume=500000)]
+
+    res = pit_lake_engine.sync_universe_incremental(
+        ["CN:SZ:000001", "CN:SH:600036"], s_old, e_new, fetch_bars=fake_fetch
+    )
+    assert res["synced"] == 1
+    assert res["failed_count"] == 1
+    assert res["failed"][0]["instrument_id"] == "CN:SH:600036"
+    assert res["rows_written"] == 1
+
+    # Re-running the same range for 000001 must skip without fetching
+    calls.clear()
+    res2 = pit_lake_engine.sync_universe_incremental(["CN:SZ:000001"], s_old, e_new, fetch_bars=fake_fetch)
+    assert res2["skipped_up_to_date"] == 1
+    assert res2["synced"] == 0
+    assert calls == []

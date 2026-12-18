@@ -202,3 +202,23 @@ def fetch(source, code=None, limit=20):
     for row in rows:
         unique.setdefault((row["source_id"], row["url"]), row)
     return list(unique.values())
+
+
+def cninfo_announcements_batch(codes, limit_per_stock=10, fetcher=None):
+    """Fetch bounded CNINFO announcements for multiple A-share codes with event tagging."""
+    import news_events
+
+    fetch_fn = fetcher or cninfo
+    bounded_limit = max(1, min(MAX_ITEMS, int(limit_per_stock)))
+    results = []
+    errors = []
+    for raw_code in list(dict.fromkeys(codes or []))[:20]:
+        code = str(raw_code or "").strip().upper()
+        try:
+            items = fetch_fn(code, bounded_limit)
+            for row in items:
+                evt = news_events.classify_event(row.get("title", ""), row.get("summary") or "", "cninfo")
+                results.append(dict(row, event=evt))
+        except Exception as exc:
+            errors.append(dict(code=code, error=str(exc)))
+    return dict(count=len(results), items=results, errors=errors)

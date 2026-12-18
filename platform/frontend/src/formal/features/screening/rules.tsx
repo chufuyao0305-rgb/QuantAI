@@ -7,6 +7,7 @@ import { Button, Select, Input, Alert, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { ACTIVE, errorLabel, term, useAutoReload } from '../shared'
+import { CrossSectionScreenPanel } from './cross-section-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -136,6 +137,7 @@ export function ScreeningRulesPage() {
           </div>
           {actionError && <Alert type="error" showIcon message={actionError} />}
         </Panel>
+        <CrossSectionScreenPanel onSubmitted={reload} />
         <Panel title={t('screensTitle')} flush testId="screens-panel">
           <Loadable loading={loading} error={error} reload={reload}>
             <Table<ScreenTask>

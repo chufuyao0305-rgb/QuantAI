@@ -1,0 +1,55 @@
+services:
+  quantai-api:
+    image: quantai-test-backend:latest
+    container_name: quantai-test-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - quantai-artifacts:/var/lib/quantai/artifacts
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8191/api/v1/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - quantai-net
+
+  quantai-worker:
+    image: quantai-test-backend:latest
+    container_name: quantai-test-worker
+    restart: unless-stopped
+    command: ["/usr/local/bin/start-worker.sh"]
+    env_file:
+      - .env
+    volumes:
+      - quantai-artifacts:/var/lib/quantai/artifacts
+    depends_on:
+      quantai-api:
+        condition: service_healthy
+    networks:
+      - quantai-net
+
+  quantai-web:
+    image: nginx:latest
+    container_name: quantai-test-web
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    volumes:
+      - ./platform/frontend/dist:/usr/share/nginx/html:ro
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./tls:/etc/nginx/tls:ro
+    depends_on:
+      quantai-api:
+        condition: service_healthy
+    networks:
+      - quantai-net
+
+volumes:
+  quantai-artifacts:
+
+networks:
+  quantai-net:
+    driver: bridge

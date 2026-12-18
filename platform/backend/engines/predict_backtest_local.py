@@ -1,4 +1,4 @@
-"""M3-A independent prediction-driven backtest bridge (Qlib venv).
+"""Independent prediction-driven backtest bridge (Qlib venv, decoupled from experiments/m0).
 
 Reconstructs a frozen registered prediction and drives the verified Qlib
 backtest with it, rather than regenerating a signal from fresh bars.
@@ -7,16 +7,13 @@ import argparse
 import json
 from hashlib import sha256 as digest
 from pathlib import Path
-import sys
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 
-PLATFORM = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PLATFORM / 'experiments' / 'm0'))
-
-import verify_qlib_pipeline as pipeline
-from verify_qlib_pipeline import encoded, sha256
+import feature_library as fl
+import qlib_pipeline as pipeline
+from qlib_pipeline import encoded, sha256
 import train_local
 
 
@@ -39,12 +36,23 @@ def run(output, config):
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
     if manifest['input_sha256'] != config['input_snapshot']['manifest']['input_sha256']:
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
-    features, _, label_dates = train_local.m0.build_inputs(bars, cal)
-    expected_feature_version = digest(encoded(list(train_local.FEATURES.items()))).hexdigest()
+    feature_set = config.get('feature_set', 'basic_4')
+    custom_expressions = config.get('custom_expressions')
+    features, _, label_dates, warmup = fl.build_feature_matrix(
+        bars, cal, feature_set=feature_set, custom_expressions=custom_expressions
+    )
+    if feature_set == 'basic_4' and not custom_expressions:
+        expected_feature_version = digest(encoded(list(fl.BASIC_4_FEATURES.items()))).hexdigest()
+    else:
+        expected_feature_version = digest(encoded(dict(
+            feature_set=feature_set,
+            features=list(features.columns),
+            custom_expressions=custom_expressions or {},
+        ))).hexdigest()
     if config['feature_version'] != expected_feature_version:
         raise ValueError('PREDICTION_FEATURE_MISMATCH')
     segments = {name: (cal[idx[0]], cal[idx[1]]) for name, idx in config['segments'].items()}
-    selected, _ = train_local.m0.split_rows(features, label_dates, cal, segments)
+    selected, _ = fl.split_rows(features, label_dates, cal, segments, warmup=warmup)
     expected_index = selected['test']
     if index.has_duplicates or not index.equals(expected_index) or not np.isfinite(score.to_numpy()).all():
         raise ValueError('PREDICTION_COVERAGE_INVALID')
@@ -54,19 +62,17 @@ def run(output, config):
     forecast = forecast.set_index(['datetime', 'instrument'])
     path = output / 'frozen-predictions.parquet'
     forecast.to_parquet(path)
-    # Reuse the same lineage/availability guard as the training replay. The
-    # assumed close timestamp is accepted only after comparing every source row.
-    train_local.m0.replay_scores(path, bars, cal, expected_version=config['snapshot_version'],
-                               expected_features=config['feature_version'],
-                               expected_model=config['model_sha256'], expected_index=expected_index)
+    pipeline.replay_scores(path, bars, cal, expected_version=config['snapshot_version'],
+                           expected_features=config['feature_version'],
+                           expected_model=config['model_sha256'], expected_index=expected_index)
     from qlib.backtest.signal import SignalWCache
     signal_days = score.index.get_level_values('datetime').unique()
     trade_days = cal[cal.get_indexer(signal_days) + 1]
-    strategy=config.get('strategy',{'topk':2,'n_drop':1})
-    topk,drop=strategy.get('topk'),strategy.get('n_drop')
-    if type(topk) is not int or type(drop) is not int or not 1<=topk<=len(bars.index.get_level_values('instrument').unique()) or not 0<=drop<=topk:
+    strategy = config.get('strategy', {'topk': 2, 'n_drop': 1})
+    topk, drop = strategy.get('topk'), strategy.get('n_drop')
+    if type(topk) is not int or type(drop) is not int or not 1 <= topk <= len(bars.index.get_level_values('instrument').unique()) or not 0 <= drop <= topk:
         raise ValueError('STRATEGY_PARAMETERS_INVALID')
-    curve, orders, equity = pipeline.run_backtest(SignalWCache(score), bars, cal, trade_days[0], trade_days[-1], repeats=2,strategy_params=strategy)
+    curve, orders, equity = pipeline.run_backtest(SignalWCache(score), bars, cal, trade_days[0], trade_days[-1], repeats=2, strategy_params=strategy)
     pipeline.verify_snapshot(snapshot)
     orders = [dict(o, instrument=train_local.from_qlib_symbol(o['instrument'])) for o in orders]
     source = bars.reset_index()
@@ -77,13 +83,13 @@ def run(output, config):
                   kind='prediction_backtest', prediction_sha256=config['prediction_sha256'],
                   snapshot_version=manifest['version'], feature_version=config['feature_version'],
                   model_sha256=config['model_sha256'],
-                  actual_strategy=dict(topk=topk,n_drop=drop),
+                  actual_strategy=dict(topk=topk, n_drop=drop),
                   replay_runs=2, orders=orders, equity=equity, sessions=len(curve),
                   source_bars=json.loads(source.to_json(orient='records')),
                   input_evidence=dict(snapshot_version=manifest['version'],
                                       prediction_sha256=config['prediction_sha256']),
-                  execution={**pipeline.CONFIG, 'signal':'frozen prediction ranking; next session open',
-                             'restrictions':[r for r in pipeline.RESTRICTIONS if r != 'rule_based_signal_not_trained_model_prediction']})
+                  execution={**pipeline.CONFIG, 'signal': 'frozen prediction ranking; next session open',
+                             'restrictions': [r for r in pipeline.RESTRICTIONS if r != 'rule_based_signal_not_trained_model_prediction']})
     artifact = output / 'result.json'
     artifact.write_bytes(encoded(result))
     return dict(result_path=str(artifact), sha256=sha256(artifact))

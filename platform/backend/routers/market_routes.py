@@ -1,5 +1,6 @@
 """market routes (split out of app.py)."""
 from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
 from api_core import *  # noqa: F401,F403
 import reference_cache
 
@@ -30,7 +31,7 @@ def search_instruments(req: Request, query: str = Query("", max_length=64), mark
         items = market_reference.instruments(db, space, sample_access(space), query.strip(), market,
                                              include_delisted, trade_date) if asset_type == "stock" else []
         return reply(req, dict(workspace_id=str(space), items=items))
-    return authenticated(req, "instruments", task_handler=search, permission="snapshots.manage")
+    return authenticated(req, "instruments", task_handler=search, permission="market.read")
 
 @router.get("/api/v1/instruments/daily-quotes")
 def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=20)):
@@ -49,7 +50,7 @@ def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=
                                                      currency=history["currency"])
             return {"items": items}
         return reply(req, reference_cache.read_through(space, "daily_quotes", [authorized, *ids], 30, load))
-    return authenticated(req, "daily-quotes", task_handler=lookup, permission="snapshots.manage")
+    return authenticated(req, "daily-quotes", task_handler=lookup, permission="market.read")
 
 @router.get("/api/v1/instruments/{instrument_id}")
 def instrument_detail(req: Request, instrument_id: UUID):
@@ -61,7 +62,7 @@ def instrument_detail(req: Request, instrument_id: UUID):
             return rows[0] if rows else None
         row = reference_cache.read_through(space, "instrument", [authorized, instrument_id], 60, load)
         return reply(req, row) if row is not None else reply(req, status=404, code="missing")
-    return authenticated(req, "instrument", task_handler=detail, permission="snapshots.manage")
+    return authenticated(req, "instrument", task_handler=detail, permission="market.read")
 
 @router.get("/api/v1/instruments/{instrument_id}/realtime")
 def realtime_quote(req: Request, instrument_id: UUID):
@@ -76,7 +77,7 @@ def realtime_quote(req: Request, instrument_id: UUID):
             return reply(req, status=404, code="REALTIME_UNAVAILABLE")
         return codes[-1], space, user
 
-    found = authenticated(req, "realtime", task_handler=lookup, permission="snapshots.manage")
+    found = authenticated(req, "realtime", task_handler=lookup, permission="market.read")
     if not isinstance(found, tuple):
         return found
     provider_code, space, user = found
@@ -107,7 +108,7 @@ def fundamental_disclosures(req: Request, instrument_id: UUID, limit: int = Quer
             code = str(error) if str(error).startswith("PIT_") else "PIT_DATASET_CHANGED"
             return reply(req, status=409, code=code)
         return reply(req, dict(data, instrument_id=str(instrument_id)))
-    return authenticated(req, "fundamental_disclosures", task_handler=lookup, permission="snapshots.manage")
+    return authenticated(req, "fundamental_disclosures", task_handler=lookup, permission="market.read")
 
 @router.get("/api/v1/calendars/{version_id}")
 def calendar_detail(req: Request, version_id: UUID, start_date: date | None = None,
@@ -132,7 +133,7 @@ def calendar_detail(req: Request, version_id: UUID, start_date: date | None = No
             return reply(req, status=404, code="missing")
         return reply(req, dict(payload,
                                instant=market_reference.at_instant(db, space, version_id, as_of) if as_of else None))
-    return authenticated(req, "calendar", task_handler=detail, permission="snapshots.manage")
+    return authenticated(req, "calendar", task_handler=detail, permission="market.read")
 
 @router.get("/api/v1/instruments/{instrument_id}/bars")
 def daily_bars(req: Request, instrument_id: UUID, snapshot_id: UUID | None = None,
@@ -149,13 +150,13 @@ def daily_bars(req: Request, instrument_id: UUID, snapshot_id: UUID | None = Non
         except (OSError, ValueError, KeyError):
             return reply(req, status=409, code="ARTIFACT_INVALID")
         return reply(req, data) if data else reply(req, status=404, code="missing")
-    return authenticated(req, "bars", task_handler=lookup, permission="snapshots.manage")
+    return authenticated(req, "bars", task_handler=lookup, permission="market.read")
 
 @router.get("/api/v1/watchlists")
 def list_groups(req: Request):
     def read(db, space, user):
         return reply(req, dict(workspace_id=str(space), items=watchlists.groups(db, space, user, sample_access(space))))
-    return authenticated(req, "watchlists", task_handler=read, permission="snapshots.manage")
+    return authenticated(req, "watchlists", task_handler=read, permission="market.read")
 
 @router.post("/api/v1/watchlists")
 def create_group(req: Request, body: GroupInput):
@@ -170,6 +171,67 @@ def create_group(req: Request, body: GroupInput):
         audit(db, req, "watchlist_create", user, space)
         return reply(req, group, 201)
     return authenticated(req, "watchlists", task_handler=create, permission="snapshots.manage")
+
+@router.patch("/api/v1/watchlists/{group_id}")
+def rename_watchlist_group(req: Request, group_id: UUID, body: GroupInput):
+    def rename(db, space, user):
+        if not body.name.strip() or "\x00" in body.name:
+            return reply(req, status=422, code="invalid")
+        outcome, group = watchlists.rename_group(db, space, user, group_id, body.name.strip())
+        if outcome == "missing":
+            return reply(req, status=404, code="missing")
+        if outcome == "GROUP_EXISTS":
+            return reply(req, status=409, code="GROUP_EXISTS")
+        audit(db, req, "watchlist_rename", user, space)
+        return reply(req, group)
+    return authenticated(req, "watchlists", task_handler=rename, permission="snapshots.manage")
+
+@router.delete("/api/v1/watchlists/{group_id}")
+def delete_watchlist_group(req: Request, group_id: UUID):
+    def remove(db, space, user):
+        outcome = watchlists.delete_group(db, space, user, group_id)
+        if outcome == "missing":
+            return reply(req, status=404, code="missing")
+        audit(db, req, "watchlist_delete", user, space)
+        return reply(req, dict(id=str(group_id), deleted=True))
+    return authenticated(req, "watchlists", task_handler=remove, permission="snapshots.manage")
+
+@router.get("/api/v1/market/overview")
+def get_market_overview(req: Request, as_of: date | None = None, top_n: int = Query(default=15, ge=5, le=50)):
+    import market_overview
+    def lookup(db, space, user):
+        return reply(req, market_overview.lake_overview(as_of=as_of, top_n=top_n))
+    return authenticated(req, "market_overview", task_handler=lookup, permission="market.read")
+
+@router.get("/api/v1/market/quotes/stream")
+def stream_market_quotes(
+    req: Request,
+    symbols: str = Query(default="", max_length=300),
+    interval: float = Query(default=3.0, ge=1.0, le=30.0),
+    max_events: int = Query(default=20, ge=1, le=60),
+    allow_live: bool = False,
+    once: bool = False,
+):
+    import market_stream
+    def authorize(db, space, user):
+        return space, user
+    auth = authenticated(req, "market_quote_stream", task_handler=authorize, permission="market.read")
+    if not isinstance(auth, tuple):
+        return auth
+    space, _ = auth
+    sym_list = market_stream.normalize_symbols(symbols)
+    effective_live = bool(allow_live and sample_access(space))
+    gen = market_stream.stream_quotes(
+        sym_list,
+        interval_seconds=interval,
+        max_events=1 if once else max_events,
+        allow_live=effective_live,
+    )
+    return StreamingResponse(
+        gen,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 @router.put("/api/v1/watchlists/{group_id}/items/{instrument_id}")
 def put_member(req: Request, group_id: UUID, instrument_id: UUID, body: ItemInput, if_match: str | None = Header(None)):
@@ -286,6 +348,42 @@ def list_pit_datasets(req: Request):
 @router.get('/api/v1/pit-lake/status')
 def pit_lake_status(req: Request):
     import pit_lake
+    import pit_lake_engine
     def lookup(db, space, user):
-        return reply(req, pit_lake.stats())
+        data = pit_lake.stats()
+        data['engine'] = pit_lake_engine.engine_capabilities()
+        return reply(req, data)
     return authenticated(req, 'pit_lake_status', task_handler=lookup, permission='pit.manage')
+
+@router.get('/api/v1/pit-lake/cross-section')
+def pit_lake_cross_section(req: Request, as_of: date | None = None, limit: int = Query(default=100, ge=1, le=500)):
+    import pit_lake_engine
+    def lookup(db, space, user):
+        panel = pit_lake_engine.query_lake_cross_section(as_of=as_of)
+        panel['items'] = panel['items'][:limit]
+        return reply(req, panel)
+    return authenticated(req, 'pit_lake_cross_section', task_handler=lookup, permission='pit.manage')
+
+@router.post('/api/v1/pit-lake/sync-plan')
+def pit_lake_sync_plan(req: Request, body: PitDatasetSubmit):
+    import pit_lake_engine
+    def plan(db, space, user):
+        return reply(req, pit_lake_engine.build_sync_plan(body.codes, body.start_date, body.end_date))
+    return authenticated(req, 'pit_lake_sync_plan', task_handler=plan, permission='pit.manage')
+
+@router.post('/api/v1/pit-lake/sync')
+def pit_lake_sync(req: Request, body: PitDatasetSubmit):
+    import pit_lake_engine
+    def run(db, space, user):
+        if not sample_access(space):
+            return reply(req, status=403, code='forbidden')
+        enabled = db.scalar(
+            text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),
+            dict(space=space),
+        )
+        if enabled is False:
+            return reply(req, status=409, code='SOURCE_DISABLED')
+        res = pit_lake_engine.sync_universe_incremental(body.codes, body.start_date, body.end_date)
+        audit(db, req, 'pit_lake_sync', user, space)
+        return reply(req, res)
+    return authenticated(req, 'pit_lake_sync', task_handler=run, permission='pit.manage')

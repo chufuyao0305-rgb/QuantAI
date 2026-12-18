@@ -6,6 +6,7 @@ import { useFormal } from './context'
 import { FormalPage, FormalPanel, Guard } from './components'
 import i18n from './i18n'
 import DailyHistory from '@/identity/DailyHistory'
+import { WatchlistGroupsPanel } from './features/market/watchlist-groups-panel'
 
 function describeError(e: unknown, t: (key: string) => string): string {
   if (typeof e === 'string' && i18n.exists(e, { ns: 'identity' })) return t(e)
@@ -46,7 +47,8 @@ export function WatchlistsPage() {
       desc={tf('desc.marketWatchlists')}
       status="live"
     >
-      <Guard perm="snapshots.manage">
+      <Guard perm="market.read">
+        <WatchlistGroupsPanel />
         {error && (
           <FormalPanel>
             <Alert

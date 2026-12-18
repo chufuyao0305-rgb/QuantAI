@@ -13,8 +13,8 @@ def run(check_live, config, *, timeout_seconds=300):
         raise ValueError('TRAIN_INVALID_INPUT')
     if not check_live():
         raise ValueError('TRAIN_STOPPED')
-    platform = Path(__file__).resolve().parents[2]
-    python = platform / '.venv-m0-qlib' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+    from engines import qlib_env
+    python = qlib_env.resolve_qlib_python()
     env = {k: v for k, v in os.environ.items() if k.upper() in
            {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATHEXT', 'SYSTEMDRIVE'}}
     with tempfile.TemporaryDirectory(prefix='quantai-train-') as directory:

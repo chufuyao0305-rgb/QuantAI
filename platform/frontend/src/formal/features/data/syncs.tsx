@@ -6,6 +6,7 @@ import { FormalPage, Guard } from '../../components'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { short, term } from '../shared'
+import { PitLakePanel } from './pit-lake-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -114,6 +115,7 @@ export function DataSyncsPage() {
       }
     >
       <Guard perm="snapshots.manage">
+        <PitLakePanel />
         <div className="formal-grid-2">
           <Panel title={tf('ui.syncTasks')} flush testId="data-sync-tasks">
             <Loadable loading={loading} error={error} reload={reload}>

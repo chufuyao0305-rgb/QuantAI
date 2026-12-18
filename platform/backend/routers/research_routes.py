@@ -53,6 +53,64 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
         audit(db, req, "deepseek_evidence_analyzed", user, space)
     return reply(req, report)
 
+class MultiAgentResearchRequest(BaseModel, extra="forbid"):
+    instrument_id: UUID
+    as_of: date | None = None
+    mode: Literal["offline_multi", "deepseek_multi"] = "offline_multi"
+    max_calls: int = Field(default=6, ge=2, le=8)
+
+@router.post("/api/v1/ai-research/multi-agent")
+def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
+    import ai_hallucination_guard
+    from engines import tradingagents
+    import live_model_budget
+    import research_evidence
+
+    def prepare(db, space, user):
+        authorized = sample_access(space)
+        try:
+            history = bars.history(db, space, authorized, body.instrument_id, None, "raw", None, body.as_of)
+        except (ValueError, OSError, KeyError):
+            return reply(req, status=409, code="ARTIFACT_INVALID")
+        if not history or not history.get("items"):
+            return reply(req, status=404, code="EVIDENCE_MISSING")
+        as_of_iso = (body.as_of or date.fromisoformat(str(history["items"][-1]["trade_date"])[:10])).isoformat()
+        evidence, _ = research_evidence.enrich_single_stock_evidence(db, space, body.instrument_id, history, as_of_iso)
+        return evidence, space, user
+
+    prepared = authenticated(req, "multi_agent_research", task_handler=prepare, permission="analyses.submit")
+    if not isinstance(prepared, tuple):
+        return prepared
+    evidence, space, user = prepared
+    live = body.mode == "deepseek_multi"
+    call_id = uuid4()
+    try:
+        if live:
+            live_model_budget.require_enabled()
+            with engine.begin() as budget_db:
+                live_model_budget.reserve(budget_db, call_id, 1536 * body.max_calls)
+        result = tradingagents.run_multi_agent(
+            lambda: True, evidence, output_limit=1536, max_calls=body.max_calls, live=live,
+            timeout_seconds=55 if live else 25,
+        )
+        if live:
+            usage = result.get("usage") or {}
+            with engine.begin() as budget_db:
+                live_model_budget.settle(budget_db, call_id, usage, 1536 * body.max_calls)
+    except ValueError as exc:
+        if live:
+            with engine.begin() as budget_db:
+                live_model_budget.release(budget_db, call_id)
+        code = str(exc)
+        status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
+        return reply(req, status=status, code=code)
+    result["hallucination_guard"] = ai_hallucination_guard.verify_market_report(
+        result.get("answer") or "", evidence.get("bars") or [], symbol=evidence.get("instrument")
+    )
+    with engine.begin() as db:
+        audit(db, req, "multi_agent_research_completed", user, space)
+    return reply(req, result)
+
 @router.post('/api/v1/analyses/precheck')
 def analysis_precheck(req: Request, body: analysis_prechecks.Input):
     def check(db,space,user):

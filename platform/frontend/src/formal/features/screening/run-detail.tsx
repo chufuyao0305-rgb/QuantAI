@@ -20,10 +20,16 @@ function useLabels() {
 /* ------------------------------------------------------------------ */
 type ScreenCandidate = {
   instrument_id: string
-  close: number
-  momentum: number
-  volume: number
+  close: number | null
+  momentum?: number
+  volume: number | null
   symbol?: string
+  name?: string
+  industry?: string
+  return_20?: number | null
+  pe_ttm?: number | null
+  pb_mrq?: number | null
+  composite_score?: number
   dataset_version_id?: string
 }
 
@@ -34,7 +40,7 @@ type ScreenTask = {
   status: string
   created_at: string
   error_code?: string | null
-  result?: { kind: string; total: number; as_of: string; candidates: ScreenCandidate[] } | null
+  result?: { kind: string; engine?: string; total: number; total_scanned?: number; as_of: string; candidates: ScreenCandidate[] } | null
 }
 
 export function ScreenRunDetailPage() {
@@ -113,34 +119,53 @@ export function ScreenRunDetailPage() {
                     pagination={false}
                     dataSource={candidates}
                     locale={{ emptyText: t('screenNone') }}
-                    columns={[
-                      {
-                        title: tf('ui.marketSymbol'),
-                        render: (_v, row) => (
-                          <Link to={'/stocks/' + row.instrument_id} className="qa-link">
-                            {row.symbol ?? row.instrument_id}
-                          </Link>
-                        ),
-                      },
-                      { title: t('screenClosePrice'), dataIndex: 'close', align: 'right' },
-                      { title: t('screenMomentum'), dataIndex: 'momentum', align: 'right' },
-                      { title: t('screenVolume'), dataIndex: 'volume', align: 'right' },
-                      {
-                        title: tf('ui.actions'),
-                        width: 140,
-                        render: (_v, row) =>
-                          row.dataset_version_id ? (
-                            <Button
-                              size="small"
-                              onClick={() => navigate('/ai-research/new?snapshot=' + row.dataset_version_id)}
-                            >
-                              {t('screenResearch')}
-                            </Button>
-                          ) : (
-                            '—'
-                          ),
-                      },
-                    ]}
+                    columns={
+                      task.result.kind === 'cross_section_screen'
+                        ? [
+                            {
+                              title: tf('ui.marketSymbol'),
+                              render: (_v, row) => (
+                                <Link to={'/stocks/' + row.instrument_id} className="qa-link qa-mono">
+                                  {row.symbol ?? row.instrument_id}{row.name ? ` · ${row.name}` : ''}
+                                </Link>
+                              ),
+                            },
+                            { title: 'Industry', dataIndex: 'industry' },
+                            { title: 'Score', dataIndex: 'composite_score', align: 'right', render: (v?: number) => (v !== undefined ? v.toFixed(4) : '—') },
+                            { title: t('screenClosePrice'), dataIndex: 'close', align: 'right', render: (v: number | null) => (v !== null ? v.toFixed(2) : '—') },
+                            { title: '20D Ret', dataIndex: 'return_20', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '—') },
+                            { title: 'PE_TTM', dataIndex: 'pe_ttm', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? v.toFixed(2) : '—') },
+                            { title: 'PB_MRQ', dataIndex: 'pb_mrq', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? v.toFixed(2) : '—') },
+                          ]
+                        : [
+                            {
+                              title: tf('ui.marketSymbol'),
+                              render: (_v, row) => (
+                                <Link to={'/stocks/' + row.instrument_id} className="qa-link">
+                                  {row.symbol ?? row.instrument_id}
+                                </Link>
+                              ),
+                            },
+                            { title: t('screenClosePrice'), dataIndex: 'close', align: 'right' },
+                            { title: t('screenMomentum'), dataIndex: 'momentum', align: 'right' },
+                            { title: t('screenVolume'), dataIndex: 'volume', align: 'right' },
+                            {
+                              title: tf('ui.actions'),
+                              width: 140,
+                              render: (_v, row) =>
+                                row.dataset_version_id ? (
+                                  <Button
+                                    size="small"
+                                    onClick={() => navigate('/ai-research/new?snapshot=' + row.dataset_version_id)}
+                                  >
+                                    {t('screenResearch')}
+                                  </Button>
+                                ) : (
+                                  '—'
+                                ),
+                            },
+                          ]
+                    }
                   />
                 )}
               </Panel>

@@ -13,18 +13,25 @@ PLATFORM=Path(__file__).resolve().parents[1]
 
 
 def environment():
+    from engines import qlib_env
     paths=['backend/engines/qlib_local.py','backend/engines/qlib_process.py',
+           'backend/engines/qlib_pipeline.py','backend/engines/feature_library.py',
            'backend/engines/predict_backtest_local.py','backend/engines/predict_backtest_process.py',
-           'backend/backtests.py','backend/backtest_metrics.py','experiments/m0/verify_qlib_pipeline.py',
+           'backend/backtests.py','backend/backtest_metrics.py',
            'backend/versioned_runs.py','backend/strategy_versions.py','backend/prediction_backtests.py',
-           'backend/engines/feature_contract.py',
-           'experiments/m0/verify_qlib_model_backtest.py','backend/engines/train_local.py',
-           'experiments/m0/requirements-qlib-win-py312.lock.txt']
-    distributions=importlib.metadata.distributions(path=[str(PLATFORM/'.venv-m0-qlib/Lib/site-packages')])
+           'backend/engines/feature_contract.py','backend/engines/train_local.py']
+    qlib_python = qlib_env.resolve_qlib_python()
+    venv_root = qlib_python.parent.parent
+    site_candidates = [
+        venv_root / 'Lib' / 'site-packages',
+        *(sorted((venv_root / 'lib').glob('python*/site-packages')) if (venv_root / 'lib').is_dir() else []),
+    ]
+    site_paths = [str(p) for p in site_candidates if p.is_dir()]
+    distributions = importlib.metadata.distributions(path=site_paths) if site_paths else importlib.metadata.distributions()
     packages={d.metadata['Name']:d.version for d in distributions if d.metadata['Name'].lower().replace('_','-') in ('pyqlib','lightgbm','pandas','numpy','scikit-learn')}
     if len(packages)!=5: raise ValueError('REPRODUCTION_ENVIRONMENT_UNAVAILABLE')
     return dict(adapter_hashes={p:sha256((PLATFORM/p).read_bytes()).hexdigest() for p in paths},packages=packages,
-                python_binary_sha256=sha256((PLATFORM/'.venv-m0-qlib/Scripts/python.exe').read_bytes()).hexdigest(),
+                python_binary_sha256=sha256(qlib_python.read_bytes()).hexdigest(),
                 application_python=sys.version.split()[0])
 
 

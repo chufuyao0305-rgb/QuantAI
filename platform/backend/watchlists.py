@@ -13,6 +13,28 @@ def create(db, space, owner, name):
         return dict(id=str(group), name=name, items=[])
 
 
+def rename_group(db, space, owner, group_id, name):
+    row = db.execute(text("""
+        SELECT id FROM watchlists WHERE id=:id AND workspace_id=:space AND owner_id=:owner FOR UPDATE
+    """), dict(id=group_id, space=space, owner=owner)).first()
+    if not row:
+        return "missing", None
+    conflict = db.scalar(text("""
+        SELECT id FROM watchlists WHERE workspace_id=:space AND owner_id=:owner AND name=:name AND id!=:id
+    """), dict(space=space, owner=owner, name=name, id=group_id))
+    if conflict:
+        return "GROUP_EXISTS", None
+    db.execute(text("UPDATE watchlists SET name=:name WHERE id=:id"), dict(name=name, id=group_id))
+    return "renamed", dict(id=str(group_id), name=name)
+
+
+def delete_group(db, space, owner, group_id):
+    row = db.execute(text("""
+        DELETE FROM watchlists WHERE id=:id AND workspace_id=:space AND owner_id=:owner RETURNING id
+    """), dict(id=group_id, space=space, owner=owner)).first()
+    return "deleted" if row else "missing"
+
+
 def groups(db, space, owner, authorized):
     params = dict(space=space, owner=owner, authorized=authorized)
     rows = db.execute(text("""SELECT id,name FROM watchlists WHERE workspace_id=:space

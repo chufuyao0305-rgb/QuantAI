@@ -8,6 +8,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Select, Alert } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { errorLabel } from '../shared'
+import { MultiAgentResearchPanel } from './multi-agent-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -33,9 +34,11 @@ export function AiNewPage() {
   const { tn, tf, t } = useLabels()
   const [search] = useSearchParams()
   const instrument = search.get('instrument')
-  const workflows = useLoad<{ active: string }>('analysis-workflows')
+  const workflows = useLoad<{ active: string; items?: { id: string; modes?: string[] }[] }>('analysis-workflows')
   const requestedWorkflow = search.get('workflow') ?? workflows.data?.active
   const workflow = requestedWorkflow || 'offline-evidence-v2'
+  const workflowMeta = (workflows.data?.items ?? []).find((w) => w.id === workflow)
+  const supportsLive = workflow === 'offline-evidence-v2' || Boolean(workflowMeta?.modes?.includes('deepseek_live'))
   const inputs = useLoad<{ items: ResearchInput[] }>('research-inputs')
   const models = useLoad<{ items: ModelOption[] }>('model-configs')
   const [snapshot, setSnapshot] = useState(search.get('snapshot') ?? '')
@@ -58,8 +61,8 @@ export function AiNewPage() {
 
   // Only the built-in v2 workflow has a live contract; any other selection falls back to offline.
   useEffect(() => {
-    if (workflow !== 'offline-evidence-v2') setMode('offline_contract')
-  }, [workflow])
+    if (!supportsLive) setMode('offline_contract')
+  }, [supportsLive])
 
   const snapshots = (inputs.data?.items ?? []).filter((v) => (mode === 'deepseek_live' || v.source_id === 'fixture') && v.manifest && v.instrument_id && (!instrument || v.instrument_id === instrument))
   const modelItems = models.data?.items ?? []
@@ -145,7 +148,7 @@ export function AiNewPage() {
             : t('admissionHint')}</p>
           <Select aria-label="Model transport" value={mode} onChange={setMode} disabled={busy} options={[
             { value: 'offline_contract', label: language === 'zh' ? '离线测试' : 'Offline test' },
-            { value: 'deepseek_live', label: 'DeepSeek Flash', disabled: workflow !== 'offline-evidence-v2' },
+            { value: 'deepseek_live', label: 'DeepSeek Flash', disabled: !supportsLive },
           ]} />
           <Loadable loading={inputs.loading || models.loading} error={inputs.error || models.error} reload={reloadAll}>
             {snapshots.length === 0 || modelItems.length === 0 ? (
@@ -221,6 +224,7 @@ export function AiNewPage() {
             />
           )}
         </Panel>
+        <MultiAgentResearchPanel defaultInstrument={instrument} />
       </Guard>
     </FormalPage>
   )

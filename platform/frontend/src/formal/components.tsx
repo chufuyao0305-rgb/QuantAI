@@ -62,7 +62,8 @@ export function FormalPanel({ children, flush }: { children: ReactNode; flush?: 
 export function Guard({ perm, children }: { perm?: string; children: ReactNode }) {
   const { can, role } = useFormal()
   const { t, i18n } = useTranslation('formal')
-  if (perm && !can(perm)) {
+  const allowed = !perm || can(perm) || (perm === 'market.read' && can('snapshots.manage'))
+  if (perm && !allowed) {
     const permKey = `perm.${perm}`
     const permLabel = i18n.exists(permKey, { ns: 'formal' }) ? t(permKey) : perm
     return (
