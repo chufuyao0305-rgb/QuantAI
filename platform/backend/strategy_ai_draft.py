@@ -199,19 +199,43 @@ def _call_deepseek_json(system_prompt: str, user_payload: dict) -> dict:
         raise ValueError('AI_DRAFT_INVALID') from None
 
 
+def _sanitize_dsl_params(raw: dict) -> dict:
+    allowed_keys = {
+        'entry_logic', 'entry_rules', 'exit_rules', 'rank_by', 'rank_order',
+        'top_n', 'hold_days', 'stop_loss_pct', 'take_profit_pct', 'max_position_weight',
+    }
+    cleaned = {k: v for k, v in raw.items() if k in allowed_keys}
+    for int_key in ('top_n', 'hold_days'):
+        if int_key in cleaned and isinstance(cleaned[int_key], (int, float)) and not isinstance(cleaned[int_key], bool):
+            cleaned[int_key] = int(round(cleaned[int_key]))
+    for rules_key in ('entry_rules', 'exit_rules'):
+        if isinstance(cleaned.get(rules_key), list):
+            cleaned[rules_key] = [
+                {k: r[k] for k in ('indicator', 'op', 'value') if k in r}
+                for r in cleaned[rules_key]
+                if isinstance(r, dict)
+            ]
+    return cleaned
+
+
 def generate_draft(body: DraftRequest) -> dict:
     if body.mode == 'offline':
         return _offline_draft(body.prompt, body.name)
     sys_msg = (
-        '你是量化策略 DSL 生成器。严格输出 JSON 对象，包含字段 name, params, rationale(字符串数组), warnings(字符串数组)。'
-        f'params 仅允许使用指标 {list(strategy_dsl.INDICATORS)}，排序指标 {list(strategy_dsl.RANK_INDICATORS)}，'
+        '你是量化策略 DSL 生成器。严格输出 JSON 对象，顶层仅包含 name(字符串), params(对象), rationale(字符串数组), warnings(字符串数组)。'
+        'params 必须严格符合以下结构：'
+        '{"entry_logic":"all"|"any","entry_rules":[{"indicator":...,"op":...,"value":数值}],'
+        '"exit_rules":[{"indicator":...,"op":...,"value":数值}],"rank_by":...,"rank_order":"desc"|"asc",'
+        '"top_n":整数(1..20),"hold_days":整数(1..60),"stop_loss_pct":小数(0.01..0.5或null),'
+        '"take_profit_pct":小数(0.02..2.0或null),"max_position_weight":小数(0.05..1.0)}。'
+        f'仅允许指标 {list(strategy_dsl.INDICATORS)}，排序指标 {list(strategy_dsl.RANK_INDICATORS)}，'
         f'操作符 {list(strategy_dsl.OPS)}。禁止输出任何代码或额外字段。'
     )
     raw = _call_deepseek_json(sys_msg, dict(prompt=body.prompt, preferred_name=body.name))
     if not isinstance(raw, dict) or not isinstance(raw.get('params'), dict):
         raise ValueError('AI_DRAFT_INVALID')
     try:
-        validation, validated = _validation_report(raw['params'])
+        validation, validated = _validation_report(_sanitize_dsl_params(raw['params']))
     except Exception:
         raise ValueError('AI_DRAFT_INVALID') from None
     draft_name = (body.name or str(raw.get('name') or '')).strip() or 'AI Live DSL Draft'

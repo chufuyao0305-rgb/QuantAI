@@ -63,14 +63,17 @@ def quantitative_summary(bars: list[dict]) -> dict:
 
 def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> list[dict]:
     """Load strictly point-in-time (`disclosed_at <= as_of`) financial disclosures."""
-    inst = db.execute(
-        text("SELECT local_symbol, market, name FROM instruments WHERE id=:id AND workspace_id=:space"),
-        dict(id=instrument_id, space=space),
-    ).first()
-    if inst is None:
+    import market_reference
+    import pit_backtest
+
+    rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
+    if not rows:
         return []
+    inst = rows[0]
     try:
-        bundle = stock_research.fundamental_disclosures(db, space, inst.local_symbol, market=inst.market)
+        bundle = stock_research.fundamental_disclosures(
+            db, space, inst["local_symbol"], max(limit, 8), pit_backtest.load, market=inst.get("market")
+        )
     except Exception:
         return []
     as_of_iso = str(as_of)[:10]

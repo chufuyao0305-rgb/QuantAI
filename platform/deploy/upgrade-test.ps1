@@ -63,7 +63,15 @@ function Invoke-Checked([string]$Label, [scriptblock]$Action) {
         Write-Host "[DryRun] $Label" -ForegroundColor Yellow
         return
     }
-    & $Action
+    # 原生命令（docker/tar/scp）会把进度写到 stderr；在 Stop 模式下会被误判为终止错误，
+    # 因此此处放宽为 Continue，仅以退出码判定成败。
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Action
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "$Label 失败（退出码 $LASTEXITCODE）"
     }
@@ -75,7 +83,14 @@ function Invoke-RemoteBash([string]$ScriptText, [string]$Label) {
         Write-Host "[DryRun] SSH $RemoteTarget ($Label):`n$lf" -ForegroundColor Yellow
         return
     }
-    $lf | & ssh -p $RemotePort $RemoteTarget "bash -s"
+    # 远端 docker compose 同样把进度写到 stderr，需放宽 ErrorActionPreference 避免被误判为终止错误
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lf | & ssh -p $RemotePort $RemoteTarget "bash -s"
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "远端执行失败：$Label（退出码 $LASTEXITCODE）"
     }

@@ -610,8 +610,16 @@ def sync_universe_incremental(
         def _default_fetch(inst: str, s: date, e: date) -> list[dict]:
             parts = inst.split(":")
             raw_code = f"{parts[2]}.{parts[1]}" if len(parts) == 3 and parts[0] == "CN" else inst
-            rows = astock_market.fetch_tencent_bars(raw_code, s, e)
-            return [dict(r, instrument_id=inst) for r in rows]
+            rows = astock_market.tencent_daily(raw_code, s, e, adjust="")
+            out: list[dict] = []
+            for r in rows:
+                item = dict(r, instrument_id=inst)
+                if "volume" not in item and "volume_shares" in item:
+                    item["volume"] = item["volume_shares"]
+                if "amount" not in item and "amount_cny" in item:
+                    item["amount"] = item["amount_cny"]
+                out.append(item)
+            return out
 
         fetch_bars = _default_fetch
 

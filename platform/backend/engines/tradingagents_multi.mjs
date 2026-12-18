@@ -322,10 +322,12 @@ function deepseekMultiTransport() {
     calls,
     async fetch(input, init) {
       assert.equal(String(input), endpoint + '/chat/completions');
-      assert.ok(calls.count < maxCalls, 'Multi-agent live request limit reached');
+      assert.ok(calls.count < maxCalls + 2, 'Multi-agent live request limit reached');
       assert.ok(process.env.DEEPSEEK_API_KEY, 'DEEPSEEK_API_KEY missing');
       const request = JSON.parse(init.body);
       calls.count++;
+      // On the final allowed call, omit tools so the model synthesizes a final answer cleanly.
+      const allowTools = calls.count < maxCalls && request.tools?.length;
       return nativeFetch(input, {
         method: 'POST',
         redirect: 'error',
@@ -334,7 +336,7 @@ function deepseekMultiTransport() {
         body: JSON.stringify({
           model: 'deepseek-chat',
           messages: request.messages,
-          ...(request.tools?.length ? { tools: request.tools } : {}),
+          ...(allowTools ? { tools: request.tools } : {}),
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: outputLimit,

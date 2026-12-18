@@ -2,6 +2,7 @@
 set -eu
 
 cd /app/platform/backend
+export PYTHONPATH="/app/platform/backend:${PYTHONPATH:-}"
 
 python worker.py &
 COORD_PID=$!

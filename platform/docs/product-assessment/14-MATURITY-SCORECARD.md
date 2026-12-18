@@ -1,6 +1,6 @@
 # 14 — 产品成熟度量化评分卡与 10 项核心指标
 
-> **分析阶段**：阶段 8（综合量化定级）
+> **分析阶段**：阶段 8（综合量化定级）+ 最新源码重评（`HEAD: b6d5f42`，2026-12-18）
 > **评估纪律与口径**：
 > 1. 严格遵循任务书第七、八部分定义的 **L0—L5 成熟度等级**与折算分值：`L0 = 0`、`L1 = 20`、`L2 = 40`、`L3 = 65`、`L4 = 85`、`L5 = 100`。
 > 2. **静态源码分析上限纪律**：在未完成真实环境长稳压测与全量运行时验证前，单模块最高只评 `L4`（不得评 `L5`）；依赖真实外部接口与运行时负载的项目明确归入 **未验证项（`U`）**，不作为已完成加分，也不无说明地计为缺失。
@@ -8,7 +8,38 @@
 
 ---
 
-## 一、10 大维度与 31 个子模块成熟度明细表
+## 零、10 维度最新重评对比表（基于真实源码核实，`HEAD: b6d5f42`）
+
+> 覆盖自初评基线（`fbe7443`，34.3/100）至 `b6d5f42` 期间落地的全部路线图 GAP 修复与新模块（`0505a7f` → `b6d5f42`）。
+
+| # | 评估维度 | 权重 | 初评基线 | 最新重评 | 变化 | 关键源码核实依据（真实落地证据） |
+| :-: | --- | :---: | :---: | :---: | :---: | --- |
+| 1 | **金融数据中心** | 15% | 36.00 (L2) | **65.00 (L3)** | **+29.00** | `pit_lake_engine.py`（DuckDB+Polars 列式引擎、断点增量同步、严格 `as_of`/`disclosed_at` PIT 语义）、`data_compliance.py`（S/B/C/D 合规分级）、`official_market_data.py`（中证/申万官方数据）、`reference_cache.py`（Redis 缓存）；修复 `DC-01` 与 `DC-02` |
+| 2 | **市场行情及个股研究** | 8% | 33.00 (L2) | **65.00 (L3)** | **+32.00** | `market_overview.py`（全市场涨跌分布、申万行业板块聚合、涨跌幅/成交额榜单）、`market_stream.py`（SSE 实时行情流 + PIT 湖回退）、`news_events.py`、`watchlists.py` 分组；前端补齐 `market-overview-panel.tsx`、`live-ticker-bar.tsx`、`watchlist-groups-panel.tsx` 与 K 线图 |
+| 3 | **智能选股** | 7% | 20.00 (L1) | **65.00 (L3)** | **+45.00** | `screens.py` 新增 `execute_cross_section`（多因子权重、标准化、区间筛选），对接 `pit_lake_engine.py` 横截面快照；前端新增 `cross-section-panel.tsx` |
+| 4 | **AI 投研** | 15% | 40.50 (L2) | **71.00 (L3)** | **+30.50** | `engines/tradingagents_multi.mjs`（激活 `builtinCatalog` 4 类专家 Agent + 16 skills + 本地只读 PIT 工具，支持 `offline_multi`/`deepseek_multi`）、`ai_hallucination_guard.py`（日期/价格幻觉护栏）、`research_evidence.py`；修复 `live_model_budget.py` 预算漏洞 |
+| 5 | **量化研究** | 15% | 34.25 (L2) | **70.00 (L3)** | **+35.75** | `046_pit_real_datasets.py` + `datasets.py` 解除 `SYNTH_*` 锁定，支持真实 A 股 `pit_real`；`engines/feature_library.py`（Alpha158 风格因子集 + 无 `eval` 安全 AST 求值）、`factor_eval.py`（IC/Rank IC/ICIR/分层/换手检验）；`engines/qlib_env.py` 与 `qlib_pipeline.py` 解耦 `experiments/m0` |
+| 6 | **策略及回测** | 15% | 39.50 (L2) | **71.00 (L3)** | **+31.50** | `048_dsl_strategy.py` + `strategy_dsl.py`（声明式多条件 DSL，无 `eval/exec`，含止盈止损与仓位上限）、`cn_market_rules.py`（100 股手数、T+1、分板块涨跌停、印花税、最低佣金、滑点）、`backtest_engine_unified.py`（统一 `unified_summary` 指标口径并接入对比）；修复停牌崩溃与市值归零 |
+| 7 | **AI + 量化融合** | 10% | 7.00 (L1) | **65.00 (L3)** | **+58.00** | `research_evidence.py` 与 `tradingagents_multi.mjs` 让 AI 读取真实量化指标与 PIT 披露；`joint_screens.py` 打通真实预测与分歧保留；`strategy_ai_draft.py` 落地闭环 B（自然语言→校验通过的 `dsl_rules` 草稿 + 回测诊断） |
+| 8 | **投资组合、模拟交易及风控** | 5% | 31.50 (L2) | **71.00 (L3)** | **+39.50** | `paper.py` 解除合成股限制；`051_strategy_deployments.py` + `strategy_deployments.py`（策略自动驱动模拟账户）；`portfolio_attribution.py`（申万 PIT 行业暴露、HHI、Brinson-Fachler 归因 fail-closed）、`portfolio_optimize.py`、`portfolio_risk.py`；`047_alert_webhooks.py` + `alert_webhooks.py`（企微/飞书/Generic + SSRF 防护） |
+| 9 | **产品交互及业务闭环** | 5% | 36.25 (L2) | **70.00 (L3)** | **+33.75** | 前端 `src/formal/features/` 模块化拆分完成，删除 `pages2/3/4.tsx` 与 `extra.tsx` 巨石；`052_market_read_permission.py` 修复 `viewer` 权限、`049_user_preferences.py` 用户偏好；5 大核心业务闭环在源码层面均已支持真实 A 股贯通 |
+| 10 | **技术架构及平台工程** | 5% | 72.00 (L3+) | **85.00 (L4)** | **+13.00** | `app.py` 拆分为 12 个 `routers/*.py` 模块；`worker.py` 多队列分类并发；`050_open_api_tokens.py` + `open_api.py`（只读 OpenAPI 与 MCP Server）；补齐 20+ 专项后端测试及 `deploy/Dockerfile`、`docker-compose.test.yml`、Linux `systemd` 资源上限 |
+| — | **综合产品成熟度（加权）** | **100%** | **34.3 (L2)** | **69.1 (L3)** | **+34.8** | **从“强治理骨架 + 合成演示内核（L2）”跃升为“真实 A 股全链路能力完备（L3）”** |
+
+\[
+\begin{aligned}
+S_{\text{new}} &= 0.15 \times 65 + 0.08 \times 65 + 0.07 \times 65 + 0.15 \times 71 + 0.15 \times 70 \\
+&\quad + 0.15 \times 71 + 0.10 \times 65 + 0.05 \times 71 + 0.05 \times 70 + 0.05 \times 85 \\
+&= 9.75 + 5.20 + 4.55 + 10.65 + 10.50 + 10.65 + 6.50 + 3.55 + 3.50 + 4.25 \\
+&= \mathbf{69.10 / 100 \quad (\text{综合成熟度定级：L3})}
+\end{aligned}
+\]
+
+> **待运行验证项（`U`，静态源码上限约束不评 `L5`）**：① 5000+ A 股全量 PIT 湖长期增量同步的外部接口限流与恢复；② `tradingagents_multi.mjs` 在 `deepseek_multi` 实网模式下的耗时、费用与幻觉拦截率；③ `portfolio_attribution.py` 在 `quantai-benchmark-sync.timer` 长期运行下的中证/申万数据完整度；④ 多队列 Worker、SSE 实时流及容器化部署的高并发与长稳压测。
+
+---
+
+## 一、初评基线：10 大维度与 31 个子模块成熟度明细表（`fbe7443` 历史存档）
 
 | # | 评估维度（任务书权重） | 子模块 | 子模块权重 | 成熟度 | 折算分 | 维度得分 | 核心评分依据（真实源码证据） |
 | :-: | --- | --- | :---: | :---: | :---: | :---: | --- |
