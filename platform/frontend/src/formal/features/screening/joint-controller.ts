@@ -1,0 +1,307 @@
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { useFormal } from '../../context'
+import i18n from '../../i18n'
+import { errorKey } from '../shared'
+import type {
+  DraftIndex,
+  JointDetail,
+  JointDraft,
+  JointEntry,
+  JointModel,
+  JointQuote,
+  MapVersion,
+  Prediction,
+} from './joint-types'
+
+export function useJointLabels() {
+  const { t: tn } = useTranslation('translation')
+  const { t: tf } = useTranslation('formal')
+  const { t, i18n: instance } = useTranslation()
+  return { tn, tf, t, instance }
+}
+
+export function useJointController() {
+  const { api, onExpired, can } = useFormal()
+  const { tn, tf, t, instance } = useJointLabels()
+  const i18nInstance = instance
+  const canMap = can('joint.mapping.manage')
+  const [predictions, setPredictions] = useState<Prediction[]>([])
+  const [maps, setMaps] = useState<MapVersion[]>([])
+  const [models, setModels] = useState<JointModel[]>([])
+  const [prediction, setPrediction] = useState('')
+  const [map, setMap] = useState('')
+  const [model, setModel] = useState('')
+  const [limit, setLimit] = useState(3)
+  const [language, setLanguage] = useState('zh')
+  const [name, setName] = useState('')
+  const [weight, setWeight] = useState('0.8')
+  const [up, setUp] = useState(75)
+  const [down, setDown] = useState(25)
+  const [flat, setFlat] = useState(50)
+  const [revision, refresh] = useState(0)
+  const [items, setItems] = useState<JointEntry[]>()
+  const [cursor, setCursor] = useState<string | null>(null)
+  const [drafts, setDrafts] = useState<DraftIndex[]>([])
+  const [draftCursor, setDraftCursor] = useState<string | null>(null)
+  const [quote, setQuote] = useState<JointQuote>()
+  const [view, setView] = useState<JointDetail>()
+  const [draftView, setDraftView] = useState<JointDraft>()
+  const [selection, setSelection] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [mode, setMode] = useState('offline_contract')
+  const [error, setError] = useState('')
+  const submitKey = useRef(crypto.randomUUID())
+  const draftKeys = useRef(new Map<string, string>())
+  const asOf = predictions.find((p) => p.id === prediction)?.as_of ?? ''
+  const body = {
+    prediction_id: prediction,
+    mapping_version_id: map,
+    model_config_version_id: model,
+    as_of: asOf,
+    candidate_limit: limit,
+    language,
+    mode,
+  }
+  const signature = JSON.stringify(body)
+  const reason = (code: string | null) => (code && i18n.exists(code, { ns: 'identity' }) ? t(code) : t('jointMissing'))
+  const fail = (e: unknown) => {
+    const code = errorKey(e, onExpired, 'jointError')
+    if (code) setError(code)
+  }
+
+  useEffect(() => {
+    setQuote(undefined)
+    submitKey.current = crypto.randomUUID()
+  }, [signature])
+
+  useEffect(() => {
+    let active = true
+    Promise.all([
+      api<{ items: Prediction[] }>('predictions'),
+      api<{ items: MapVersion[] }>('joint-mappings'),
+      api<{ items: JointModel[] }>('model-configs'),
+      api<{ items: JointEntry[]; next_cursor: string | null }>('joint-screens'),
+      api<{ items: DraftIndex[]; next_cursor: string | null }>('joint-drafts'),
+    ])
+      .then(([p, m, c, r, d]) => {
+        if (!active) return
+        setPredictions(p.items)
+        setMaps(m.items)
+        setModels(c.items)
+        setItems(r.items)
+        setCursor(r.next_cursor)
+        setDrafts(d.items)
+        setDraftCursor(d.next_cursor)
+      })
+      .catch((e) => {
+        if (active) fail(e)
+      })
+    return () => {
+      active = false
+    }
+  }, [api, onExpired, revision])
+
+  useEffect(() => {
+    if (!items?.some((r) => ['queued', 'running', 'cancel_requested'].includes(r.status))) return
+    const timer = setTimeout(() => refresh((n) => n + 1), 2500)
+    return () => clearTimeout(timer)
+  }, [items])
+
+  useEffect(() => {
+    const reload = () => refresh((n) => n + 1)
+    window.addEventListener('quantai-ml-refresh', reload)
+    return () => window.removeEventListener('quantai-ml-refresh', reload)
+  }, [])
+
+  async function saveMap() {
+    setBusy(true)
+    setError('')
+    try {
+      const saved = await api<MapVersion>('joint-mappings', {
+        name,
+        quant_weight: weight,
+        up_session: up,
+        down_session: down,
+        flat_session: flat,
+      })
+      setMap(saved.id)
+      setName('')
+      refresh((n) => n + 1)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function precheck() {
+    setBusy(true)
+    setError('')
+    setQuote(undefined)
+    try {
+      setQuote(await api<JointQuote>('joint-screens/precheck', body))
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submit() {
+    if (!quote) return
+    setBusy(true)
+    setError('')
+    try {
+      await api('joint-screens', { ...body, precheck_token: quote.precheck_token }, submitKey.current)
+      submitKey.current = crypto.randomUUID()
+      setQuote(undefined)
+      refresh((n) => n + 1)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function open(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      setView(await api<JointDetail>('joint-screens/' + id))
+      setSelection([])
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    const inspect = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail
+      if (typeof id === 'string') void open(id)
+    }
+    window.addEventListener('quantai-joint-open', inspect)
+    return () => window.removeEventListener('quantai-joint-open', inspect)
+  }, [api, onExpired])
+
+  async function cancel(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      await api('joint-screens/' + id + '/cancel', { reason: 'user_request' })
+      refresh((n) => n + 1)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function createDraft() {
+    if (!view?.result) return
+    const instruments = view.result.joint_order.filter((s) => selection.includes(s))
+    const draftSignature = view.task_id + instruments.join(',')
+    const key = draftKeys.current.get(draftSignature) ?? crypto.randomUUID()
+    draftKeys.current.set(draftSignature, key)
+    setBusy(true)
+    setError('')
+    try {
+      const draft = await api<JointDraft>('joint-screens/' + view.task_id + '/drafts', { instruments }, key)
+      draftKeys.current.delete(draftSignature)
+      setView(undefined)
+      setDraftView(draft)
+      refresh((n) => n + 1)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function openDraft(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      setDraftView(await api<JointDraft>('joint-drafts/' + id))
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function download(id: string) {
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/api/v1/joint-screens/' + id + '/export')
+      if (response.status === 401) throw 'expired'
+      if (!response.ok) throw 'jointError'
+      const url = URL.createObjectURL(await response.blob())
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'joint-screen.json'
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (e) {
+      fail(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadMoreRuns() {
+    if (!cursor) return
+    try {
+      const next = await api<{ items: JointEntry[]; next_cursor: string | null }>('joint-screens?before=' + cursor)
+      setItems((old) => [
+        ...(old ?? []),
+        ...next.items.filter((n) => !old?.some((o) => o.task_id === n.task_id)),
+      ])
+      setCursor(next.next_cursor)
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  async function loadMoreDrafts() {
+    if (!draftCursor) return
+    try {
+      const next = await api<{ items: DraftIndex[]; next_cursor: string | null }>('joint-drafts?before=' + draftCursor)
+      setDrafts((old) => [...old, ...next.items.filter((n) => !old.some((o) => o.id === n.id))])
+      setDraftCursor(next.next_cursor)
+    } catch (e) {
+      fail(e)
+    }
+  }
+
+  const numeric = (value: number | null) =>
+    value === null
+      ? '—'
+      : new Intl.NumberFormat(i18nInstance.language === 'zh' ? 'zh-CN' : 'en-US', { maximumFractionDigits: 6 }).format(
+          value,
+        )
+
+  const runs = items ?? []
+  const done = runs.filter((r) => r.status === 'succeeded').length
+  const active = runs.filter((r) => ['queued', 'running', 'cancel_requested'].includes(r.status)).length
+  const canSubmit = !busy && !!prediction && !!map && !!model && Number.isInteger(limit) && limit >= 1 && limit <= 5
+
+  return {
+    tn, tf, t, canMap,
+    predictions, maps, models,
+    prediction, setPrediction, map, setMap, model, setModel,
+    limit, setLimit, language, setLanguage,
+    name, setName, weight, setWeight, up, setUp, down, setDown, flat, setFlat,
+    items, runs, done, active, cursor, drafts, draftCursor,
+    quote, view, setView, draftView, setDraftView, selection, setSelection,
+    busy, mode, setMode, error, setError, asOf, canSubmit, reason, numeric,
+    reload: () => {
+      setError('')
+      refresh((n) => n + 1)
+    },
+    saveMap, precheck, submit, open, cancel, createDraft, openDraft, download, loadMoreRuns, loadMoreDrafts,
+  }
+}

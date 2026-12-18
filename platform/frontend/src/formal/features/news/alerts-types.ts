@@ -105,6 +105,9 @@ export type InboxNotice = {
 export type AlertEntry = { id: string; integrity_valid: boolean; alert: AlertDetail | null }
 export type EvaluationEntry = { task_id: string; status: string; integrity_valid: boolean }
 export type InboxEntry = { id: string; integrity_valid: boolean; notification: InboxNotice | null }
+export type AccountEntry = { id: string; name: string; integrity_valid: boolean }
+export type AlertRuleEntry = { id: string; name: string; integrity_valid: boolean; rule: AlertRule | null }
+export type ImportTask = { id: string; status: string; public: boolean }
 
 export const NEWS_INSTRUMENTS = ['SYNTH_0', 'SYNTH_1', 'SYNTH_2', 'SYNTH_3']
 export const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
@@ -114,3 +117,11 @@ export const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
 export const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'
 export const newsLabelKey = (n: NewsArticle) => (isPublicNews(n) ? 'm4c_cnlabel_' : 'm4c_label_') + n.annotation.label
 export const shanghaiNow = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 19)
+export const isPendingStatus = (s: string) => ['queued', 'running', 'cancel_requested'].includes(s)
+
+export function statusColor(status: string): string | undefined {
+  if (status === 'succeeded' || status === 'complete' || status === 'filled' || status === 'enabled') return 'success'
+  if (['failed', 'cancelled', 'error', 'blocked'].includes(status)) return 'error'
+  if (['queued', 'running', 'cancel_requested', 'retry_wait', 'partial', 'open'].includes(status)) return 'processing'
+  return undefined
+}
