@@ -61,14 +61,28 @@ def _load_meta_map(root: Path) -> dict[str, dict]:
     out: dict[str, dict] = {}
     if not meta_dir.exists():
         return out
+    bulk = meta_dir / "_market_meta.json"
+    if bulk.exists():
+        try:
+            data = json.loads(bulk.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(v, dict):
+                        out[str(k)] = dict(v)
+        except (ValueError, OSError):
+            pass
     for path in meta_dir.glob("*.json"):
+        if path.name == "_market_meta.json":
+            continue
         try:
             m = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             continue
         inst = m.get("instrument")
         if inst:
-            out[str(inst)] = m
+            base = out.get(str(inst), {})
+            base.update(m)
+            out[str(inst)] = base
     return out
 
 
@@ -85,17 +99,21 @@ def _compute_metrics_polars(
     if bars_df.height == 0:
         return []
 
+    cols_to_cast = [
+        pl.col("date").cast(pl.Utf8).str.slice(0, 10).alias("date"),
+        pl.col("instrument_id").cast(pl.Utf8),
+        pl.col("open").cast(pl.Float64),
+        pl.col("high").cast(pl.Float64),
+        pl.col("low").cast(pl.Float64),
+        pl.col("close").cast(pl.Float64),
+        pl.col("volume").cast(pl.Float64),
+    ]
+    if "amount" in bars_df.columns:
+        cols_to_cast.append(pl.col("amount").cast(pl.Float64))
     df = (
-        bars_df.with_columns(
-            pl.col("date").cast(pl.Utf8).str.slice(0, 10).alias("date"),
-            pl.col("instrument_id").cast(pl.Utf8),
-            pl.col("open").cast(pl.Float64),
-            pl.col("high").cast(pl.Float64),
-            pl.col("low").cast(pl.Float64),
-            pl.col("close").cast(pl.Float64),
-            pl.col("volume").cast(pl.Float64),
-        )
+        bars_df.with_columns(*cols_to_cast)
         .filter((pl.col("date") <= as_of_iso) & (pl.col("close") > 0))
+        .unique(subset=["instrument_id", "date"], keep="last")
         .sort(["instrument_id", "date"])
     )
     if df.height == 0:
@@ -708,4 +726,142 @@ def sync_universe_incremental(
         rows_written=rows_written,
         start_date=start_date.isoformat(),
         end_date=end_date.isoformat(),
+    )
+
+
+def sync_market_tdx_range(
+    start_date: date,
+    end_date: date,
+    *,
+    refresh_meta: bool = True,
+    force: bool = False,
+    a_shares_only: bool = True,
+    check_live: Callable[[], bool] | None = None,
+) -> dict:
+    """Full-market (5,500+ A-share) incremental sync via Tongdaxin official post-close daily zip packages.
+
+    - Stores one immutable Parquet file per trading day (`bars/_tdx_day_YYYYMMDD.parquet`),
+      avoiding 5,500 per-stock HTTP calls and making checkpoint resume automatic.
+    - Optionally refreshes bulk stock names/suspension metadata via Tencent `market_snapshot('all')`
+      into `meta/_market_meta.json`.
+    """
+    import time
+    import astock_market
+
+    t0 = time.monotonic()
+    root = pit_lake.lake_root()
+    bars_dir = root / "bars"
+    meta_dir = root / "meta"
+    bars_dir.mkdir(parents=True, exist_ok=True)
+    meta_dir.mkdir(parents=True, exist_ok=True)
+
+    bulk_path = meta_dir / "_market_meta.json"
+    bulk_meta: dict[str, dict] = {}
+    if bulk_path.exists():
+        try:
+            loaded = json.loads(bulk_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                bulk_meta = loaded
+        except (ValueError, OSError):
+            bulk_meta = {}
+
+    meta_refreshed = 0
+    meta_error: str | None = None
+    if refresh_meta:
+        try:
+            snap = astock_market.market_snapshot("all")
+            for item in snap:
+                inst = item["instrument_id"]
+                cur = bulk_meta.get(inst, {})
+                cur["instrument"] = inst
+                if item.get("name"):
+                    cur["name"] = item["name"]
+                cur["suspended"] = bool(item.get("suspended"))
+                bulk_meta[inst] = cur
+            meta_refreshed = len(snap)
+        except Exception as exc:
+            meta_error = str(exc)[:160]
+
+    synced_days: list[str] = []
+    skipped_cached: list[str] = []
+    skipped_holidays: list[str] = []
+    failed_days: list[dict] = []
+    total_rows = 0
+    max_synced_iso: str | None = None
+
+    day = start_date
+    while day <= end_date:
+        if check_live is not None and not check_live():
+            break
+        if day.weekday() >= 5:
+            day += timedelta(days=1)
+            continue
+        iso = day.isoformat()
+        ymd = iso.replace("-", "")
+        day_path = bars_dir / f"_tdx_day_{ymd}.parquet"
+        if day_path.exists() and day_path.stat().st_size > 0 and not force:
+            skipped_cached.append(iso)
+            if max_synced_iso is None or iso > max_synced_iso:
+                max_synced_iso = iso
+            day += timedelta(days=1)
+            continue
+        try:
+            rows = astock_market.tdx_daily_package(day, a_shares_only=a_shares_only)
+            if rows is None:
+                skipped_holidays.append(iso)
+            elif rows:
+                pit_lake._write_parquet(day_path, [
+                    dict(
+                        instrument_id=r["instrument_id"],
+                        date=r["date"],
+                        open=r["open"],
+                        high=r["high"],
+                        low=r["low"],
+                        close=r["close"],
+                        volume=r["volume"],
+                        amount=r["amount"],
+                    )
+                    for r in rows
+                ])
+                total_rows += len(rows)
+                synced_days.append(iso)
+                if max_synced_iso is None or iso > max_synced_iso:
+                    max_synced_iso = iso
+                for r in rows:
+                    inst = r["instrument_id"]
+                    cur = bulk_meta.get(inst, {"instrument": inst})
+                    if r.get("name") and not cur.get("name"):
+                        cur["name"] = r["name"]
+                    prev_max = cur.get("bars_max")
+                    if prev_max is None or iso > prev_max:
+                        cur["bars_max"] = iso
+                    prev_min = cur.get("bars_min")
+                    if prev_min is None or iso < prev_min:
+                        cur["bars_min"] = iso
+                    bulk_meta[inst] = cur
+        except Exception as exc:
+            failed_days.append(dict(date=iso, error=str(exc)[:180]))
+        day += timedelta(days=1)
+
+    if bulk_meta:
+        pit_lake._atomic_write_bytes(
+            bulk_path,
+            json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
+        )
+
+    return dict(
+        engine=engine_capabilities()["primary"],
+        source="tdx_daily_package+tencent_snapshot",
+        start_date=start_date.isoformat(),
+        end_date=end_date.isoformat(),
+        synced_days=synced_days,
+        skipped_cached=skipped_cached,
+        skipped_holidays=skipped_holidays,
+        failed_days=failed_days,
+        total_rows_written=total_rows,
+        meta_refreshed=meta_refreshed,
+        meta_total=len(bulk_meta),
+        meta_error=meta_error,
+        latest_trade_date=max_synced_iso,
+        elapsed_sec=round(time.monotonic() - t0, 2),
     )

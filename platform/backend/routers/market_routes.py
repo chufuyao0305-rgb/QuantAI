@@ -387,3 +387,48 @@ def pit_lake_sync(req: Request, body: PitDatasetSubmit):
         audit(db, req, 'pit_lake_sync', user, space)
         return reply(req, res)
     return authenticated(req, 'pit_lake_sync', task_handler=run, permission='pit.manage')
+
+
+class MarketLakeSyncRequest(BaseModel, extra="forbid"):
+    start_date: date
+    end_date: date
+    refresh_meta: bool = True
+    force: bool = False
+
+
+@router.get('/api/v1/market/snapshot')
+def get_market_snapshot(
+    req: Request,
+    board: Literal["all", "kcb", "cyb", "bj"] = "all",
+    limit: int = Query(default=200, ge=1, le=6000),
+):
+    import astock_market
+
+    def lookup(db, space, user):
+        rows = astock_market.market_snapshot(board=board)
+        return reply(req, dict(
+            source="tencent_market_snapshot",
+            board=board,
+            total=len(rows),
+            items=rows[:limit],
+        ))
+    return authenticated(req, 'market_snapshot', task_handler=lookup, permission='market.read')
+
+
+@router.post('/api/v1/pit-lake/sync-market')
+def pit_lake_sync_market(req: Request, body: MarketLakeSyncRequest):
+    import pit_lake_engine
+
+    def run(db, space, user):
+        if body.end_date < body.start_date or (body.end_date - body.start_date).days > 60:
+            return reply(req, status=422, code='invalid')
+        res = pit_lake_engine.sync_market_tdx_range(
+            body.start_date,
+            body.end_date,
+            refresh_meta=body.refresh_meta,
+            force=body.force,
+        )
+        audit(db, req, 'pit_lake_sync_market', user, space)
+        return reply(req, res)
+    return authenticated(req, 'pit_lake_sync_market', task_handler=run, permission='pit.manage')
+
