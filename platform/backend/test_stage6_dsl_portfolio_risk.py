@@ -185,6 +185,13 @@ def test_dsl_strategy_pit_backtest_and_real_portfolio_risk_api(client):
     assert minvar["max_weight_limit"] == 0.5
     assert max(minvar["proposed"]["weights"].values()) <= 0.5 + 1e-6
     assert minvar["proposed"]["annual_volatility"] <= minvar["current"]["annual_volatility"] + 1e-6
+    # Brinson must not emit numbers without real benchmark sector inputs (no flat placeholder).
+    attr = client.get(f"/api/v1/portfolios/{port['id']}/attribution?benchmark=000300")
+    assert attr.status_code == 200, attr.text
+    attr = attr.json()["data"]
+    assert attr["brinson"] is None
+    assert attr["brinson_status"] == "BENCHMARK_SECTOR_DATA_NOT_SYNCED"
+    assert attr["benchmark_sector_mode"] == "NOT_AVAILABLE"
     assert client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=bogus").status_code == 422
     too_tight = client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=min_variance&max_weight=0.3")
     assert too_tight.status_code == 422, too_tight.text

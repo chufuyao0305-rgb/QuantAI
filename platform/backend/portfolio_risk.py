@@ -374,29 +374,12 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
             bench_daily[bench_rows[i]["date"]] = curr_c / prev_c - 1.0
 
     comparison = pa.benchmark_comparison(port_daily, bench_daily)
+    # Brinson needs benchmark sector weights (CSI constituents mapped to SW) and benchmark sector returns
+    # (constituent prices). Neither is synced yet, so no attribution numbers are returned: a flat
+    # placeholder would look like real excess-return attribution.
     brinson = None
-    benchmark_sector_mode = None
-    if exposure["status"] == "OK" and comparison["benchmark_cumulative_return"] is not None:
-        # Aggregate portfolio sector weights & weighted returns
-        port_w: dict[str, float] = {}
-        port_r: dict[str, float] = {}
-        names: dict[str, str] = {}
-        total_w = sum(weights.get(s, 0.0) for item in exposure["items"] for s in item["symbols"])
-        for item in exposure["items"]:
-            sec = item["l1_code"]
-            names[sec] = item["l1_name"]
-            sw = sum(weights.get(s, 0.0) for s in item["symbols"])
-            norm_sw = sw / total_w if total_w > 1e-12 else 0.0
-            port_w[sec] = norm_sw
-            port_r[sec] = (
-                sum(weights.get(s, 0.0) * cum_by_sym.get(s, 0.0) for s in item["symbols"]) / sw
-                if sw > 1e-12 else 0.0
-            )
-        bench_ret = comparison["benchmark_cumulative_return"]
-        bench_w = {sec: 1.0 / len(port_w) for sec in port_w} if port_w else {}
-        bench_r = {sec: bench_ret for sec in port_w}
-        benchmark_sector_mode = "index_flat_reference"
-        brinson = pa.brinson_attribution(port_w, port_r, bench_w, bench_r, names=names)
+    benchmark_sector_mode = "NOT_AVAILABLE"
+    brinson_status = "BENCHMARK_SECTOR_DATA_NOT_SYNCED"
 
     return dict(
         portfolio_id=info["id"],
@@ -412,4 +395,5 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
         industry_exposure=exposure,
         benchmark_comparison=comparison,
         brinson=brinson,
+        brinson_status=brinson_status,
     )
