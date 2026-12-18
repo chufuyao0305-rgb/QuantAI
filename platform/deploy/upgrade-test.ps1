@@ -87,7 +87,7 @@ function Invoke-RemoteBash([string]$ScriptText, [string]$Label) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $lf | & ssh -p $RemotePort $RemoteTarget "bash -s"
+        $lf | & ssh -p $RemotePort $RemoteTarget "tr -d '\r' | bash -s"
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -213,9 +213,9 @@ try {
         Push-Location $FrontendDir
         try {
             if (-not $SkipTypecheck) {
-                Invoke-Checked "npm run typecheck" { & npm run typecheck }
+                Invoke-Checked "npm run typecheck" { & npm.cmd run typecheck }
             }
-            Invoke-Checked "npm run build" { & npm run build }
+            Invoke-Checked "npm run build" { & npm.cmd run build }
         } finally {
             Pop-Location
         }
@@ -333,6 +333,12 @@ if [ "$runBe" = "true" ] || [ "$runCfg" = "true" ]; then
   docker compose up -d --no-build </dev/null
   if [ "$runCfg" = "true" ]; then
     docker exec quantai-test-web nginx -t
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      if docker exec quantai-test-web test -s /run/nginx.pid; then
+        break
+      fi
+      sleep 0.5
+    done
     docker exec quantai-test-web nginx -s reload
   fi
   sleep 5

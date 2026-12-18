@@ -428,14 +428,53 @@ def query_lake_cross_section(
     if duckdb is not None and pl is not None:
         con = duckdb.connect()
         try:
+            schema_rows = con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+            ).fetchall()
+            cols = {str(r[0]) for r in schema_rows}
+            if "instrument_id" in cols and "instrument" in cols:
+                inst_expr = "COALESCE(instrument_id, instrument)"
+            elif "instrument_id" in cols:
+                inst_expr = "instrument_id"
+            elif "instrument" in cols:
+                inst_expr = "instrument"
+            else:
+                inst_expr = "CAST(NULL AS VARCHAR)"
+
+            if "volume" in cols and "volume_shares" in cols:
+                vol_expr = "COALESCE(volume, volume_shares)"
+            elif "volume" in cols:
+                vol_expr = "volume"
+            elif "volume_shares" in cols:
+                vol_expr = "volume_shares"
+            else:
+                vol_expr = "CAST(NULL AS DOUBLE)"
+
+            if "amount" in cols and "amount_cny" in cols:
+                amt_expr = "COALESCE(amount, amount_cny)"
+            elif "amount" in cols:
+                amt_expr = "amount"
+            elif "amount_cny" in cols:
+                amt_expr = "amount_cny"
+            else:
+                amt_expr = "CAST(NULL AS DOUBLE)"
+
             where = "WHERE CAST(date AS VARCHAR) >= ? AND CAST(date AS VARCHAR) <= ?"
             params: list = [min_iso, as_of_iso]
             if inst_set:
                 placeholders = ",".join("?" for _ in inst_set)
-                where += f" AND instrument_id IN ({placeholders})"
+                where += f" AND {inst_expr} IN ({placeholders})"
                 params.extend(sorted(inst_set))
             sql = f"""
-                SELECT instrument_id, date, open, high, low, close, volume
+                SELECT
+                    {inst_expr} AS instrument_id,
+                    date,
+                    open,
+                    high,
+                    low,
+                    close,
+                    {vol_expr} AS volume,
+                    {amt_expr} AS amount
                 FROM read_parquet('{glob_path}', union_by_name=true)
                 {where}
             """
@@ -460,12 +499,18 @@ def query_lake_cross_section(
         except Exception:
             continue
         for r in rows:
-            inst = str(r.get("instrument_id") or "")
+            inst = str(r.get("instrument_id") or r.get("instrument") or "")
             if inst_set is not None and inst not in inst_set:
                 continue
             d = str(r.get("date") or "")[:10]
             if min_iso <= d <= as_of_iso:
-                raw_rows.append(r)
+                item = dict(r)
+                item["instrument_id"] = inst
+                if "volume" not in item and "volume_shares" in item:
+                    item["volume"] = item["volume_shares"]
+                if "amount" not in item and "amount_cny" in item:
+                    item["amount"] = item["amount_cny"]
+                raw_rows.append(item)
 
     items = _compute_metrics_python(raw_rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
     return dict(
