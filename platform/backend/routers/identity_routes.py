@@ -60,7 +60,7 @@ def get_user_preferences(req: Request):
     import user_preferences
     def lookup(db, space, user):
         return reply(req, user_preferences.get_prefs(db, user))
-    return authenticated(req, "user_preferences_read", task_handler=lookup)
+    return authenticated(req, "user_preferences_read", task_handler=lookup, permission="workspace.read")
 
 @router.put("/api/v1/user/preferences")
 def put_user_preferences(req: Request, body: dict):
@@ -73,7 +73,7 @@ def put_user_preferences(req: Request, body: dict):
         data = user_preferences.save_prefs(db, user, parsed)
         audit(db, req, "user_preferences_updated", user, space)
         return reply(req, data)
-    return authenticated(req, "user_preferences_write", task_handler=save)
+    return authenticated(req, "user_preferences_write", task_handler=save, permission="workspace.read")
 
 @router.post("/api/v1/auth/workspace")
 def switch(req: Request, body: Switch):

@@ -86,13 +86,15 @@ export function DashboardPage() {
   const summary = useLoad<Summary>(canSummary ? 'research-summary' : null)
 
   const quick = [
-    { to: '/market/quotes', label: tn('nav.marketQuotes') },
-    { to: '/screening/rules', label: tn('nav.screeningRules') },
-    { to: '/ai-research/new', label: tn('nav.aiNew') },
-    { to: '/quant/datasets', label: tn('nav.quantDatasets') },
-    { to: '/backtests', label: tn('nav.backtests') },
-    { to: '/tasks', label: tn('nav.tasks') },
-  ]
+    { to: '/market/quotes', label: tn('nav.marketQuotes'), anyOf: ['market.read', 'snapshots.manage'] },
+    { to: '/market/watchlists', label: tn('nav.marketWatchlists'), anyOf: ['market.read', 'snapshots.manage'] },
+    { to: '/screening/rules', label: tn('nav.screeningRules'), anyOf: ['screens.submit'] },
+    { to: '/ai-research/new', label: tn('nav.aiNew'), anyOf: ['analyses.submit'] },
+    { to: '/quant/datasets', label: tn('nav.quantDatasets'), anyOf: ['datasets.read', 'datasets.manage'] },
+    { to: '/backtests', label: tn('nav.backtests'), anyOf: ['backtests.submit'] },
+    { to: '/tasks', label: tn('nav.tasks'), anyOf: ['audit.summary'] },
+    { to: '/settings/preferences', label: tn('nav.settingsPreferences') },
+  ].filter((item) => !item.anyOf || item.anyOf.some((p) => can(p)))
 
   return (
     <FormalPage
@@ -101,12 +103,16 @@ export function DashboardPage() {
       status="live"
       actions={
         <>
-          <Button size="small" onClick={() => navigate('/screening/rules')}>
-            {tn('nav.screeningRules')}
-          </Button>
-          <Button size="small" type="primary" onClick={() => navigate('/ai-research/new')}>
-            {tn('nav.aiNew')}
-          </Button>
+          {can('screens.submit') && (
+            <Button size="small" onClick={() => navigate('/screening/rules')}>
+              {tn('nav.screeningRules')}
+            </Button>
+          )}
+          {can('analyses.submit') && (
+            <Button size="small" type="primary" onClick={() => navigate('/ai-research/new')}>
+              {tn('nav.aiNew')}
+            </Button>
+          )}
         </>
       }
     >
