@@ -213,6 +213,79 @@ def test_tdx_market_sync_parallel_downloads_resume_and_holidays(tmp_path, monkey
     assert len(rerun["skipped_cached"]) == len(weekdays) - 2
 
 
+def test_reference_tables_from_tdx_days_adjustment_st_listing_and_schema_upgrade(tmp_path, monkeypatch):
+    import astock_market
+    import pit_lake_reference
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    days = [date(2026, 3, 2) + timedelta(days=i) for i in range(12)]
+    days = [d for d in days if d.weekday() < 5]
+    ex_day, st_day, ipo_day, migrate_day = days[3], days[4], days[2], days[6]
+    pit_lake._write_parquet(pit_lake.lake_root() / "bars" / f"_tdx_day_{days[0].strftime('%Y%m%d')}.parquet",
+                            [dict(instrument_id="CN:SZ:000001", date=days[0].isoformat(), open=1.0, high=1.0,
+                                  low=1.0, close=1.0, volume=1.0, amount=1.0)])
+    fetched = []
+
+    def row(inst, d, close, prev, name, open_=None):
+        o = close if open_ is None else open_
+        return dict(instrument_id=inst, date=d.isoformat(), name=name, prev_close=prev, open=o,
+                    high=max(o, close), low=min(o, close) if o > 0 else 0.0, close=close,
+                    volume=100.0 if o > 0 else 0.0, amount=1000.0)
+
+    def fake_package(day, a_shares_only=True):
+        fetched.append(day)
+        # 1.0 cash dividend: from ex_day the exchange reference previous close is 9.0
+        rows = [row("CN:SZ:000001", day, 10.0 if day < ex_day else 9.0, 10.0 if day < ex_day else 9.0, "平安银行")]
+        rows.append(row("CN:SH:600001", day, 5.0, 5.0, "*ST样本" if day >= st_day else "样本股",
+                        open_=0.0 if day == days[1] else None))
+        if day >= ipo_day:
+            rows.append(row("CN:SH:688999", day, 30.0, 25.0 if day == ipo_day else 30.0, "新股"))
+        if day < migrate_day:
+            rows.append(row("CN:BJ:430001", day, 8.0, 8.0, "北交样本"))
+        else:
+            rows.append(row("CN:BJ:920001", day, 8.0, 8.0, "北交新名" if day == days[-1] else "北交样本"))
+        if day <= days[1]:
+            rows.append(row("CN:SZ:000999", day, 3.0, 3.0, "退市样本"))
+        return rows
+
+    monkeypatch.setattr(astock_market, "tdx_daily_package", fake_package)
+    pit_lake_engine.sync_market_tdx_range(days[0], days[-1], refresh_meta=False)
+    assert fetched == days, "legacy day partition without name/prev_close must be re-ingested"
+
+    manifest = pit_lake_reference.build()
+    assert manifest["sessions"] == len(days) and manifest["sessions_missing_prev_close"] == 0
+    assert pit_lake_reference.load_calendar() == [d.isoformat() for d in days]
+    assert manifest["restrictions"] == ["scraped_public_unlicensed", "personal_only"]
+
+    assert pit_lake_reference.hfq_factor("CN:SZ:000001", days[2]) == 1.0
+    assert pit_lake_reference.hfq_factor("CN:SZ:000001", ex_day) == pytest.approx(10.0 / 9.0)
+    raw = [dict(date=d.isoformat(), close=10.0 if d < ex_day else 9.0) for d in days]
+    hfq = pit_lake_reference.adjust_rows("CN:SZ:000001", raw, "hfq")
+    assert {round(r["close"], 6) for r in hfq} == {10.0}
+    qfq = pit_lake_reference.adjust_rows("CN:SZ:000001", raw, "qfq")
+    assert {round(r["close"], 6) for r in qfq} == {9.0} and qfq[-1]["close"] == 9.0
+    assert pit_lake_reference.hfq_factor("CN:SH:600001", days[-1]) == 1.0
+
+    import pyarrow.parquet as pq
+    ref = pit_lake_reference.reference_dir()
+    inst = {r["instrument_id"]: r for r in pq.read_table(ref / "instruments.parquet").to_pylist()}
+    assert inst["CN:SH:688999"]["ipo_date"] == ipo_day and not inst["CN:SH:688999"]["listed_before_window"]
+    assert inst["CN:SZ:000001"]["ipo_date"] is None and inst["CN:SZ:000001"]["listed_before_window"]
+    assert inst["CN:SZ:000999"]["delisted"] and inst["CN:SZ:000999"]["last_date"] == days[1]
+    assert inst["CN:BJ:430001"]["code_successor"] == "CN:BJ:920001" and not inst["CN:BJ:430001"]["delisted"]
+    assert inst["CN:BJ:920001"]["code_predecessor"] == "CN:BJ:430001" and inst["CN:BJ:920001"]["ipo_date"] is None
+    assert inst["CN:SH:600001"]["suspended_sessions"] == 1
+    status = pq.read_table(ref / "status_intervals.parquet").to_pylist()
+    assert [(s["instrument_id"], s["kind"], s["start_date"], s["end_date"]) for s in status] == [
+        ("CN:SH:600001", "st", st_day, days[-1]),
+        ("CN:SZ:000999", "delisting", days[0], days[1]),
+    ]
+
+    before = {r["instrument_id"]: r for r in pit_lake_engine.query_lake_cross_section(as_of=days[3])["items"]}
+    after = {r["instrument_id"]: r for r in pit_lake_engine.query_lake_cross_section(as_of=days[-1])["items"]}
+    assert before["CN:SH:600001"]["is_st"] is False and after["CN:SH:600001"]["is_st"] is True
+
+
 def test_cross_section_skips_tdx_suspended_rows_and_lake_never_stores_open_session(tmp_path, monkeypatch):
     import astock_market
     import bars

@@ -342,6 +342,14 @@ def dispatch_due(db):
                 rows_n = int(res.get("total_rows_written") or 0)
                 last_outcome = f"synced:{synced_n}:cached:{cached_n}:rows={rows_n}" + (f":failed={failed_n}" if failed_n else "")
                 ran_ok = failed_n == 0
+                if rows_n:
+                    import pit_lake_reference
+                    try:
+                        ref = pit_lake_reference.build()
+                        last_outcome += f":ref_sessions={ref['sessions']}"
+                    except Exception as exc:
+                        last_outcome += f":ref_failed={str(exc)[:60]}"
+                        ran_ok = False
             except Exception as exc:
                 last_outcome = f"failed:{str(exc)[:120]}"
                 ran_ok = False

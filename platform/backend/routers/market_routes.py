@@ -372,9 +372,11 @@ def list_pit_datasets(req: Request):
 def pit_lake_status(req: Request):
     import pit_lake
     import pit_lake_engine
+    import pit_lake_reference
     def lookup(db, space, user):
         data = pit_lake.stats()
         data['engine'] = pit_lake_engine.engine_capabilities()
+        data['reference'] = pit_lake_reference.load_manifest()
         return reply(req, data)
     return authenticated(req, 'pit_lake_status', task_handler=lookup, permission='pit.manage')
 

@@ -244,6 +244,7 @@ def _compute_metrics_python(
             close=float(close),
             volume=float(r.get("volume", 0.0) or 0.0),
             amount=float(r["amount"]) if r.get("amount") is not None else None,
+            day_name=r.get("name"),
         ))
 
     latest_rows: list[dict] = []
@@ -284,6 +285,7 @@ def _compute_metrics_python(
             close=last["close"],
             volume=last["volume"],
             amount=last.get("amount"),
+            day_name=last.get("day_name"),
             return_1=ret1,
             return_5=ret5,
             return_20=ret20,
@@ -329,7 +331,8 @@ def _attach_metadata(
 
         val = val_map.get(inst, {})
         fund = fund_map.get(inst, {})
-        is_st = bool(val.get("is_st")) or ("ST" in str(meta.get("name") or "").upper())
+        day_name = row.get("day_name")
+        is_st = bool(val.get("is_st")) or ("ST" in str(day_name or meta.get("name") or "").upper())
         # Suspended if the latest bar date lags behind as_of_iso or explicit tradestatus == 0.
         tradestatus = val.get("tradestatus")
         suspended = (str(tradestatus) == "0") or (str(row["date"])[:10] < as_of_iso)
@@ -581,6 +584,7 @@ def _compute_lake_cross_section(
             else:
                 amt_expr = "CAST(NULL AS DOUBLE)"
 
+            name_expr = "CAST(name AS VARCHAR)" if "name" in cols else "CAST(NULL AS VARCHAR)"
             where = "WHERE CAST(date AS VARCHAR) >= ? AND CAST(date AS VARCHAR) <= ?"
             params: list = [min_iso, as_of_iso]
             if inst_set:
@@ -596,7 +600,8 @@ def _compute_lake_cross_section(
                     low,
                     close,
                     {vol_expr} AS volume,
-                    {amt_expr} AS amount
+                    {amt_expr} AS amount,
+                    {name_expr} AS day_name
                 FROM read_parquet('{glob_path}', union_by_name=true)
                 {where}
             """
@@ -836,6 +841,17 @@ def sync_universe_incremental(
     )
 
 
+TDX_DAY_COLUMNS = frozenset({"name", "prev_close"})
+
+
+def _tdx_day_current(path: Path) -> bool:
+    """Day partitions written before `name`/`prev_close` were kept must be re-ingested."""
+    try:
+        return TDX_DAY_COLUMNS <= set(pq.read_schema(path).names)
+    except Exception:
+        return False
+
+
 def sync_market_tdx_range(
     start_date: date,
     end_date: date,
@@ -910,7 +926,7 @@ def sync_market_tdx_range(
         if day.weekday() < 5:
             iso = day.isoformat()
             day_path = bars_dir / f"_tdx_day_{iso.replace('-', '')}.parquet"
-            if day_path.exists() and day_path.stat().st_size > 0 and not force:
+            if day_path.exists() and day_path.stat().st_size > 0 and not force and _tdx_day_current(day_path):
                 skipped_cached.append(iso)
                 if max_synced_iso is None or iso > max_synced_iso:
                     max_synced_iso = iso
@@ -949,6 +965,8 @@ def sync_market_tdx_range(
                     dict(
                         instrument_id=r["instrument_id"],
                         date=r["date"],
+                        name=r.get("name"),
+                        prev_close=r.get("prev_close"),
                         open=r["open"],
                         high=r["high"],
                         low=r["low"],

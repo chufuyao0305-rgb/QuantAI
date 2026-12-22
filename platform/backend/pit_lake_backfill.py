@@ -18,6 +18,8 @@ def main(argv=None):
     parser.add_argument("end", type=date.fromisoformat)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--chunk-days", type=int, default=90)
+    parser.add_argument("--skip-reference", action="store_true",
+                        help="do not rebuild calendar/adjustment/security-master tables afterwards")
     args = parser.parse_args(argv)
     if args.end < args.start or not 1 <= args.workers <= 8 or not 7 <= args.chunk_days <= 366:
         parser.error("invalid range, workers (1-8) or chunk-days (7-366)")
@@ -44,6 +46,10 @@ def main(argv=None):
                               elapsed_sec=res["elapsed_sec"])), flush=True)
         chunk_start = chunk_end + timedelta(days=1)
     print(json.dumps(dict(done=True, **totals, failed_days=failed_days[:20])), flush=True)
+    if not args.skip_reference:
+        import pit_lake_reference
+
+        print(json.dumps(dict(reference=pit_lake_reference.build()), ensure_ascii=False), flush=True)
     return 1 if totals["failed"] else 0
 
 
