@@ -14,7 +14,7 @@ def import_synthetic_news(req:Request,body:news_alerts.Import,idempotency_key:UU
     return m4c_response(req,save,True,True)
 
 @router.get('/api/v1/news')
-def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ):\d{6})$'),
+def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$'),
               label:Literal['positive','negative','mixed','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
     return m4c_response(req,lambda db,s,u:(news_alerts.news(db,s,u,as_of,instrument,label,before,limit),200),news=True)
 

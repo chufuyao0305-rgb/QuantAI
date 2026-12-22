@@ -231,7 +231,20 @@ try {
         if (-not $DryRun) {
             Copy-CleanTree $BackendDir (Join-Path $ctxDir 'platform\backend') @('__pycache__', '.pytest_cache', '.mypy_cache')
             if (Test-Path $TradingAgentsDir) {
-                Copy-CleanTree $TradingAgentsDir (Join-Path $ctxDir 'platform\.tmp\m0-tradingagents\locked-14413379') @('node_modules', '.git')
+                $ctxEngineDir = Join-Path $ctxDir 'platform\.tmp\m0-tradingagents\locked-14413379'
+                Copy-CleanTree $TradingAgentsDir $ctxEngineDir @('node_modules', '.git')
+                # 容器内无 git：预生成锁定提交的源码树清单，引擎据此逐文件校验 SHA-1
+                $pinnedTree = Join-Path $ctxEngineDir 'pinned-source-tree.json'
+                if (-not (Test-Path $pinnedTree)) {
+                    $engineCommit = '1441337941cfca71085719daa1997cb3a4335694'
+                    $referenceRepo = Join-Path (Split-Path -Parent $PlatformDir) 'references\TradingAgents'
+                    $treeLines = @(& git -C $referenceRepo ls-tree -r $engineCommit src)
+                    if ($LASTEXITCODE -ne 0 -or $treeLines.Count -eq 0) {
+                        throw "无法从 $referenceRepo 生成 TradingAgents 锁定源码树清单"
+                    }
+                    $treeJson = [ordered]@{ commit = $engineCommit; tree = $treeLines } | ConvertTo-Json -Compress
+                    [System.IO.File]::WriteAllText($pinnedTree, $treeJson, [System.Text.UTF8Encoding]::new($false))
+                }
             } else {
                 New-Item -ItemType Directory -Force -Path (Join-Path $ctxDir 'platform\.tmp\m0-tradingagents') | Out-Null
             }
