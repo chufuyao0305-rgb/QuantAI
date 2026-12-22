@@ -140,7 +140,7 @@ export function QuantExperimentsPage() {
     <FormalPage
       title={`${tn('nav.quant')} · ${tn('nav.quantExperiments')}`}
       desc={tf('desc.quantExperiments')}
-      status="synthetic"
+      status="live"
       actions={
         <Button size="small" icon={<ReloadOutlined />} onClick={trainings.reload}>
           {t('reload')}

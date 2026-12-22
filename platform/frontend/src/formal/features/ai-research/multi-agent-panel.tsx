@@ -1,13 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Alert, Button, Col, Descriptions, Input, InputNumber, Row, Select, Space, Table, Tag, Typography } from 'antd'
 import { RobotOutlined, SafetyCertificateOutlined, ToolOutlined, WarningOutlined } from '@ant-design/icons'
 import { useFormal } from '../../context'
-import { Panel, useLoad } from '../../kit'
+import { Panel } from '../../kit'
 import i18n from '../../i18n'
-import { errorLabel } from '../shared'
+import { errorLabel, Instrument } from '../shared'
 import { useTranslation } from 'react-i18next'
-
-type InstrumentOption = { id: string; exchange: string; local_symbol: string; status: string }
 
 type MultiAgentResult = {
   engine: string
@@ -35,14 +33,38 @@ export function MultiAgentResearchPanel({ defaultInstrument }: { defaultInstrume
   const { t } = useTranslation()
   const zh = i18n.language !== 'en'
 
-  const instruments = useLoad<{ items: InstrumentOption[] }>(can('snapshots.manage') ? 'instruments' : null)
+  const [searchText, setSearchText] = useState('')
+  const [options, setOptions] = useState<Instrument[]>([])
+  const [loadingOpts, setLoadingOpts] = useState(false)
   const [instrumentId, setInstrumentId] = useState(defaultInstrument ?? '')
   const [asOf, setAsOf] = useState('')
-  const [mode, setMode] = useState<'offline_multi' | 'deepseek_multi'>('offline_multi')
+  const [mode, setMode] = useState<'offline_multi' | 'deepseek_multi'>('deepseek_multi')
   const [maxCalls, setMaxCalls] = useState<number>(6)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
   const [result, setResult] = useState<MultiAgentResult | null>(null)
+
+  useEffect(() => {
+    if (!can('market.read') && !can('snapshots.manage')) return
+    let active = true
+    setLoadingOpts(true)
+    const timer = setTimeout(() => {
+      api<{ items: Instrument[] }>('instruments?page_size=30&query=' + encodeURIComponent(searchText.trim()))
+        .then((res) => {
+          if (active) setOptions(res.items ?? [])
+        })
+        .catch(() => {
+          if (active) setOptions([])
+        })
+        .finally(() => {
+          if (active) setLoadingOpts(false)
+        })
+    }, 200)
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [api, can, searchText])
 
   async function runMultiAgent() {
     if (!instrumentId) {
@@ -87,15 +109,17 @@ export function MultiAgentResearchPanel({ defaultInstrument }: { defaultInstrume
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? '研究标的' : 'Instrument'}</div>
           <Select
             showSearch
-            optionFilterProp="label"
+            filterOption={false}
+            onSearch={setSearchText}
+            loading={loadingOpts}
             style={{ width: '100%' }}
-            placeholder={zh ? '选择工作区证券' : 'Select workspace instrument'}
+            placeholder={zh ? '输入代码或名称搜索真实 A 股（如 600519 / 茅台）' : 'Search A-share symbol or name'}
             value={instrumentId || undefined}
             onChange={setInstrumentId}
             disabled={busy}
-            options={(instruments.data?.items ?? []).map((item) => ({
-              value: item.id,
-              label: `${item.exchange}:${item.local_symbol} (${item.status})`,
+            options={options.map((item) => ({
+              value: item.instrument_id,
+              label: [item.local_symbol, item.name, item.market].filter(Boolean).join(' · '),
             }))}
           />
         </Col>

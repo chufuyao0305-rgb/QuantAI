@@ -29,6 +29,9 @@ export function PaperAccountsPage() {
         setInitial={c.setInitial}
         rule={c.rule}
         setRule={c.setRule}
+        pitDatasets={c.pitDatasets}
+        pitDatasetId={c.pitDatasetId}
+        setPitDatasetId={c.setPitDatasetId}
         ruleName={c.ruleName}
         setRuleName={c.setRuleName}
         rate={c.rate}

@@ -19,6 +19,8 @@ export function usePaperAccountsController() {
   const navigate = useNavigate()
   const [rules, setRules] = useState<PaperRule[]>([])
   const [items, setItems] = useState<PaperAccountListItem[]>()
+  const [pitDatasets, setPitDatasets] = useState<{ id: string; start_date: string; end_date: string; instrument_count: number }[]>([])
+  const [pitDatasetId, setPitDatasetId] = useState('')
   const [revision, refresh] = useState(0)
   const [ruleName, setRuleName] = useState('')
   const [rate, setRate] = useState('0.001')
@@ -28,7 +30,7 @@ export function usePaperAccountsController() {
   const [initial, setInitial] = useState('100000')
   const [rule, setRule] = useState('')
   const [account, setAccount] = useState<PaperAccount>()
-  const [symbol, setSymbol] = useState('SYNTH_0')
+  const [symbol, setSymbol] = useState('')
   const [side, setSide] = useState('buy')
   const [quantity, setQuantity] = useState(100)
   const [price, setPrice] = useState('20')
@@ -65,11 +67,14 @@ export function usePaperAccountsController() {
     Promise.all([
       api<{ items: PaperRule[] }>('paper-rules'),
       api<{ items: PaperAccountListItem[] }>('paper-accounts'),
+      api<{ items: { id: string; start_date: string; end_date: string; instrument_count: number }[] }>('pit-datasets').catch(() => ({ items: [] })),
     ])
-      .then(([r, a]) => {
+      .then(([r, a, p]) => {
         if (!active) return
         setRules(r.items)
         setItems(a.items)
+        setPitDatasets(p.items)
+        setPitDatasetId((prev) => prev || p.items[0]?.id || '')
       })
       .catch((e) => {
         if (active) fail(e)
@@ -85,6 +90,7 @@ export function usePaperAccountsController() {
       api<{ items: PaperEntry[]; next_cursor: number | null }>('paper-accounts/' + id + '/ledger'),
     ])
     setAccount(a)
+    setSymbol((prev) => (prev && a.bars.some((b) => b.instrument_id === prev) ? prev : a.bars[0]?.instrument_id ?? ''))
     setEntries(l.items)
     setCursor(l.next_cursor)
     return a
@@ -108,6 +114,7 @@ export function usePaperAccountsController() {
       .then(([a, l]) => {
         if (!active) return
         setAccount(a)
+        setSymbol((prev) => (prev && a.bars.some((b) => b.instrument_id === prev) ? prev : a.bars[0]?.instrument_id ?? ''))
         setEntries(l.items)
         setCursor(l.next_cursor)
         setDetailLoading(false)
@@ -182,7 +189,8 @@ export function usePaperAccountsController() {
   }
 
   async function create() {
-    const body = { name, initial_cash: initial, rule_id: rule }
+    const body: Record<string, unknown> = { name, initial_cash: initial, rule_id: rule }
+    if (pitDatasetId) body.pit_dataset_id = pitDatasetId
     const signature = 'account:' + JSON.stringify(body)
     await action(async () => {
       const a = await api<PaperAccount>('paper-accounts', body, key(signature))
@@ -299,6 +307,9 @@ export function usePaperAccountsController() {
     setInitial,
     rule,
     setRule,
+    pitDatasets,
+    pitDatasetId,
+    setPitDatasetId,
     account,
     symbol,
     setSymbol,

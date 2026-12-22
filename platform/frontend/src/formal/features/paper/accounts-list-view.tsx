@@ -18,6 +18,9 @@ type PaperAccountsListViewProps = {
   setInitial: (v: string) => void
   rule: string
   setRule: (v: string) => void
+  pitDatasets: { id: string; start_date: string; end_date: string; instrument_count: number }[]
+  pitDatasetId: string
+  setPitDatasetId: (v: string) => void
   ruleName: string
   setRuleName: (v: string) => void
   rate: string
@@ -43,6 +46,9 @@ export function PaperAccountsListView({
   setInitial,
   rule,
   setRule,
+  pitDatasets,
+  pitDatasetId,
+  setPitDatasetId,
   ruleName,
   setRuleName,
   rate,
@@ -108,6 +114,17 @@ export function PaperAccountsListView({
                 value={rule || undefined}
                 onChange={setRule}
                 options={rules.map((r) => ({ value: r.id, label: r.config.name }))}
+              />
+              <Select
+                style={{ minWidth: 260 }}
+                allowClear
+                placeholder="行情源：选择真实 PIT 数据集（留空为合成）"
+                value={pitDatasetId || undefined}
+                onChange={(v) => setPitDatasetId(v ?? '')}
+                options={pitDatasets.map((p) => ({
+                  value: p.id,
+                  label: `真实PIT · ${p.start_date}~${p.end_date} (${p.instrument_count}只)`,
+                }))}
               />
               <Button type="primary" disabled={busy || !name.trim() || !rule} onClick={() => void onCreate()}>
                 {t('paperCreate')}

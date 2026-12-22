@@ -21,7 +21,7 @@ export function usePortfolioController(initialPortfolio: string) {
   const [portfolio, setPortfolio] = useState(initialPortfolio)
   const [versions, setVersions] = useState<PortfolioVersionItem[]>([])
   const [selected, setSelected] = useState('')
-  const [weights, setWeights] = useState<Record<string, string>>({ SYNTH_0: '.25', SYNTH_1: '.25' })
+  const [weights, setWeights] = useState<Record<string, string>>({ 'CN:SH:600519': '0.5', 'CN:SZ:000001': '0.5' })
   const [maxWeight, setMaxWeight] = useState('.6')
   const [turnover, setTurnover] = useState('1')
   const [draft, setDraft] = useState<PortfolioDraft>()
@@ -146,7 +146,7 @@ export function usePortfolioController(initialPortfolio: string) {
     setExcluded([])
     if (!id) {
       setDraft(undefined)
-      setWeights({ SYNTH_0: '.25', SYNTH_1: '.25' })
+      setWeights({ 'CN:SH:600519': '0.5', 'CN:SZ:000001': '0.5' })
       return
     }
     const d = await api<PortfolioDraft>('joint-drafts/' + id)

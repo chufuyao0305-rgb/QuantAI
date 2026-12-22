@@ -103,13 +103,6 @@ export function PortfolioTargetEditor({
         <Button icon={<PlusOutlined />} disabled={busy || !newSymbol.trim()} onClick={addSymbol} data-testid="portfolio-add-symbol-btn">
           {zh ? '添加标的' : 'Add Symbol'}
         </Button>
-        <Button
-          size="small"
-          disabled={busy}
-          onClick={() => setWeights({ SYNTH_0: '.25', SYNTH_1: '.25', SYNTH_2: '0', SYNTH_3: '0' })}
-        >
-          {zh ? '合成回归标的' : 'Synth Preset'}
-        </Button>
         <Button size="small" icon={<ThunderboltOutlined />} disabled={busy} onClick={() => onOptimize('risk_parity')} data-testid="portfolio-opt-rp">
           {zh ? '风险平价优化' : 'Risk Parity'}
         </Button>

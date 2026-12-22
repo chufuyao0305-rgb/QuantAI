@@ -49,7 +49,7 @@ export function StockDetailPage() {
   const barRows = bars.data?.instrument_id === instrumentId ? bars.data.items : []
   const latest = barRows[barRows.length - 1]
   const title = detail.data
-    ? `${detail.data.local_symbol} · ${detail.data.market}`
+    ? [detail.data.local_symbol, detail.data.name, detail.data.market].filter(Boolean).join(' · ')
     : `${tn('nav.market')} · ${tf('title.stockDetail')}`
 
   const barColumns: ColumnsType<BarsResponse['items'][number]> = [
@@ -92,10 +92,11 @@ export function StockDetailPage() {
             <Panel title={tf('ui.overview')} testId="stock-overview">
               <Descriptions column={2} size="small" bordered>
                 <Descriptions.Item label={tf('ui.marketSymbol')}>{detail.data.local_symbol}</Descriptions.Item>
+                <Descriptions.Item label={tf('ui.instrumentName')}>{detail.data.name || '—'}</Descriptions.Item>
                 <Descriptions.Item label={tf('ui.marketExchange')}>{detail.data.market}</Descriptions.Item>
                 <Descriptions.Item label={tf('ui.marketCurrency')}>{detail.data.currency}</Descriptions.Item>
                 <Descriptions.Item label={tf('ui.marketStatus')}>{detail.data.status}</Descriptions.Item>
-                <Descriptions.Item label={tf('ui.id')} span={2}>
+                <Descriptions.Item label={tf('ui.id')}>
                   <span className="qa-mono">{detail.data.instrument_id}</span>
                 </Descriptions.Item>
               </Descriptions>

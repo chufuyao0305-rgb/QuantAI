@@ -110,7 +110,7 @@ export function QuantModelsPage() {
     <FormalPage
       title={`${tn('nav.quant')} · ${tn('nav.quantModels')}`}
       desc={tf('desc.quantModels')}
-      status="synthetic"
+      status="live"
       actions={
         <Button size="small" icon={<ReloadOutlined />} onClick={reloadAll}>
           {t('reload')}

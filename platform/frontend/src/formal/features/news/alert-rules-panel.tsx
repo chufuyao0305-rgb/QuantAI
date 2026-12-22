@@ -1,7 +1,7 @@
 import { Alert, Button, Checkbox, Input, Select, Tag } from 'antd'
 import { Panel } from '../../kit'
 import { AlertsController } from './alerts-controller'
-import { NEWS_INSTRUMENTS, NEWS_LABELS } from './alerts-types'
+import { NEWS_LABELS } from './alerts-types'
 
 type Props = { ctrl: AlertsController }
 
@@ -92,12 +92,12 @@ export function AlertRulesPanel({ ctrl }: Props) {
           }))}
         />
         {kind !== 'cash_available' && (
-          <Select
-            style={{ width: 130 }}
+          <Input
+            style={{ width: 160 }}
             aria-label={t('paperSymbol')}
+            placeholder="CN:SZ:000001"
             value={symbol}
-            onChange={setSymbol}
-            options={NEWS_INSTRUMENTS.map((s) => ({ value: s, label: s }))}
+            onChange={(e) => setSymbol(e.target.value.trim().toUpperCase())}
           />
         )}
         <Input

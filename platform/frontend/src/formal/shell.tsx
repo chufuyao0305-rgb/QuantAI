@@ -31,15 +31,15 @@ function InstrumentSearch() {
     let stale = false
     setLoading(true)
     const timer = setTimeout(() => {
-      api<{ items: { instrument_id: string; local_symbol: string; market: string; currency: string }[] }>(
-        'instruments?query=' + encodeURIComponent(value.trim()),
+      api<{ items: { instrument_id: string; local_symbol: string; name?: string; market: string; currency: string }[] }>(
+        'instruments?page_size=20&query=' + encodeURIComponent(value.trim()),
       )
         .then((res) => {
           if (stale) return
           setOptions(
             res.items.map((item) => ({
               value: item.instrument_id,
-              label: `${item.local_symbol} · ${item.market} · ${item.currency}`,
+              label: [item.local_symbol, item.name, item.market].filter(Boolean).join(' · '),
             })),
           )
           setLoading(false)

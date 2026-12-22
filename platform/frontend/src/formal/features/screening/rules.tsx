@@ -94,50 +94,55 @@ export function ScreeningRulesPage() {
           <KpiCard label={tf('ui.runDone')} value={items.filter((r) => r.status === 'succeeded').length} />
           <KpiCard label={tf('ui.runActive')} value={items.filter((r) => ACTIVE.includes(r.status)).length} />
         </KpiRow>
-        <Panel title={t('screenRun')} testId="screen-run-panel">
-          <p className="qa-dim formal-note">{t('screensHint')}</p>
-          <div className="formal-toolbar">
-            <Select
-              style={{ minWidth: 280 }}
-              aria-label={t('screenEvidence')}
-              value={snapshot}
-              onChange={setSnapshot}
-              disabled={busy}
-              options={[
-                { value: '', label: t('screenUniverse') },
-                ...(inputs.data?.items ?? []).map((s) => ({
-                  value: s.id,
-                  label: `${s.manifest.instrument} · ${s.id}`,
-                })),
-              ]}
-            />
-            <Input
-              type="number"
-              step="0.01"
-              min={-1}
-              max={1}
-              aria-label={t('screenMinMomentum')}
-              addonBefore={t('screenMinMomentum')}
-              value={minMomentum}
-              onChange={(e) => setMinMomentum(e.target.value)}
-              style={{ width: 210 }}
-            />
-            <Input
-              type="number"
-              min={0}
-              aria-label={t('screenMinVolume')}
-              addonBefore={t('screenMinVolume')}
-              value={minVolume}
-              onChange={(e) => setMinVolume(e.target.value)}
-              style={{ width: 230 }}
-            />
-            <Button type="primary" disabled={busy} onClick={() => void run()}>
-              {t('screenRun')}
-            </Button>
-          </div>
-          {actionError && <Alert type="error" showIcon message={actionError} />}
-        </Panel>
         <CrossSectionScreenPanel onSubmitted={reload} />
+        <details style={{ marginBottom: 16 }}>
+          <summary className="qa-dim" style={{ cursor: 'pointer', fontSize: 12, marginBottom: 8 }}>
+            开发 / 回归测试：旧单快照与合成宇宙规则选股（{t('screenRun')}）
+          </summary>
+          <Panel title={t('screenRun')} testId="screen-run-panel">
+            <p className="qa-dim formal-note">{t('screensHint')}</p>
+            <div className="formal-toolbar">
+              <Select
+                style={{ minWidth: 280 }}
+                aria-label={t('screenEvidence')}
+                value={snapshot}
+                onChange={setSnapshot}
+                disabled={busy}
+                options={[
+                  { value: '', label: t('screenUniverse') },
+                  ...(inputs.data?.items ?? []).map((s) => ({
+                    value: s.id,
+                    label: `${s.manifest.instrument} · ${s.id}`,
+                  })),
+                ]}
+              />
+              <Input
+                type="number"
+                step="0.01"
+                min={-1}
+                max={1}
+                aria-label={t('screenMinMomentum')}
+                addonBefore={t('screenMinMomentum')}
+                value={minMomentum}
+                onChange={(e) => setMinMomentum(e.target.value)}
+                style={{ width: 210 }}
+              />
+              <Input
+                type="number"
+                min={0}
+                aria-label={t('screenMinVolume')}
+                addonBefore={t('screenMinVolume')}
+                value={minVolume}
+                onChange={(e) => setMinVolume(e.target.value)}
+                style={{ width: 230 }}
+              />
+              <Button type="primary" disabled={busy} onClick={() => void run()}>
+                {t('screenRun')}
+              </Button>
+            </div>
+            {actionError && <Alert type="error" showIcon message={actionError} />}
+          </Panel>
+        </details>
         <Panel title={t('screensTitle')} flush testId="screens-panel">
           <Loadable loading={loading} error={error} reload={reload}>
             <Table<ScreenTask>

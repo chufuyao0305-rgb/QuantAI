@@ -66,6 +66,8 @@ export type Instrument = {
   instrument_id: string
   market: string
   local_symbol: string
+  name?: string
+  industry?: string
   asset_type: string
   currency: string
   status: string

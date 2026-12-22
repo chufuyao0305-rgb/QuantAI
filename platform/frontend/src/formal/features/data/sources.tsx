@@ -146,23 +146,24 @@ export function DataSourcesPage() {
         </Panel>
         <Panel title={tf('ui.syncActions')} testId="data-sync-actions-panel">
           {actionError && <Alert type="error" showIcon message={actionError} className="formal-note" />}
+          {onlineReady && <OnlineHistoryForm api={api} onExpired={onExpired} disabled={busy} />}
           {fixtureReady && (
-            <>
-              <div className="formal-toolbar">
-                <Button disabled={busy || snapshotSubmitted} onClick={() => void importSnapshot()}>
+            <details style={{ marginTop: 12 }}>
+              <summary className="qa-dim" style={{ cursor: 'pointer', fontSize: 12 }}>
+                开发 / 回归测试：本地合成样本导入（fixture / SYNTH_01）
+              </summary>
+              <div className="formal-toolbar" style={{ marginTop: 8 }}>
+                <Button size="small" disabled={busy || snapshotSubmitted} onClick={() => void importSnapshot()}>
                   {t('sync')}
                 </Button>
                 {snapshotSubmitted && <Alert type="success" showIcon message={tf('ui.syncSubmitted')} />}
-              </div>
-              <div className="formal-toolbar">
-                <Button disabled={busy || fixtureSubmitted} onClick={() => void importFixture()}>
+                <Button size="small" disabled={busy || fixtureSubmitted} onClick={() => void importFixture()}>
                   {t('researchFixture')}
                 </Button>
                 {fixtureSubmitted && <Alert type="success" showIcon message={t('researchFixtureSubmitted')} />}
               </div>
-            </>
+            </details>
           )}
-          {onlineReady && <OnlineHistoryForm api={api} onExpired={onExpired} disabled={busy} />}
           {!fixtureReady && !onlineReady && !actionError && (
             <p className="qa-dim formal-note">{t('sourceUnauthorized')}</p>
           )}

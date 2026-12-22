@@ -109,9 +109,9 @@ export type AccountEntry = { id: string; name: string; integrity_valid: boolean 
 export type AlertRuleEntry = { id: string; name: string; integrity_valid: boolean; rule: AlertRule | null }
 export type ImportTask = { id: string; status: string; public: boolean }
 
-export const NEWS_INSTRUMENTS = ['SYNTH_0', 'SYNTH_1', 'SYNTH_2', 'SYNTH_3']
+export const NEWS_INSTRUMENTS = ['CN:SZ:000001', 'CN:SH:600519', 'CN:SH:600036', 'CN:SZ:300750']
 export const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
-export const NEWS_SOURCES = ['fixture', 'cninfo', 'eastmoney', 'cls', 'wallstreetcn']
+export const NEWS_SOURCES = ['cls', 'wallstreetcn', 'cninfo', 'eastmoney', 'fixture']
 export const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
 
 export const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'

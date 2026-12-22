@@ -2,7 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useLoad, Panel, Loadable } from '../../kit'
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { Alert, Select, Button, Input, Space } from 'antd'
 import { BackLink, term } from '../shared'
@@ -28,13 +28,18 @@ export function BacktestNewPage() {
   const [search] = useSearchParams()
   const strategies = useLoad<{ items: StrategyOption[] }>('strategies')
   const [strategyId, setStrategyId] = useState(search.get('strategy') ?? '')
+  const initialEngine = search.get('engine')
   const [engine, setEngine] = useState<'baseline' | 'qlib' | 'pit'>(
-    search.get('engine') === 'pit' ? 'pit' : 'baseline',
+    initialEngine === 'baseline' || initialEngine === 'qlib' || initialEngine === 'pit' ? initialEngine : 'pit',
   )
   const [pitDatasetId, setPitDatasetId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const pitDatasets = useLoad<{ items: PitDataset[] }>(engine === 'pit' ? 'pit-datasets' : null)
+  useEffect(() => {
+    const first = pitDatasets.data?.items?.[0]?.id
+    if (engine === 'pit' && !pitDatasetId && first) setPitDatasetId(first)
+  }, [engine, pitDatasetId, pitDatasets.data])
   const [codes, setCodes] = useState('')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
@@ -117,9 +122,9 @@ export function BacktestNewPage() {
                 }}
                 aria-label={t('backtestEngine')}
                 options={[
-                  { value: 'baseline', label: t('backtestBaseline') },
-                  { value: 'qlib', label: t('backtestQlib') },
                   { value: 'pit', label: t('backtestPit') },
+                  { value: 'qlib', label: t('backtestQlib') },
+                  { value: 'baseline', label: t('backtestBaseline') },
                 ]}
               />
               <Button
