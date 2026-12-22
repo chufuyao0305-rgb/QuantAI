@@ -211,3 +211,52 @@ def test_tdx_market_sync_parallel_downloads_resume_and_holidays(tmp_path, monkey
     )
     assert sorted(fetched) == [holiday, broken]
     assert len(rerun["skipped_cached"]) == len(weekdays) - 2
+
+
+def test_cross_section_skips_tdx_suspended_rows_and_lake_never_stores_open_session(tmp_path, monkeypatch):
+    import astock_market
+    import bars
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    last = date(2026, 10, 16)
+
+    def fake_package(day, a_shares_only=True):
+        rows = [dict(instrument_id="CN:SZ:000001", date=day.isoformat(), open=10.0, high=10.5, low=9.8,
+                     close=10.0 + day.day / 100, volume=1000, amount=10000.0)]
+        if day == last:
+            rows.append(dict(instrument_id="CN:SH:600421", date=day.isoformat(), open=0.0, high=0.0, low=0.0,
+                             close=11.53, volume=0, amount=0.0))
+        else:
+            rows.append(dict(instrument_id="CN:SH:600421", date=day.isoformat(), open=11.5, high=11.6, low=11.4,
+                             close=11.53, volume=500, amount=5765.0))
+        return rows
+
+    monkeypatch.setattr(astock_market, "tdx_daily_package", fake_package)
+    pit_lake_engine.sync_market_tdx_range(date(2026, 10, 12), last, refresh_meta=False)
+    panel = pit_lake_engine.query_lake_cross_section(as_of=last)
+    by_id = {r["instrument_id"]: r for r in panel["items"]}
+    active = by_id["CN:SZ:000001"]
+    assert active["trade_date"] == last.isoformat() and active["suspended"] is False
+    suspended = by_id["CN:SH:600421"]
+    assert suspended["trade_date"] == (last - timedelta(days=1)).isoformat()
+    assert suspended["suspended"] is True
+    assert suspended["open"] > 0 and suspended["low"] > 0
+
+    utc = timezone.utc
+    assert bars._last_closed_session_date(datetime(2026, 12, 22, 3, 0, tzinfo=utc)) == date(2026, 12, 21)
+    assert bars._last_closed_session_date(datetime(2026, 12, 22, 7, 30, tzinfo=utc)) == date(2026, 12, 22)
+    assert bars._last_closed_session_date(datetime(2026, 12, 21, 17, 0, tzinfo=utc)) == date(2026, 12, 21)
+
+    today = date(2026, 12, 22)
+    monkeypatch.setattr(bars, "_last_closed_session_date", lambda now=None: date(2026, 12, 21))
+
+    def fake_daily(code, start, end, adjust=""):
+        return [dict(date=d.isoformat(), open=1500.0, high=1510.0, low=1495.0, close=1505.0,
+                     volume_shares=1000, amount_cny=1.5e6) for d in (date(2026, 12, 21), today)]
+
+    monkeypatch.setattr(astock_market, "tencent_daily", fake_daily)
+    returned = bars._fetch_on_demand_bars("CN:SH:600519", "raw", date(2026, 12, 1), today)
+    assert [r["date"] for r in returned] == ["2026-12-21", "2026-12-22"]
+    stored = pit_lake._read_parquet(pit_lake.bars_path("CN:SH:600519"))
+    assert [str(r["date"])[:10] for r in stored] == ["2026-12-21"]

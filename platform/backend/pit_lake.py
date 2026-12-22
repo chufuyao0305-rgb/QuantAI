@@ -15,6 +15,9 @@ import pyarrow.parquet as pq
 
 import snapshots
 
+# Bumped on every in-process lake write so memoized readers can invalidate immediately.
+write_generation = 0
+
 
 def lake_root() -> Path:
     custom = os.environ.get("QUANTAI_PIT_LAKE_ROOT", "").strip()
@@ -26,6 +29,7 @@ def _safe_id(instrument: str) -> str:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    global write_generation
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     with tmp.open("wb") as stream:
@@ -33,6 +37,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(tmp, path)
+    write_generation += 1
 
 
 def _write_parquet(path: Path, rows: list[dict]) -> None:

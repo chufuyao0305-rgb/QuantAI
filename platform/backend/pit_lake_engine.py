@@ -28,10 +28,31 @@ import pit_lake
 _CS_CACHE_TTL = float(os.environ.get("QUANTAI_LAKE_CACHE_TTL_SEC", "30"))
 _cs_lock = threading.Lock()
 _cs_cache: dict[tuple, tuple[float, dict]] = {}
+_SIG_TTL = float(os.environ.get("QUANTAI_LAKE_SIG_TTL_SEC", "2"))
+_sig_lock = threading.Lock()
+_sig_cache: dict[str, tuple[float, int, tuple[int, int]]] = {}
 
 
 def _bars_signature(bars_dir: Path) -> tuple[int, int]:
-    """Fast O(files) signature (count, max_mtime_ns) so cross-process writes auto-invalidate."""
+    """O(files) signature (count, max_mtime_ns) so cross-process writes auto-invalidate.
+
+    Memoized for a short TTL: scanning thousands of files per request under thread
+    concurrency causes GIL convoys that dwarf the cached cross-section itself.
+    """
+    if _SIG_TTL <= 0:
+        return _scan_bars_signature(bars_dir)
+    key = str(bars_dir)
+    with _sig_lock:
+        gen = pit_lake.write_generation
+        hit = _sig_cache.get(key)
+        if hit is not None and hit[1] == gen and time.monotonic() - hit[0] < _SIG_TTL:
+            return hit[2]
+        sig = _scan_bars_signature(bars_dir)
+        _sig_cache[key] = (time.monotonic(), gen, sig)
+        return sig
+
+
+def _scan_bars_signature(bars_dir: Path) -> tuple[int, int]:
     try:
         cnt = 0
         max_mt = 0
@@ -51,6 +72,8 @@ def invalidate_cross_section_cache() -> None:
     """Clear in-process TTL cache for lake cross-section queries and overview."""
     with _cs_lock:
         _cs_cache.clear()
+    with _sig_lock:
+        _sig_cache.clear()
     try:
         import market_overview
 
@@ -148,7 +171,12 @@ def _compute_metrics_polars(
         cols_to_cast.append(pl.col("amount").cast(pl.Float64))
     df = (
         bars_df.with_columns(*cols_to_cast)
-        .filter((pl.col("date") <= as_of_iso) & (pl.col("close") > 0))
+        # TDX day packages carry suspended symbols as open/high/low=0 with the prior close.
+        .filter(
+            (pl.col("date") <= as_of_iso)
+            & (pl.col("close") > 0)
+            & (pl.col("open").is_null() | (pl.col("open") > 0))
+        )
         .unique(subset=["instrument_id", "date"], keep="last")
         .sort(["instrument_id", "date"])
     )
@@ -204,6 +232,8 @@ def _compute_metrics_python(
             continue
         close = r.get("close")
         if close is None or float(close) <= 0:
+            continue
+        if r.get("open") is not None and float(r["open"]) <= 0:
             continue
         by_inst[str(r["instrument_id"])].append(dict(
             instrument_id=str(r["instrument_id"]),

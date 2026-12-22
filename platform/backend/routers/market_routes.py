@@ -383,8 +383,7 @@ def pit_lake_cross_section(req: Request, as_of: date | None = None, limit: int =
     import pit_lake_engine
     def lookup(db, space, user):
         panel = pit_lake_engine.query_lake_cross_section(as_of=as_of)
-        panel['items'] = panel['items'][:limit]
-        return reply(req, panel)
+        return reply(req, {**panel, 'items': panel['items'][:limit]})
     return authenticated(req, 'pit_lake_cross_section', task_handler=lookup, permission='pit.manage')
 
 @router.post('/api/v1/pit-lake/sync-plan')

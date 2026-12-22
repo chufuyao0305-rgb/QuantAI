@@ -63,6 +63,16 @@ _ADJUSTED_BARS_TTL = 600.0
 _ADJUSTED_BARS_MAX = 256
 
 
+def _last_closed_session_date(now=None):
+    """Latest calendar date whose A-share session has closed (Beijing time, 15:30 settle buffer)."""
+    from datetime import datetime, timedelta, timezone
+
+    cn = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=8)))
+    if (cn.hour, cn.minute) >= (15, 30):
+        return cn.date()
+    return cn.date() - timedelta(days=1)
+
+
 def _fetch_on_demand_bars(lake_id: str, basis: str, start, end) -> list[dict]:
     """Fetch A-share daily bars on demand via Tencent public kline API; cache raw in PIT lake and adjusted in memory."""
     from datetime import date, timedelta
@@ -103,10 +113,13 @@ def _fetch_on_demand_bars(lake_id: str, basis: str, start, end) -> list[dict]:
         for bar in raw
     ]
     if basis == "raw":
-        try:
-            pit_lake.merge_bars(lake_id, rows, fetch_start, fetch_end)
-        except OSError:
-            pass
+        last_closed = _last_closed_session_date()
+        closed = [r for r in rows if str(r["date"])[:10] <= last_closed.isoformat()]
+        if closed:
+            try:
+                pit_lake.merge_bars(lake_id, closed, fetch_start, min(fetch_end, last_closed))
+            except OSError:
+                pass
     else:
         if len(_ADJUSTED_BARS_CACHE) >= _ADJUSTED_BARS_MAX:
             _ADJUSTED_BARS_CACHE.clear()
