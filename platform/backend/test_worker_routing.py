@@ -21,7 +21,7 @@ def test_every_db_operation_has_a_queue_class():
     # Operations allowed by the database constraint but missing here would silently fall back to the default queue.
     expected = {'login_summary', 'data_sync', 'pit_prepare', 'analysis', 'backtest', 'screen', 'train',
                 'predict_backtest', 'joint_screen', 'joint_evaluate', 'paper_step', 'news_import',
-                'alert_evaluate', 'notification_deliver'}
+                'alert_evaluate', 'notification_deliver', 'lake_research'}
     assert set(operations) == expected
 
 

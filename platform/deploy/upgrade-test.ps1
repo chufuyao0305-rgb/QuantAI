@@ -87,7 +87,7 @@ function Invoke-RemoteBash([string]$ScriptText, [string]$Label) {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $lf | & ssh -p $RemotePort $RemoteTarget "tr -d '\r' | bash -s"
+        $lf | & ssh -p $RemotePort $RemoteTarget "sed '1s/^\xef\xbb\xbf//' | tr -d '\r' | bash -s"
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -248,6 +248,16 @@ try {
             } else {
                 New-Item -ItemType Directory -Force -Path (Join-Path $ctxDir 'platform\.tmp\m0-tradingagents') | Out-Null
             }
+            # Qlib 二进制导出脚本：按锁定提交只读导出，镜像内路径与 qlib_pipeline 期望一致
+            $qlibCommit = '8a165037314818e6d6b93dc165841e5582063a74'
+            $qlibRepo = Join-Path (Split-Path -Parent $PlatformDir) 'references\qlib'
+            $dumpLines = & git -C $qlibRepo show "${qlibCommit}:scripts/dump_bin.py"
+            if ($LASTEXITCODE -ne 0 -or -not $dumpLines) {
+                throw "无法从 $qlibRepo 导出锁定提交的 scripts/dump_bin.py"
+            }
+            $ctxQlibScripts = Join-Path $ctxDir 'references\qlib\scripts'
+            New-Item -ItemType Directory -Force -Path $ctxQlibScripts | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path $ctxQlibScripts 'dump_bin.py'), (($dumpLines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
             New-Item -ItemType Directory -Force -Path (Join-Path $ctxDir 'deploy') | Out-Null
             Copy-Item (Join-Path $DeployDir 'Dockerfile') (Join-Path $ctxDir 'deploy\Dockerfile')
             # 确保 start-worker.sh 为 LF 行尾，避免 Linux 容器内报 /usr/bin/env: sh\r

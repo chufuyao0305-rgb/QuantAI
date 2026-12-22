@@ -1,6 +1,7 @@
 """quant routes (split out of app.py)."""
 from fastapi import APIRouter
 from api_core import *  # noqa: F401,F403
+import lake_research
 
 router = APIRouter()
 
@@ -231,6 +232,23 @@ def cancel_training(req: Request, task_id: UUID, body: Cancel):
         audit(db, req, 'training_cancel', user, space)
         return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
     return authenticated(req, 'training_cancel', task_handler=cancel, permission='trainings.submit')
+
+@router.post('/api/v1/lake-research')
+def submit_lake_research(req: Request, body: lake_research.LakeResearch, idempotency_key: UUID = Header()):
+    def submit(db, space, user):
+        try:
+            task, created = lake_research.submit(db, space, user, idempotency_key, body)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        if created: audit(db, req, 'lake_research_submit', user, space)
+        return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
+    return authenticated(req, 'lake_research_submit', task_handler=submit, permission='trainings.submit')
+
+@router.get('/api/v1/lake-research')
+def list_lake_research(req: Request):
+    def lookup(db, space, user):
+        return reply(req, dict(items=tasks.read(db, space, user, operation='lake_research')))
+    return authenticated(req, 'lake_research_list', task_handler=lookup, permission='trainings.submit')
 
 @router.get('/api/v1/models')
 def list_models(req: Request):

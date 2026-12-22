@@ -37,6 +37,7 @@ QUEUE_BY_OPERATION = {
     "news_import": QUEUE_IO, "alert_evaluate": QUEUE_IO, "notification_deliver": QUEUE_IO,
     "analysis": QUEUE_AI, "joint_screen": QUEUE_AI, "joint_evaluate": QUEUE_AI,
     "backtest": QUEUE_COMPUTE, "screen": QUEUE_COMPUTE, "train": QUEUE_COMPUTE, "predict_backtest": QUEUE_COMPUTE,
+    "lake_research": QUEUE_COMPUTE,
 }
 # Single-process harnesses (tests, capacity probes) consume every class plus the legacy default queue.
 ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
@@ -337,6 +338,35 @@ def execute(self, task_id, attempt):
         except (ValueError, OSError, SQLAlchemyError):
             with engine.begin() as db:
                 tasks.finish(db, task, attempt, token, error='TRAIN_FAILED')
+        return
+    if operation == 'lake_research':
+        import lake_research
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+        try:
+            with engine.connect() as db:
+                row = db.execute(text("SELECT config,artifact_dir FROM lake_research_runs WHERE task_id=:id"), dict(id=task)).one()
+            def check_live():
+                with engine.begin() as db:
+                    return tasks.live(db, task, attempt, token, renew=True)
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(lake_research.prepare, row)
+                while True:
+                    try:
+                        input_dir, output_dir, _ = pending.result(timeout=5)
+                        break
+                    except FutureTimeout:
+                        if not check_live():
+                            raise ValueError('LAKE_RESEARCH_STOPPED')
+            from engines.lake_research_process import run
+            engine_result = run(check_live, input_dir, output_dir)
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token,
+                             publish=lambda: lake_research.result(engine_result, output_dir))
+        except (ValueError, OSError, SQLAlchemyError, RuntimeError) as error:
+            code = (str(error) if isinstance(error, ValueError) and str(error).startswith(('LAKE_', 'QLIB_'))
+                    else 'LAKE_RESEARCH_FAILED')
+            with engine.begin() as db:
+                tasks.finish(db, task, attempt, token, error=code)
         return
     if operation == 'predict_backtest':
         import prediction_backtests

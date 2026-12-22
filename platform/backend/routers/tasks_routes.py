@@ -67,7 +67,7 @@ def set_task_schedule(req: Request, days: int, body: ScheduleState):
 @router.get("/api/v1/tasks")
 def list_tasks(req: Request,
                status: Literal['queued', 'running', 'cancel_requested', 'succeeded', 'failed', 'cancelled'] | None = None,
-               operation: Literal['login_summary','data_sync','pit_prepare','analysis','backtest','screen','train','predict_backtest','joint_screen','joint_evaluate','paper_step','news_import','alert_evaluate','notification_deliver'] | None = None,
+               operation: Literal['login_summary','data_sync','pit_prepare','analysis','backtest','screen','train','predict_backtest','joint_screen','joint_evaluate','paper_step','news_import','alert_evaluate','notification_deliver','lake_research'] | None = None,
                cursor: str | None = Query(None, max_length=200)):
     before, after_id = None, None
     if cursor is not None:

@@ -20,6 +20,16 @@ RUN pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r /tmp/requirements
     && pip install -i https://pypi.tuna.tsinghua.edu.cn/simple duckdb==2.0.1 polars==2.2.0 pandas baostock xlrd \
     && rm -f /tmp/requirements.lock
 
+# Isolated Qlib runtime for training/backtest subprocesses (engines/qlib_env.py honours QUANTAI_QLIB_PYTHON).
+RUN python -m venv /opt/qlib-venv \
+    && /opt/qlib-venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple \
+       pyqlib==0.9.7 lightgbm==4.7.0 pandas==2.3.3 numpy==1.26.4 pyarrow==23.0.1 scikit-learn==1.10.0 \
+          scipy==1.17.1 fire==0.7.1 loguru==0.8.0 tqdm==4.70.1 baostock==0.9.4 \
+          mlflow==3.12.1 mlflow-skinny==3.12.1 mlflow-tracing==3.12.1 \
+    && /opt/qlib-venv/bin/python -c "import qlib, lightgbm, pandas, pyarrow, baostock"
+ENV QUANTAI_QLIB_PYTHON=/opt/qlib-venv/bin/python
+COPY references/qlib/scripts/dump_bin.py /app/references/qlib/scripts/dump_bin.py
+
 COPY platform/.tmp/m0-tradingagents /app/platform/.tmp/m0-tradingagents
 RUN if [ -f /app/platform/.tmp/m0-tradingagents/locked-14413379/package.json ]; then \
       cd /app/platform/.tmp/m0-tradingagents/locked-14413379 && \
