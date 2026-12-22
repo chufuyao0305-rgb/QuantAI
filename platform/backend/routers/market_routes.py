@@ -24,30 +24,53 @@ def snapshot_detail(req: Request, snapshot_id: UUID):
 def download(req: Request, artifact_id: UUID):
     return access_snapshots(req, artifact=artifact_id)
 
+class CatalogSyncRequest(BaseModel, extra="forbid"):
+    source: Literal["auto", "tencent", "zhitu", "lake"] = "auto"
+
+
 @router.get("/api/v1/instruments")
 def search_instruments(req: Request, query: str = Query("", max_length=64), market: str | None = None,
-                       asset_type: str = "stock", include_delisted: bool = False, trade_date: date | None = None):
+                       asset_type: str = "stock", include_delisted: bool = False,
+                       include_synthetic: bool = False, trade_date: date | None = None,
+                       page: int = Query(default=1, ge=1), page_size: int = Query(default=50, ge=1, le=200)):
     def search(db, space, user):
-        items = market_reference.instruments(db, space, sample_access(space), query.strip(), market,
-                                             include_delisted, trade_date) if asset_type == "stock" else []
-        return reply(req, dict(workspace_id=str(space), items=items))
+        if asset_type != "stock":
+            return reply(req, dict(workspace_id=str(space), items=[], total=0, page=page, page_size=page_size, markets=[]))
+        result = market_reference.instruments_page(
+            db, space, sample_access(space), query.strip(), market,
+            include_delisted=include_delisted, include_synthetic=include_synthetic,
+            day=trade_date, page=page, page_size=page_size,
+        )
+        return reply(req, dict(workspace_id=str(space), **result))
     return authenticated(req, "instruments", task_handler=search, permission="market.read")
 
+
+@router.post("/api/v1/instruments/sync-catalog")
+def sync_instrument_catalog(req: Request, body: CatalogSyncRequest = CatalogSyncRequest()):
+    def run(db, space, user):
+        try:
+            res = market_reference.sync_catalog(db, space, source=body.source)
+        except snapshots.InvalidSample as exc:
+            return reply(req, status=502, code=str(exc))
+        except ValueError as exc:
+            return reply(req, status=422, code=str(exc))
+        audit(db, req, "instrument_catalog_sync", user, space)
+        reference_cache.invalidate(space, "instrument")
+        reference_cache.invalidate(space, "daily_quotes")
+        return reply(req, res)
+    return authenticated(req, "instrument_catalog_sync", task_handler=run, permission="snapshots.manage")
+
+
 @router.get("/api/v1/instruments/daily-quotes")
-def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=20)):
+def daily_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=50)):
     def lookup(db, space, user):
         authorized = sample_access(space)
         def load():
             items = {}
             for instrument_id in dict.fromkeys(ids):
-                try:
-                    history = bars.history(db, space, authorized, instrument_id, None, "raw", None, None)
-                except (snapshots.InvalidSample, OSError, ValueError, KeyError):
-                    continue
-                if history and history["items"]:
-                    latest = max(history["items"], key=lambda row: row["trade_date"])
-                    items[str(instrument_id)] = dict(latest, source_id=history["source_id"],
-                                                     currency=history["currency"])
+                quote = bars.latest_quote(db, space, authorized, instrument_id)
+                if quote:
+                    items[str(instrument_id)] = quote
             return {"items": items}
         return reply(req, reference_cache.read_through(space, "daily_quotes", [authorized, *ids], 30, load))
     return authenticated(req, "daily-quotes", task_handler=lookup, permission="market.read")
@@ -428,6 +451,12 @@ def pit_lake_sync_market(req: Request, body: MarketLakeSyncRequest):
             refresh_meta=body.refresh_meta,
             force=body.force,
         )
+        try:
+            res["catalog_sync"] = market_reference.sync_catalog(db, space, source="lake")
+            reference_cache.invalidate(space, "instrument")
+            reference_cache.invalidate(space, "daily_quotes")
+        except Exception:
+            pass
         audit(db, req, 'pit_lake_sync_market', user, space)
         return reply(req, res)
     return authenticated(req, 'pit_lake_sync_market', task_handler=run, permission='pit.manage')

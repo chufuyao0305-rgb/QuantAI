@@ -24,7 +24,7 @@ WORKFLOWS = (
 
 class Input(BaseModel, extra='forbid'):
     instrument_id: UUID
-    dataset_version_id: UUID
+    dataset_version_id: UUID | None = None
     model_config_version_id: UUID
     as_of: date
     language: Literal['zh','en'] = 'zh'
@@ -36,10 +36,13 @@ class AdmissionError(ValueError):
     pass
 
 
+def lake_bars_sha256(items: list[dict]) -> str:
+    return sha256(json.dumps(items, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def frozen(db,space,body):
     model=db.execute(text('SELECT * FROM model_configs WHERE workspace_id=:space AND id=:id'),dict(space=space,id=body.model_config_version_id)).first()
-    row=db.execute(text(snapshots.QUERY+' AND s.id=:id AND alias.instrument_id=:instrument'),dict(space=space,id=body.dataset_version_id,instrument=body.instrument_id)).first()
-    if model is None or row is None:
+    if model is None:
         raise AdmissionError('ANALYSIS_INPUT_MISSING')
     live=body.mode==live_budget.LIVE_MODE
     workflow = None
@@ -50,16 +53,29 @@ def frozen(db,space,body):
     live_graph = bool(workflow and workflow.get("graph") and workflow.get("allow_live") is True)
     if live and body.workflow_version_id != 'offline-evidence-v2' and not live_graph:
         raise AdmissionError('ANALYSIS_MODE_MISMATCH')
-    if row.source_id!='fixture' and (not live or str(space)!=os.environ.get('QUANTAI_ZHITU_WORKSPACE')):
-        raise AdmissionError('ANALYSIS_DATA_NOT_AUTHORIZED')
-    manifest,_=snapshots.verified(row)
-    # Analyze the selected snapshot through its end date; historical availability is unverified.
-    if body.as_of.isoformat()!=manifest['end_date']:
-        raise AdmissionError('ANALYSIS_AS_OF_MISMATCH')
+    if body.dataset_version_id is not None:
+        row=db.execute(text(snapshots.QUERY+' AND s.id=:id AND alias.instrument_id=:instrument'),dict(space=space,id=body.dataset_version_id,instrument=body.instrument_id)).first()
+        if row is None:
+            raise AdmissionError('ANALYSIS_INPUT_MISSING')
+        if row.source_id!='fixture' and (not live or str(space)!=os.environ.get('QUANTAI_ZHITU_WORKSPACE')):
+            raise AdmissionError('ANALYSIS_DATA_NOT_AUTHORIZED')
+        manifest,_=snapshots.verified(row)
+        # Analyze the selected snapshot through its end date; historical availability is unverified.
+        if body.as_of.isoformat()!=manifest['end_date']:
+            raise AdmissionError('ANALYSIS_AS_OF_MISMATCH')
+        dataset_sha256 = row.sha256
+        is_synthetic = row.source_id == 'fixture'
+    else:
+        import bars as bars_mod
+        history = bars_mod.history(db, space, True, body.instrument_id, None, 'raw', None, body.as_of)
+        if not history or not history.get('items'):
+            raise AdmissionError('ANALYSIS_INPUT_MISSING')
+        dataset_sha256 = history.get('artifact_sha256') or lake_bars_sha256(history['items'])
+        is_synthetic = history.get('source_id') == 'fixture'
     values=body.model_dump(mode='json')
-    values.update(dataset_sha256=row.sha256,model_input_hash=model.input_hash,
+    values.update(dataset_sha256=dataset_sha256,model_input_hash=model.input_hash,
                   price_version='offline-zero-v1',estimated_amount='0',currency='CNY',
-                  synthetic=row.source_id=='fixture',available_at_verified=False)
+                  synthetic=is_synthetic,available_at_verified=False)
     if workflow:
         values['workflow'] = workflow
         if workflow.get('graph'):

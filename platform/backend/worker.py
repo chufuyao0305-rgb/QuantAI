@@ -238,10 +238,13 @@ def execute(self, task_id, attempt):
                     import research_evidence
                     from datetime import date
                     with engine.connect() as db:
+                        import analysis_prechecks as checks_mod
                         space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
-                        history=bars.history(db,space,True,inputs['instrument_id'],inputs['dataset_version_id'],
+                        snap_id = inputs.get('dataset_version_id')
+                        history=bars.history(db,space,True,inputs['instrument_id'],snap_id,
                                              'raw',None,date.fromisoformat(inputs['as_of']))
-                        if not history or history['artifact_sha256']!=inputs['dataset_sha256'] or not history['items']:
+                        actual_sha = (history.get('artifact_sha256') or checks_mod.lake_bars_sha256(history['items'])) if history and history.get('items') else None
+                        if not history or not history['items'] or actual_sha != inputs['dataset_sha256']:
                             raise ValueError('ANALYSIS_SOURCE_CHANGED')
                         evidence, _ = research_evidence.enrich_single_stock_evidence(
                             db, space, inputs['instrument_id'], history, inputs['as_of'])

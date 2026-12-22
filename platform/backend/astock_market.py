@@ -51,12 +51,12 @@ class NoRedirect(HTTPRedirectHandler):
 def _symbol(code):
     """A-share code -> (market-prefixed symbol, bare digits)."""
     code = str(code).strip().upper()
-    match = re.fullmatch(r"(\d{6})(?:\.(SH|SZ))?", code)
+    match = re.fullmatch(r"(\d{6})(?:\.(SH|SZ|BJ))?", code)
     if not match:
         raise snapshots.InvalidSample("INVALID_SYMBOL")
     digits = match[1]
-    market = match[2] or ("SH" if digits[0] in "69" else "SZ")
-    return ("sh" if market == "SH" else "sz") + digits, digits
+    market = match[2] or ("SH" if digits[0] in "69" else ("BJ" if digits[0] in "48" else "SZ"))
+    return market.lower() + digits, digits
 
 
 def _get(url, referer=None):

@@ -57,10 +57,12 @@ def report(db,task,engine_result=None,workflow_execution=None):
             raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
         import bars as bars_mod
         import research_evidence
-        facts = [dict(code='DATA_REFERENCE',snapshot_id=str(body.dataset_version_id),sha256=row.inputs['dataset_sha256'])]
+        snap_ref = str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake'
+        facts = [dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
         citation_audit = None
         history = bars_mod.history(db, row.workspace_id, True, str(body.instrument_id),
-                                   str(body.dataset_version_id), 'raw', None, body.as_of)
+                                   str(body.dataset_version_id) if body.dataset_version_id else None,
+                                   'raw', None, body.as_of)
         if history and history.get('items'):
             _, extra_facts = research_evidence.enrich_single_stock_evidence(
                 db, row.workspace_id, str(body.instrument_id), history, row.inputs['as_of'])
@@ -81,7 +83,7 @@ def report(db,task,engine_result=None,workflow_execution=None):
     report = dict(kind='offline_research_report',schema_version=1,synthetic=True,
       engine='TradingAgents' if engine_result else 'deterministic-contract-scaffold',engine_result=engine_result,external_calls=0,actual_amount='0',currency='CNY',
       input_hash=expected,inputs=row.inputs,
-      facts=[dict(code='SYNTHETIC_DATA_REFERENCE',snapshot_id=str(body.dataset_version_id),sha256=row.inputs['dataset_sha256'])],
+      facts=[dict(code='SYNTHETIC_DATA_REFERENCE',snapshot_id=str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake',sha256=row.inputs['dataset_sha256'])],
       inferences=[],risks=['SYNTHETIC_ONLY','NOT_INVESTMENT_ANALYSIS'],
       uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None)
     if workflow:
