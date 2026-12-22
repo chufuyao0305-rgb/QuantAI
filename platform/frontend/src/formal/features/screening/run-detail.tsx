@@ -85,7 +85,7 @@ export function ScreenRunDetailPage() {
 
   return (
     <FormalPage
-      title={`${tn('nav.screening')} · ${tn('title.screenRunDetail')}`}
+      title={`${tn('nav.screening')} · ${tf('title.screenRunDetail')}`}
       desc={tf('desc.screenRunDetail')}
       status="live"
       actions={

@@ -20,11 +20,15 @@ def _row_to_lake_item(record, prev_close):
     low_val = record.get("low", close_val)
     prev_val = record.get("previous_close")
     if prev_val is None:
+        prev_val = record.get("prev_close")
+    if prev_val is None:
         prev_val = prev_close if prev_close is not None else open_val
     vol = record.get("volume_shares")
     if vol is None:
         vol = record.get("volume", 0)
     amt = record.get("amount_cny")
+    if amt is None:
+        amt = record.get("amount")
     if amt is None:
         amt = record.get("turnover", 0)
     return dict(
@@ -39,7 +43,61 @@ def _row_to_lake_item(record, prev_close):
     )
 
 
-def _lake_rows_for_instrument(db, space, instrument):
+_TDX_BARS_CACHE: dict[tuple[str, tuple[int, int]], tuple[float, list[dict]]] = {}
+_TDX_BARS_TTL = 600.0
+_TDX_BARS_MAX = 256
+
+
+def _tdx_rows_for_instrument(lake_id: str) -> list[dict]:
+    """Read multi-year daily bars for one instrument from `_tdx_day_*.parquet` partitions via DuckDB."""
+    import time
+
+    bars_dir = pit_lake.lake_root() / "bars"
+    if not bars_dir.exists() or not any(bars_dir.glob("_tdx_day_*.parquet")):
+        return []
+    try:
+        import duckdb
+        import pit_lake_engine
+    except ImportError:
+        return []
+    sig = pit_lake_engine._bars_signature(bars_dir)
+    cache_key = (lake_id, sig)
+    hit = _TDX_BARS_CACHE.get(cache_key)
+    if hit and (time.monotonic() - hit[0]) < _TDX_BARS_TTL:
+        return hit[1]
+    glob_path = str(bars_dir / "_tdx_day_*.parquet").replace("\\", "/")
+    con = duckdb.connect()
+    try:
+        schema_cols = {
+            str(r[0])
+            for r in con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+            ).fetchall()
+        }
+        prev_expr = "prev_close" if "prev_close" in schema_cols else "CAST(NULL AS DOUBLE) AS prev_close"
+        amt_expr = "amount" if "amount" in schema_cols else "CAST(NULL AS DOUBLE) AS amount"
+        cur = con.execute(
+            f"""
+            SELECT date, open, high, low, close, {prev_expr}, volume, {amt_expr}
+            FROM read_parquet('{glob_path}', union_by_name=true)
+            WHERE instrument_id = ? AND close > 0 AND (open IS NULL OR open > 0)
+            ORDER BY date ASC
+            """,
+            [lake_id],
+        )
+        cols = [d[0] for d in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    except Exception:
+        rows = []
+    finally:
+        con.close()
+    if len(_TDX_BARS_CACHE) >= _TDX_BARS_MAX:
+        _TDX_BARS_CACHE.clear()
+    _TDX_BARS_CACHE[cache_key] = (time.monotonic(), rows)
+    return rows
+
+
+def _lake_rows_for_instrument(db, space, instrument, *, include_tdx: bool = False):
     row = db.execute(text("""
         SELECT exchange, local_symbol, currency FROM instruments
         WHERE workspace_id=:space AND id=:instrument
@@ -49,12 +107,20 @@ def _lake_rows_for_instrument(db, space, instrument):
     lake_id = market_reference.lake_instrument_id(row.exchange, row.local_symbol)
     if not lake_id:
         return row, None, []
+    by_date: dict[str, dict] = {}
+    if include_tdx:
+        for rec in _tdx_rows_for_instrument(lake_id):
+            d_str = str(rec.get("date") or "")[:10]
+            if d_str:
+                by_date[d_str] = rec
     path = pit_lake.bars_path(lake_id)
-    if not path.exists():
-        return row, lake_id, []
-    import pyarrow.parquet as pq
-    raw_rows = pq.read_table(path).to_pylist()
-    raw_rows.sort(key=lambda r: str(r.get("date") or "")[:10])
+    if path.exists():
+        import pyarrow.parquet as pq
+        for rec in pq.read_table(path).to_pylist():
+            d_str = str(rec.get("date") or "")[:10]
+            if d_str:
+                by_date[d_str] = rec
+    raw_rows = [by_date[d] for d in sorted(by_date)]
     return row, lake_id, raw_rows
 
 
@@ -128,7 +194,7 @@ def _fetch_on_demand_bars(lake_id: str, basis: str, start, end) -> list[dict]:
 
 
 def _lake_history(db, space, instrument, basis, start, end, allow_fetch=True):
-    row, lake_id, raw_rows = _lake_rows_for_instrument(db, space, instrument)
+    row, lake_id, raw_rows = _lake_rows_for_instrument(db, space, instrument, include_tdx=True)
     if not row or not lake_id:
         return None
     source_id = "pit_lake"

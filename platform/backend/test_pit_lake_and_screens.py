@@ -333,3 +333,71 @@ def test_cross_section_skips_tdx_suspended_rows_and_lake_never_stores_open_sessi
     assert [r["date"] for r in returned] == ["2026-12-21", "2026-12-22"]
     stored = pit_lake._read_parquet(pit_lake.bars_path("CN:SH:600519"))
     assert [str(r["date"])[:10] for r in stored] == ["2026-12-21"]
+
+
+def test_default_as_of_anchors_to_latest_tdx_day_and_snapshot_valuations_pit(tmp_path, monkeypatch):
+    """On-demand per-stock bars for day T+1 must not shift full-market default as_of away from TDX day T,
+    snapshot valuations must feed PE/PB filters strictly by date <= as_of, and TDX partitions serve BJ history."""
+    import bars
+
+    monkeypatch.setenv("QUANTAI_ARTIFACTS_DIR", str(tmp_path))
+    pit_lake_engine.invalidate_cross_section_cache()
+    bars._TDX_BARS_CACHE.clear()
+
+    d1, d2, d3 = date(2026, 12, 18), date(2026, 12, 21), date(2026, 12, 22)
+    bars_dir = pit_lake.lake_root() / "bars"
+    bars_dir.mkdir(parents=True, exist_ok=True)
+    for day in (d1, d2):
+        pit_lake._write_parquet(
+            bars_dir / f"_tdx_day_{day.isoformat().replace('-', '')}.parquet",
+            [
+                dict(instrument_id="CN:SH:600519", date=day.isoformat(), name="贵州茅台",
+                     prev_close=1500.0, open=1500.0, high=1520.0, low=1490.0, close=1510.0, volume=1000.0, amount=1.5e6),
+                dict(instrument_id="CN:SZ:000001", date=day.isoformat(), name="平安银行",
+                     prev_close=10.0, open=10.0, high=10.2, low=9.9, close=10.1, volume=2000.0, amount=2e4),
+                dict(instrument_id="CN:BJ:430047", date=day.isoformat(), name="诺思兰德",
+                     prev_close=12.0, open=12.0, high=12.5, low=11.8, close=12.3, volume=500.0, amount=6e3),
+            ],
+        )
+
+    # One single stock gets an on-demand bar for d3 while TDX full-market is still at d2.
+    pit_lake.merge_bars(
+        "CN:SH:600519",
+        [dict(instrument="CN:SH:600519", date=d3.isoformat(), open=1510.0, high=1530.0, low=1505.0,
+              close=1525.0, volume_shares=1200, amount_cny=1.8e6)],
+        d3,
+        d3,
+    )
+
+    written = pit_lake_engine.save_snapshot_valuations(
+        [
+            dict(instrument_id="CN:SH:600519", name="贵州茅台", price=1510.0, pe_ttm=22.5, pb=7.1, suspended=False),
+            dict(instrument_id="CN:SZ:000001", name="平安银行", price=10.1, pe_ttm=5.8, pb=0.62, suspended=False),
+        ],
+        d2,
+    )
+    assert written == 2
+
+    # Full-market default query must stay anchored to d2 so 000001 & 430047 are NOT falsely suspended.
+    panel = pit_lake_engine.query_lake_cross_section()
+    assert panel["as_of"] == d2.isoformat()
+    by_id = {r["instrument_id"]: r for r in panel["items"]}
+    assert by_id["CN:SH:600519"]["suspended"] is False and by_id["CN:SH:600519"]["pe_ttm"] == pytest.approx(22.5)
+    assert by_id["CN:SZ:000001"]["suspended"] is False and by_id["CN:SZ:000001"]["pb_mrq"] == pytest.approx(0.62)
+    assert by_id["CN:BJ:430047"]["suspended"] is False
+
+    # PIT guard: at d1 (< d2), d2 valuation snapshot must NOT leak.
+    earlier = pit_lake_engine.query_lake_cross_section(as_of=d1)
+    earlier_by_id = {r["instrument_id"]: r for r in earlier["items"]}
+    assert earlier_by_id["CN:SH:600519"]["pe_ttm"] is None
+
+    # Default PE 0-40 screen hits both valued stocks.
+    cands, matched = screens.execute_cross_section(
+        panel["items"], dict(pe_ttm_min=0, pe_ttm_max=40, exclude_st=True, exclude_suspended=True, top_n=20)
+    )
+    assert matched == 2 and {c["instrument_id"] for c in cands} == {"CN:SH:600519", "CN:SZ:000001"}
+
+    # BJ historical symbol served directly from TDX day partitions.
+    bj_rows = bars._tdx_rows_for_instrument("CN:BJ:430047")
+    assert [str(r["date"])[:10] for r in bj_rows] == [d1.isoformat(), d2.isoformat()]
+

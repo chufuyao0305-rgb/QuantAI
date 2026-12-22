@@ -382,9 +382,13 @@ def pit_lake_status(req: Request):
 
 @router.get('/api/v1/pit-lake/cross-section')
 def pit_lake_cross_section(req: Request, as_of: date | None = None, limit: int = Query(default=100, ge=1, le=500)):
+    import market_overview
     import pit_lake_engine
     def lookup(db, space, user):
-        panel = pit_lake_engine.query_lake_cross_section(as_of=as_of)
+        panel = pit_lake_engine.query_lake_cross_section(
+            as_of=as_of,
+            industry_lookup=market_overview._get_sw_lookup(),
+        )
         return reply(req, {**panel, 'items': panel['items'][:limit]})
     return authenticated(req, 'pit_lake_cross_section', task_handler=lookup, permission='pit.manage')
 

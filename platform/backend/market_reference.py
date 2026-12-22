@@ -369,6 +369,18 @@ def _catalog_from_tencent() -> list[dict]:
             )
         except OSError:
             pass
+    try:
+        import pit_lake_engine
+        val_date = pit_lake_engine._latest_tdx_day(pit_lake.lake_root() / "bars")
+        if val_date is None or val_date.isoformat() < today_iso:
+            now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+            if (now_cn.hour, now_cn.minute) >= (15, 30) and now_cn.weekday() < 5:
+                val_date = now_cn.date()
+            elif val_date is None:
+                val_date = now_cn.date()
+        pit_lake_engine.save_snapshot_valuations(rows, val_date)
+    except Exception:
+        pass
     return out
 
 
@@ -426,6 +438,15 @@ def sync_catalog(db, space, source: str = "auto") -> dict:
     if not rows:
         return dict(source=used_source, total=0, inserted=0, updated=0, errors=errors)
 
+    sw_lookup = None
+    try:
+        import official_market_data as omd
+        sw_rows = omd.load_sw_history()
+        if sw_rows:
+            sw_lookup = omd.build_sw_lookup(sw_rows)
+    except Exception:
+        sw_lookup = None
+
     valid_from = date(1990, 1, 1)
     valid_to = date(2099, 12, 31)
 
@@ -453,6 +474,11 @@ def sync_catalog(db, space, source: str = "auto") -> dict:
         key = (item["exchange"], item["local_symbol"])
         name = item.get("name", "")
         industry = item.get("industry", "")
+        if not industry and sw_lookup is not None:
+            try:
+                industry = sw_lookup(item["local_symbol"], None) or ""
+            except Exception:
+                industry = ""
         provider_symbol = item["provider_symbol"]
         cur = existing_by_key.get(key)
         if cur is not None:

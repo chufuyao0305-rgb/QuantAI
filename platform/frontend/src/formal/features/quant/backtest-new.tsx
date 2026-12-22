@@ -96,7 +96,7 @@ export function BacktestNewPage() {
       actions={<BackLink to="/backtests" label={tn('nav.backtests')} />}
     >
       <Guard perm="backtests.submit">
-        <Alert type="warning" showIcon message={t('backtestExploratory')} />
+        <Alert type="warning" showIcon message={engine === 'pit' ? t('backtestPitScope') : t('backtestExploratory')} />
         <Panel title={t('backtestsTitle')} testId="backtest-new-panel">
           <p className="qa-dim formal-note">{t('backtestsHint')}</p>
           <Loadable loading={strategies.loading} error={strategies.error} reload={strategies.reload}>

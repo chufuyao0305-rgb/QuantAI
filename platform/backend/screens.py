@@ -253,7 +253,11 @@ def result(db, task):
                 ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of
             )
         else:
-            panel = pit_lake_engine.query_lake_cross_section(as_of=as_of)
+            import market_overview
+            panel = pit_lake_engine.query_lake_cross_section(
+                as_of=as_of,
+                industry_lookup=market_overview._get_sw_lookup(),
+            )
 
         candidates, matched = execute_cross_section(panel["items"], rules)
         return dict(

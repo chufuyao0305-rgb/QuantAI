@@ -68,6 +68,69 @@ def _scan_bars_signature(bars_dir: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def _lake_signature(root: Path) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Combined (bars, valuations) signature so valuation snapshots auto-invalidate caches."""
+    return (_bars_signature(root / "bars"), _bars_signature(root / "valuations"))
+
+
+def _latest_tdx_day(bars_dir: Path) -> date | None:
+    """Return latest trading date present among full-market `_tdx_day_YYYYMMDD.parquet` partitions."""
+    best: date | None = None
+    try:
+        with os.scandir(bars_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("_tdx_day_") and name.endswith(".parquet") and len(name) == 25:
+                    ymd = name[9:17]
+                    if ymd.isdigit():
+                        try:
+                            d = date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
+                        except ValueError:
+                            continue
+                        if best is None or d > best:
+                            best = d
+    except OSError:
+        return None
+    return best
+
+
+def save_snapshot_valuations(snap: list[dict], trade_date: str | date) -> int:
+    """Persist full-market Tencent snapshot PE/PB into a PIT daily valuation partition."""
+    if not snap:
+        return 0
+    iso = trade_date.isoformat() if isinstance(trade_date, date) else str(trade_date)[:10]
+    ymd = iso.replace("-", "")
+    if len(ymd) != 8 or not ymd.isdigit():
+        return 0
+    rows: list[dict] = []
+    for item in snap:
+        inst = str(item.get("instrument_id") or "")
+        if not inst:
+            continue
+        pe = _clean_num(item.get("pe_ttm"))
+        pb = _clean_num(item.get("pb") if item.get("pb") is not None else item.get("pb_mrq"))
+        if pe is None and pb is None:
+            continue
+        name = str(item.get("name") or "")
+        rows.append(dict(
+            instrument_id=inst,
+            date=iso,
+            close=_clean_num(item.get("price") if item.get("price") is not None else item.get("close")),
+            pe_ttm=pe,
+            pb_mrq=pb,
+            is_st=("ST" in name.upper()),
+            tradestatus="0" if item.get("suspended") else "1",
+            source="tencent_snapshot",
+        ))
+    if not rows:
+        return 0
+    val_dir = pit_lake.lake_root() / "valuations"
+    val_dir.mkdir(parents=True, exist_ok=True)
+    pit_lake._write_parquet(val_dir / f"_snapshot_val_{ymd}.parquet", rows)
+    invalidate_cross_section_cache()
+    return len(rows)
+
+
 def invalidate_cross_section_cache() -> None:
     """Clear in-process TTL cache for lake cross-section queries and overview."""
     with _cs_lock:
@@ -388,22 +451,43 @@ def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: s
         glob_path = str(val_dir / "*.parquet").replace("\\", "/")
         con = duckdb.connect()
         try:
+            schema_rows = con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+            ).fetchall()
+            cols_set = {str(r[0]) for r in schema_rows}
+            if "instrument_id" in cols_set and "instrument" in cols_set:
+                inst_expr = "COALESCE(instrument_id, instrument)"
+            elif "instrument_id" in cols_set:
+                inst_expr = "instrument_id"
+            elif "instrument" in cols_set:
+                inst_expr = "instrument"
+            else:
+                return {}
             where = "WHERE CAST(date AS VARCHAR) <= ?"
             params: list = [as_of_iso]
             if instruments:
                 placeholders = ",".join("?" for _ in instruments)
-                where += f" AND instrument_id IN ({placeholders})"
+                where += f" AND {inst_expr} IN ({placeholders})"
                 params.extend(sorted(instruments))
             sql = f"""
                 SELECT * EXCLUDE (rn) FROM (
-                    SELECT *, ROW_NUMBER() OVER (PARTITION BY instrument_id ORDER BY date DESC) AS rn
+                    SELECT *, {inst_expr} AS _inst_id,
+                           ROW_NUMBER() OVER (PARTITION BY {inst_expr} ORDER BY date DESC) AS rn
                     FROM read_parquet('{glob_path}', union_by_name=true)
                     {where}
                 ) WHERE rn = 1
             """
             cur = con.execute(sql, params)
             cols = [d[0] for d in cur.description]
-            return {str(r[cols.index("instrument_id")]): dict(zip(cols, r)) for r in cur.fetchall()}
+            id_idx = cols.index("_inst_id")
+            out_duck: dict[str, dict] = {}
+            for r in cur.fetchall():
+                key = str(r[id_idx] or "")
+                if key:
+                    rec = dict(zip(cols, r))
+                    rec["instrument_id"] = key
+                    out_duck[key] = rec
+            return out_duck
         except Exception:
             pass
         finally:
@@ -416,14 +500,21 @@ def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: s
             rows = pq.read_table(p).to_pylist()
         except Exception:
             continue
-        valid = [r for r in rows if str(r.get("date") or "")[:10] <= as_of_iso]
-        if not valid:
-            continue
-        valid.sort(key=lambda x: str(x.get("date") or "")[:10])
-        last = valid[-1]
-        inst = str(last.get("instrument_id") or "")
-        if inst and (instruments is None or inst in instruments):
-            out[inst] = last
+        by_inst: dict[str, dict] = {}
+        for r in rows:
+            d_str = str(r.get("date") or "")[:10]
+            if d_str > as_of_iso:
+                continue
+            inst = str(r.get("instrument_id") or r.get("instrument") or "")
+            if not inst or (instruments is not None and inst not in instruments):
+                continue
+            prev = by_inst.get(inst)
+            if prev is None or d_str >= str(prev.get("date") or "")[:10]:
+                by_inst[inst] = r
+        for inst, rec in by_inst.items():
+            prev = out.get(inst)
+            if prev is None or str(rec.get("date") or "")[:10] >= str(prev.get("date") or "")[:10]:
+                out[inst] = rec
     return out
 
 
@@ -484,7 +575,7 @@ def query_lake_cross_section(
 ) -> dict:
     """Query the local PIT Parquet lake and compute cross-sectional metrics as of `as_of`."""
     root = pit_lake.lake_root()
-    sig = _bars_signature(root / "bars")
+    sig = _lake_signature(root)
     as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
     inst_key = tuple(sorted(str(x) for x in instruments)) if instruments else None
     cache_key = (str(root), sig, as_of_key, inst_key, int(lookback_days), industry_lookup is not None)
@@ -536,12 +627,18 @@ def _compute_lake_cross_section(
     inst_set = {str(x) for x in instruments} if instruments else None
     meta_map = _load_meta_map(root)
 
-    # Determine effective as_of date (if omitted, take max trade date present in the lake).
+    # Determine effective as_of date: for full-market queries, anchor on the latest
+    # full-market TDX daily partition so a few on-demand per-stock bars cannot advance
+    # as_of and falsely mark the other 5,500+ instruments as suspended.
     if as_of is not None:
         as_of_date = as_of if isinstance(as_of, date) else date.fromisoformat(str(as_of)[:10])
     else:
-        max_dates = [m.get("bars_max") for m in meta_map.values() if m.get("bars_max")]
-        as_of_date = date.fromisoformat(max(max_dates)) if max_dates else date.today()
+        tdx_latest = _latest_tdx_day(bars_dir) if inst_set is None else None
+        if tdx_latest is not None:
+            as_of_date = tdx_latest
+        else:
+            max_dates = [m.get("bars_max") for m in meta_map.values() if m.get("bars_max")]
+            as_of_date = date.fromisoformat(max(max_dates)) if max_dates else date.today()
     as_of_iso = as_of_date.isoformat()
     min_iso = (as_of_date - timedelta(days=max(lookback_days, 45))).isoformat()
 
@@ -892,6 +989,7 @@ def sync_market_tdx_range(
 
     meta_refreshed = 0
     meta_error: str | None = None
+    snap: list[dict] = []
     if refresh_meta:
         try:
             snap = astock_market.market_snapshot("all")
@@ -999,12 +1097,21 @@ def sync_market_tdx_range(
     if pool is not None:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    valuations_written = 0
+    if snap:
+        val_date = max_synced_iso or _latest_tdx_day(bars_dir)
+        if val_date is not None:
+            try:
+                valuations_written = save_snapshot_valuations(snap, val_date)
+            except OSError:
+                valuations_written = 0
+
     if bulk_meta:
         pit_lake._atomic_write_bytes(
             bulk_path,
             json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
         )
-    if total_rows > 0 or meta_refreshed:
+    if total_rows > 0 or meta_refreshed or valuations_written:
         invalidate_cross_section_cache()
 
     return dict(
@@ -1020,6 +1127,7 @@ def sync_market_tdx_range(
         meta_refreshed=meta_refreshed,
         meta_total=len(bulk_meta),
         meta_error=meta_error,
+        valuations_written=valuations_written,
         latest_trade_date=max_synced_iso,
         elapsed_sec=round(time.monotonic() - t0, 2),
     )

@@ -137,7 +137,7 @@ def lake_overview(as_of: str | date | None = None, top_n: int = 15) -> dict:
     import pit_lake
 
     root = pit_lake.lake_root()
-    sig = pit_lake_engine._bars_signature(root / "bars")
+    sig = pit_lake_engine._lake_signature(root)
     as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
     key = (str(root), sig, as_of_key, int(top_n))
     now = time.monotonic()
