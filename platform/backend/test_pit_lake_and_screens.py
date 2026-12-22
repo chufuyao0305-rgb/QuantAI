@@ -174,3 +174,40 @@ def test_incremental_sync_plan_and_fault_isolation(tmp_path, monkeypatch):
     assert res2["skipped_up_to_date"] == 1
     assert res2["synced"] == 0
     assert calls == []
+
+
+def test_tdx_market_sync_parallel_downloads_resume_and_holidays(tmp_path, monkeypatch):
+    import astock_market
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    holiday = date(2026, 10, 1)
+    broken = date(2026, 10, 9)
+    fetched = []
+
+    def fake_package(day, a_shares_only=True):
+        fetched.append(day)
+        if day == holiday:
+            return None
+        if day == broken:
+            raise RuntimeError("simulated corrupt zip")
+        return [dict(instrument_id="CN:SZ:000001", date=day.isoformat(), open=10.0, high=10.5, low=9.8,
+                     close=10.2, volume=1000, amount=10200.0, name="平安银行")]
+
+    monkeypatch.setattr(astock_market, "tdx_daily_package", fake_package)
+    seen = []
+    res = pit_lake_engine.sync_market_tdx_range(
+        date(2026, 9, 28), date(2026, 10, 11), refresh_meta=False, download_workers=4, progress=seen.append,
+    )
+    weekdays = [d for d in (date(2026, 9, 28) + timedelta(days=i) for i in range(14)) if d.weekday() < 5]
+    assert sorted(fetched) == weekdays
+    assert seen == [d.isoformat() for d in weekdays]
+    assert res["skipped_holidays"] == [holiday.isoformat()]
+    assert [f["date"] for f in res["failed_days"]] == [broken.isoformat()]
+    assert len(res["synced_days"]) == len(weekdays) - 2 and res["total_rows_written"] == len(weekdays) - 2
+
+    fetched.clear()
+    rerun = pit_lake_engine.sync_market_tdx_range(
+        date(2026, 9, 28), date(2026, 10, 11), refresh_meta=False, download_workers=4,
+    )
+    assert sorted(fetched) == [holiday, broken]
+    assert len(rerun["skipped_cached"]) == len(weekdays) - 2

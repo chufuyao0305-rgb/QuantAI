@@ -814,6 +814,8 @@ def sync_market_tdx_range(
     force: bool = False,
     a_shares_only: bool = True,
     check_live: Callable[[], bool] | None = None,
+    download_workers: int = 1,
+    progress: Callable[[str], None] | None = None,
 ) -> dict:
     """Full-market (5,500+ A-share) incremental sync via Tongdaxin official post-close daily zip packages.
 
@@ -872,24 +874,44 @@ def sync_market_tdx_range(
     total_rows = 0
     max_synced_iso: str | None = None
 
+    pending: list[date] = []
     day = start_date
     while day <= end_date:
+        if day.weekday() < 5:
+            iso = day.isoformat()
+            day_path = bars_dir / f"_tdx_day_{iso.replace('-', '')}.parquet"
+            if day_path.exists() and day_path.stat().st_size > 0 and not force:
+                skipped_cached.append(iso)
+                if max_synced_iso is None or iso > max_synced_iso:
+                    max_synced_iso = iso
+            else:
+                pending.append(day)
+        day += timedelta(days=1)
+
+    def _fetch(d: date):
+        try:
+            return d, astock_market.tdx_daily_package(d, a_shares_only=a_shares_only), None
+        except Exception as exc:
+            return d, None, exc
+
+    workers = max(1, min(int(download_workers), 8))
+    if workers == 1:
+        fetched = (_fetch(d) for d in pending)
+        pool = None
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        pool = ThreadPoolExecutor(max_workers=workers)
+        fetched = pool.map(_fetch, pending)
+
+    for day, rows, fetch_error in fetched:
         if check_live is not None and not check_live():
             break
-        if day.weekday() >= 5:
-            day += timedelta(days=1)
-            continue
         iso = day.isoformat()
         ymd = iso.replace("-", "")
         day_path = bars_dir / f"_tdx_day_{ymd}.parquet"
-        if day_path.exists() and day_path.stat().st_size > 0 and not force:
-            skipped_cached.append(iso)
-            if max_synced_iso is None or iso > max_synced_iso:
-                max_synced_iso = iso
-            day += timedelta(days=1)
-            continue
         try:
-            rows = astock_market.tdx_daily_package(day, a_shares_only=a_shares_only)
+            if fetch_error is not None:
+                raise fetch_error
             if rows is None:
                 skipped_holidays.append(iso)
             elif rows:
@@ -924,7 +946,10 @@ def sync_market_tdx_range(
                     bulk_meta[inst] = cur
         except Exception as exc:
             failed_days.append(dict(date=iso, error=str(exc)[:180]))
-        day += timedelta(days=1)
+        if progress is not None:
+            progress(iso)
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     if bulk_meta:
         pit_lake._atomic_write_bytes(
