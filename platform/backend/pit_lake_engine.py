@@ -1111,6 +1111,15 @@ def sync_market_tdx_range(
             bulk_path,
             json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
         )
+    reference_rebuilt = False
+    if total_rows > 0:
+        try:
+            import pit_lake_reference
+            pit_lake_reference.build()
+            reference_rebuilt = True
+        except Exception:
+            reference_rebuilt = False
+
     if total_rows > 0 or meta_refreshed or valuations_written:
         invalidate_cross_section_cache()
 
@@ -1128,6 +1137,7 @@ def sync_market_tdx_range(
         meta_total=len(bulk_meta),
         meta_error=meta_error,
         valuations_written=valuations_written,
+        reference_rebuilt=reference_rebuilt,
         latest_trade_date=max_synced_iso,
         elapsed_sec=round(time.monotonic() - t0, 2),
     )

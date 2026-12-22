@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { fmtCnTime, term } from '../shared'
 
 export type TaskRow = {
+  operation?: string | null
   source_id: string | null
   last_event_id: number
   can_cancel: boolean
@@ -10,12 +11,51 @@ export type TaskRow = {
   batch_id: string | null
   batch_counts: { total: number; succeeded: number; failed: number; cancelled: number } | null
   task_id: string
-  days: number
+  days: number | null
   status: string
   created_at: string
   attempt: number
-  result: { logins: number; accounts: number } | null
+  result: Record<string, unknown> | null
   error_code: string | null
+}
+
+function renderTaskType(item: TaskRow, t: (key: string, opts?: Record<string, unknown>) => string): string {
+  if (item.operation === 'login_summary' || (!item.operation && !item.source_id && item.days != null)) {
+    return item.days != null ? `${term(t, 'login_summary')} · ${t('days', { days: item.days })}` : term(t, 'login_summary')
+  }
+  if (item.source_id) {
+    return item.operation ? `${term(t, item.operation)} · ${term(t, item.source_id)}` : term(t, item.source_id)
+  }
+  if (item.operation) {
+    return term(t, item.operation)
+  }
+  return '—'
+}
+
+function renderTaskSummary(item: TaskRow, t: (key: string, opts?: Record<string, unknown>) => string): string {
+  const res = item.result
+  if (!res || typeof res !== 'object') return '—'
+  if (typeof res.logins === 'number' && typeof res.accounts === 'number') {
+    return t('numbers', { logins: res.logins, accounts: res.accounts })
+  }
+  if (res.kind === 'lake_research_run') {
+    const oos = res.oos as { rank_ic_mean?: number | null } | undefined
+    const recon = res.reconciliation as { passed?: boolean } | undefined
+    const ic = typeof oos?.rank_ic_mean === 'number' ? oos.rank_ic_mean.toFixed(4) : '—'
+    const tag = recon?.passed ? 'PASS' : 'FAIL'
+    return `Rank IC ${ic} · ${tag}`
+  }
+  if (typeof res.matched_count === 'number') {
+    const scanned = typeof res.total_scanned === 'number' ? ` / ${res.total_scanned}` : ''
+    return `${res.matched_count}${scanned}`
+  }
+  if (typeof res.total_return === 'number') {
+    return `${(res.total_return * 100).toFixed(2)}%`
+  }
+  if (typeof res.kind === 'string') {
+    return res.kind
+  }
+  return '—'
 }
 
 export function statusColor(status: string): string | undefined {
@@ -53,7 +93,7 @@ export function TasksTable({
           width: 210,
           render: (_v, item) => (
             <div>
-              <strong>{item.source_id ? term(t, item.source_id) : t('days', { days: item.days })}</strong>
+              <strong>{renderTaskType(item, t)}</strong>
               {item.batch_counts && (
                 <div className="qa-dim formal-note" style={{ margin: 0 }}>
                   {t('totals', { ...item.batch_counts })}
@@ -81,10 +121,9 @@ export function TasksTable({
           render: (v: number) => t('attempt', { n: v }),
         },
         {
-          title: t('summary'),
-          width: 180,
-          render: (_v, item) =>
-            !item.source_id && item.result ? t('numbers', { ...item.result }) : '—',
+          title: t('taskSummary'),
+          width: 190,
+          render: (_v, item) => <span className="qa-mono qa-small">{renderTaskSummary(item, t)}</span>,
         },
         {
           title: tf('ui.status'),

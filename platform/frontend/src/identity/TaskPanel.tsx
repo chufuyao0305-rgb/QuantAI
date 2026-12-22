@@ -9,7 +9,8 @@ import { watchEn, watchZh, type Api } from './Watchlists'
 
 export const taskZh = {
   ...detailZh,
-  taskFilterStatus: '任务状态', taskFilterType: '任务类型', taskFilterAll: '全部', login_summary: '登录统计', data_sync: '数据同步', analysis: '离线研究',
+  taskFilterStatus: '任务状态', taskFilterType: '任务类型', taskFilterAll: '全部', taskSummary: '结果摘要', login_summary: '登录统计', data_sync: '数据同步', pit_prepare: '时点数据集准备', analysis: 'AI 投研分析', screen: '条件选股', backtest: '策略回测', train: '模型训练', predict_backtest: '预测回测', lake_research: '全市场湖滚动研究',
+  LAKE_REFERENCE_MISSING: 'PIT 湖参考表未构建，请先同步通达信日包并重建参考表。', LAKE_EXPORT_OUT_OF_COVERAGE: '所选日期区间超出当前 PIT 湖参考表覆盖范围。', LAKE_RESEARCH_FAILED: '全市场 PIT 湖滚动研究执行失败。', LAKE_RESEARCH_TIMEOUT: '全市场 PIT 湖滚动研究执行超时。',
   retryTask: '重试失败任务', retryAsk: '使用原输入重试？最多执行三次。', TASK_RETRY_UNAVAILABLE: '此任务不可重试，请刷新状态。',
   ...referenceZh,
   ...dailyZh,
@@ -33,7 +34,8 @@ export const taskZh = {
 }
 export const taskEn: Record<keyof typeof taskZh, string> = {
   ...detailEn,
-  taskFilterStatus: 'Task status', taskFilterType: 'Task type', taskFilterAll: 'All', login_summary: 'Sign-in summary', data_sync: 'Data sync', analysis: 'Offline research',
+  taskFilterStatus: 'Task status', taskFilterType: 'Task type', taskFilterAll: 'All', taskSummary: 'Result summary', login_summary: 'Sign-in summary', data_sync: 'Data sync', pit_prepare: 'PIT dataset prepare', analysis: 'AI research', screen: 'Stock screening', backtest: 'Strategy backtest', train: 'Model training', predict_backtest: 'Prediction backtest', lake_research: 'Lake rolling research',
+  LAKE_REFERENCE_MISSING: 'PIT lake reference tables are not built yet. Sync TDX daily data and rebuild reference first.', LAKE_EXPORT_OUT_OF_COVERAGE: 'Selected date range exceeds the PIT lake reference coverage.', LAKE_RESEARCH_FAILED: 'Full-market PIT lake research run failed.', LAKE_RESEARCH_TIMEOUT: 'Full-market PIT lake research run timed out.',
   retryTask: 'Retry failed task', retryAsk: 'Retry the original input? Maximum three attempts.', TASK_RETRY_UNAVAILABLE: 'Retry unavailable. Refresh the task status.',
   ...referenceEn,
   ...dailyEn,

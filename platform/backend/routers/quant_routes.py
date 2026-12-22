@@ -233,6 +233,25 @@ def cancel_training(req: Request, task_id: UUID, body: Cancel):
         return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
     return authenticated(req, 'training_cancel', task_handler=cancel, permission='trainings.submit')
 
+@router.get('/api/v1/lake-research/reference')
+def get_lake_research_reference(req: Request):
+    def lookup(db, space, user):
+        import pit_lake_reference
+        return reply(req, dict(manifest=pit_lake_reference.load_manifest()))
+    return authenticated(req, 'lake_research_reference', task_handler=lookup, permission='trainings.submit')
+
+@router.post('/api/v1/lake-research/reference/rebuild')
+def rebuild_lake_research_reference(req: Request):
+    def rebuild(db, space, user):
+        import pit_lake_reference
+        try:
+            manifest = pit_lake_reference.build()
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        audit(db, req, 'lake_reference_rebuild', user, space)
+        return reply(req, dict(manifest=manifest))
+    return authenticated(req, 'lake_reference_rebuild', task_handler=rebuild, permission='snapshots.manage')
+
 @router.post('/api/v1/lake-research')
 def submit_lake_research(req: Request, body: lake_research.LakeResearch, idempotency_key: UUID = Header()):
     def submit(db, space, user):
@@ -249,6 +268,20 @@ def list_lake_research(req: Request):
     def lookup(db, space, user):
         return reply(req, dict(items=tasks.read(db, space, user, operation='lake_research')))
     return authenticated(req, 'lake_research_list', task_handler=lookup, permission='trainings.submit')
+
+@router.post('/api/v1/lake-research/{task_id}/cancel')
+def cancel_lake_research(req: Request, task_id: UUID, body: Cancel):
+    def cancel(db, space, user):
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='lake_research'"),
+                        dict(id=task_id, space=space, user=user))
+        if not row:
+            return reply(req, status=404, code='missing')
+        outcome = tasks.cancel(db, space, user, task_id, body.reason)
+        if outcome == 'terminal':
+            return reply(req, status=409, code='TASK_TERMINAL')
+        audit(db, req, 'lake_research_cancel', user, space)
+        return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
+    return authenticated(req, 'lake_research_cancel', task_handler=cancel, permission='trainings.submit')
 
 @router.get('/api/v1/models')
 def list_models(req: Request):

@@ -1,0 +1,679 @@
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
+import {
+  Alert,
+  Button,
+  Descriptions,
+  Input,
+  Popconfirm,
+  Space,
+  Table,
+  Tag,
+} from 'antd'
+import { ReloadOutlined } from '@ant-design/icons'
+import { useFormal } from '../../context'
+import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
+import { errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
+
+type ReferenceManifest = {
+  source: string
+  built_at: string
+  first_session: string
+  last_session: string
+  sessions: number
+  rows: Record<string, number>
+  adj_event_instruments: number
+  delisted_in_window: number
+  ipo_in_window: number
+  code_migrations: number
+}
+
+type IcSummary = {
+  days: number
+  ic_mean: number | null
+  rank_ic_mean: number | null
+  icir: number | null
+  rank_icir: number | null
+  ic_positive_ratio: number | null
+}
+
+type RiskStats = {
+  mean: number
+  std: number
+  annualized_return: number
+  information_ratio: number
+  max_drawdown: number
+}
+
+type LakeWindowRow = {
+  index: number
+  test: [string, string]
+  oos: IcSummary
+  best_iteration: number
+  rows: { train: number; valid: number; test: number }
+  model_sha256: string
+  top_features?: { feature: string; gain: number }[]
+}
+
+type LakeResearchResult = {
+  kind: string
+  engine: string
+  external_calls: number
+  seconds: number
+  python?: string
+  packages?: Record<string, string>
+  dataset: {
+    version: string
+    start_date: string
+    end_date: string
+    rows: number
+    universe: { size: number; rebalances: number; instruments?: number }
+  }
+  config: {
+    train_sessions: number
+    valid_sessions: number
+    test_sessions: number
+    topk: number
+    n_drop: number
+  }
+  features: { set: string; count: number; processing: string }
+  label: { expression: string; semantics: string }
+  oos: IcSummary
+  windows: LakeWindowRow[]
+  backtest: {
+    sessions: number
+    start: string
+    end: string
+    total_return: number
+    benchmark_total_return: number
+    net: RiskStats
+    excess: RiskStats
+    turnover_mean: number
+    cost_total_ratio: number
+    yearly?: Record<string, number>
+    yearly_benchmark?: Record<string, number>
+  }
+  reconciliation: {
+    passed: boolean
+    fills: number
+    equity_max_rel_diff: number
+    lot_violations: number
+    odd_lot_full_exits?: number
+    no_buy_at_limit_up?: boolean
+    no_sell_at_limit_down?: boolean
+    no_fill_on_suspended?: boolean
+  }
+  benchmark: string
+  execution?: { deal_price?: string; trade_unit?: string; limit_rule?: string; suspension?: string }
+  artifacts?: Record<string, { sha256: string; bytes: number }>
+}
+
+type LakeResearchTask = {
+  task_id: string
+  status: string
+  created_at: string
+  error?: string | null
+  can_cancel?: boolean
+  result?: LakeResearchResult
+}
+
+function statusColor(status: string): string | undefined {
+  if (status === 'succeeded') return 'success'
+  if (status === 'failed' || status === 'cancelled') return 'error'
+  if (['queued', 'running', 'cancel_requested', 'retry_wait'].includes(status)) return 'processing'
+  return undefined
+}
+
+function fmtPct(v: number | null | undefined, digits = 2): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  return `${(v * 100).toFixed(digits)}%`
+}
+
+function fmtNum(v: number | null | undefined, digits = 4): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  return v.toFixed(digits)
+}
+
+function shiftYears(iso: string, years: number): string {
+  const [y, m, d] = iso.split('-').map(Number)
+  if (!y || !m || !d) return iso
+  return `${y - years}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`
+}
+
+export function LakeResearchPanel() {
+  const { api, can, onExpired } = useFormal()
+  const { t, i18n } = useTranslation()
+  const { t: tf } = useTranslation('formal')
+  const isZh = (i18n.language || 'zh').startsWith('zh')
+
+  const refLoad = useLoad<{ manifest: ReferenceManifest | null }>('lake-research/reference')
+  const runsLoad = useLoad<{ items: LakeResearchTask[] }>('lake-research')
+
+  const manifest = refLoad.data?.manifest ?? null
+  const items = runsLoad.data?.items ?? []
+  const active = items.some((r) => ['queued', 'running', 'cancel_requested'].includes(r.status))
+  useAutoReload(runsLoad.reload, active, 5000)
+
+  const [startDate, setStartDate] = useState('')
+  const [endDate, setEndDate] = useState('')
+  const [universeSize, setUniverseSize] = useState('1500')
+  const [trainSessions, setTrainSessions] = useState('250')
+  const [validSessions, setValidSessions] = useState('60')
+  const [testSessions, setTestSessions] = useState('60')
+  const [topk, setTopk] = useState('50')
+  const [nDrop, setNDrop] = useState('5')
+  const [numBoostRound, setNumBoostRound] = useState('1000')
+  const [busy, setBusy] = useState(false)
+  const [rebuilding, setRebuilding] = useState(false)
+  const [actionError, setActionError] = useState('')
+  const [view, setView] = useState<LakeResearchResult | null>(null)
+  const submitKey = useRef(crypto.randomUUID())
+
+  useEffect(() => {
+    if (manifest && !startDate && !endDate) {
+      setStartDate(manifest.first_session)
+      setEndDate(manifest.last_session)
+    }
+  }, [manifest, startDate, endDate])
+
+  useEffect(() => {
+    if (!view) {
+      const firstDone = items.find((r) => r.status === 'succeeded' && r.result)
+      if (firstDone?.result) setView(firstDone.result)
+    }
+  }, [items, view])
+
+  useEffect(() => {
+    submitKey.current = crypto.randomUUID()
+  }, [startDate, endDate, universeSize, trainSessions, validSessions, testSessions, topk, nDrop, numBoostRound])
+
+  function applyPreset(preset: 'full' | 'fast') {
+    if (!manifest) return
+    if (preset === 'full') {
+      setStartDate(manifest.first_session)
+      setEndDate(manifest.last_session)
+      setUniverseSize('1500')
+      setTrainSessions('250')
+      setValidSessions('60')
+      setTestSessions('60')
+      setTopk('50')
+      setNDrop('5')
+      setNumBoostRound('1000')
+    } else {
+      const twoYrStart = shiftYears(manifest.last_session, 2)
+      setStartDate(twoYrStart < manifest.first_session ? manifest.first_session : twoYrStart)
+      setEndDate(manifest.last_session)
+      setUniverseSize('300')
+      setTrainSessions('180')
+      setValidSessions('40')
+      setTestSessions('40')
+      setTopk('30')
+      setNDrop('5')
+      setNumBoostRound('300')
+    }
+  }
+
+  async function rebuildReference() {
+    setRebuilding(true)
+    setActionError('')
+    try {
+      await api('lake-research/reference/rebuild', {})
+      refLoad.reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setActionError(errorLabel(t, typeof reason === 'string' ? reason : '', isZh ? '参考表构建失败' : 'Failed to rebuild reference tables'))
+    } finally {
+      setRebuilding(false)
+    }
+  }
+
+  async function submitRun() {
+    if (!startDate || !endDate) return
+    setBusy(true)
+    setActionError('')
+    try {
+      await api(
+        'lake-research',
+        {
+          start_date: startDate,
+          end_date: endDate,
+          universe_size: Number(universeSize),
+          train_sessions: Number(trainSessions),
+          valid_sessions: Number(validSessions),
+          test_sessions: Number(testSessions),
+          topk: Number(topk),
+          n_drop: Number(nDrop),
+          num_boost_round: Number(numBoostRound),
+        },
+        submitKey.current,
+      )
+      submitKey.current = crypto.randomUUID()
+      runsLoad.reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setActionError(errorLabel(t, typeof reason === 'string' ? reason : '', t('trainingError')))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function cancelRun(taskId: string) {
+    setBusy(true)
+    setActionError('')
+    try {
+      await api(`lake-research/${taskId}/cancel`, { reason: 'user_request' })
+      runsLoad.reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setActionError(errorLabel(t, typeof reason === 'string' ? reason : '', t('trainingError')))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const yearlyRows = view?.backtest.yearly
+    ? Object.keys(view.backtest.yearly)
+        .sort()
+        .map((year) => {
+          const strat = view.backtest.yearly?.[year] ?? 0
+          const bench = view.backtest.yearly_benchmark?.[year] ?? 0
+          return { year, strat, bench, excess: strat - bench }
+        })
+    : []
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+      <Panel
+        title={isZh ? '全市场多年度 PIT 湖 Qlib 滚动研究（Alpha158 · LightGBM · TopK 独立对账）' : 'Full-Market Multi-Year PIT Lake Qlib Rolling Research (Alpha158 · LightGBM · TopK Reconciled)'}
+        extra={
+          <Space size={8}>
+            {can('snapshots.manage') && (
+              <Button size="small" loading={rebuilding} onClick={() => void rebuildReference()}>
+                {isZh ? '重建湖参考表' : 'Rebuild Reference'}
+              </Button>
+            )}
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              onClick={() => {
+                refLoad.reload()
+                runsLoad.reload()
+              }}
+            >
+              {t('reload')}
+            </Button>
+          </Space>
+        }
+        testId="lake-research-panel"
+      >
+        <p className="qa-dim formal-note" style={{ marginTop: 0 }}>
+          {isZh
+            ? '基于本地通达信日包与派生复权/停复牌/ST 参考表，执行零外网调用的月度动态流动性选池、Alpha158 滚动训练与 A 股 100 股整手 + 涨跌停开盘成交回测及账本独立重放校验。'
+            : 'Offline Qlib pipeline over local TDX daily lake and derived corporate-action/ST tables: monthly liquidity universe, Alpha158 rolling LightGBM, 100-share A-share TopK backtest, and independent ledger reconciliation.'}
+        </p>
+        {actionError && <Alert type="error" showIcon message={actionError} style={{ marginBottom: 12 }} />}
+
+        {manifest ? (
+          <Descriptions size="small" bordered column={{ xs: 1, sm: 2, md: 4 }} style={{ marginBottom: 12 }}>
+            <Descriptions.Item label={isZh ? 'PIT 湖覆盖区间' : 'Lake Coverage'}>
+              <span className="qa-mono">{manifest.first_session} → {manifest.last_session}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '交易日数' : 'Sessions'}>
+              <span className="qa-mono">{manifest.sessions}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '证券主表 / 退市' : 'Instruments / Delisted'}>
+              <span className="qa-mono">{manifest.rows.instruments ?? 0} / {manifest.delisted_in_window}</span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '除权事件 / ST 区间' : 'Adj Events / ST Spans'}>
+              <span className="qa-mono">{manifest.rows.adj_events ?? 0} / {manifest.rows.status_intervals ?? 0}</span>
+            </Descriptions.Item>
+          </Descriptions>
+        ) : (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={
+              isZh
+                ? 'PIT 湖派生参考表尚未构建，请先同步通达信日包并点击右上角「重建湖参考表」。'
+                : 'PIT lake reference tables are not built yet. Sync TDX daily packages and click Rebuild Reference.'
+            }
+          />
+        )}
+
+        <Space wrap size={10} style={{ marginBottom: 12 }}>
+          <Button size="small" disabled={!manifest || busy} onClick={() => applyPreset('full')}>
+            {isZh ? '预设：全覆盖 5 年 · 1500 股（标准）' : 'Preset: Full 5Y · 1500 stocks'}
+          </Button>
+          <Button size="small" disabled={!manifest || busy} onClick={() => applyPreset('fast')}>
+            {isZh ? '预设：近 2 年 · 300 股（快速验证）' : 'Preset: 2Y · 300 stocks (Fast)'}
+          </Button>
+        </Space>
+
+        <Space wrap size={12} align="end">
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '开始日期' : 'Start Date'}</div>
+            <Input
+              aria-label={isZh ? '开始日期' : 'Start Date'}
+              type="date"
+              size="small"
+              style={{ width: 145 }}
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '结束日期' : 'End Date'}</div>
+            <Input
+              aria-label={isZh ? '结束日期' : 'End Date'}
+              type="date"
+              size="small"
+              style={{ width: 145 }}
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '流动池规模' : 'Universe Size'}</div>
+            <Input
+              aria-label={isZh ? '流动池规模' : 'Universe Size'}
+              type="number"
+              size="small"
+              style={{ width: 96 }}
+              value={universeSize}
+              onChange={(e) => setUniverseSize(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '训练窗口(日)' : 'Train Days'}</div>
+            <Input
+              aria-label={isZh ? '训练窗口(日)' : 'Train Days'}
+              type="number"
+              size="small"
+              style={{ width: 88 }}
+              value={trainSessions}
+              onChange={(e) => setTrainSessions(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '验证(日)' : 'Valid Days'}</div>
+            <Input
+              aria-label={isZh ? '验证(日)' : 'Valid Days'}
+              type="number"
+              size="small"
+              style={{ width: 80 }}
+              value={validSessions}
+              onChange={(e) => setValidSessions(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '测试(日)' : 'Test Days'}</div>
+            <Input
+              aria-label={isZh ? '测试(日)' : 'Test Days'}
+              type="number"
+              size="small"
+              style={{ width: 80 }}
+              value={testSessions}
+              onChange={(e) => setTestSessions(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">TopK</div>
+            <Input
+              aria-label="TopK"
+              type="number"
+              size="small"
+              style={{ width: 72 }}
+              value={topk}
+              onChange={(e) => setTopk(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">N-Drop</div>
+            <Input
+              aria-label="N-Drop"
+              type="number"
+              size="small"
+              style={{ width: 72 }}
+              value={nDrop}
+              onChange={(e) => setNDrop(e.target.value)}
+            />
+          </div>
+          <div>
+            <div className="qa-small qa-dim">{isZh ? '最大迭代' : 'Boost Rounds'}</div>
+            <Input
+              aria-label={isZh ? '最大迭代' : 'Boost Rounds'}
+              type="number"
+              size="small"
+              style={{ width: 88 }}
+              value={numBoostRound}
+              onChange={(e) => setNumBoostRound(e.target.value)}
+            />
+          </div>
+          <Button
+            type="primary"
+            size="small"
+            loading={busy}
+            disabled={!manifest || !startDate || !endDate}
+            onClick={() => void submitRun()}
+          >
+            {isZh ? '提交全市场滚动研究' : 'Submit Lake Research'}
+          </Button>
+        </Space>
+      </Panel>
+
+      {view && (
+        <Panel
+          title={isZh ? '全市场 PIT 湖滚动研究结果与账本对账报告' : 'Lake Rolling Research Result & Reconciliation'}
+          extra={
+            <Space size={8}>
+              <Tag color={view.reconciliation.passed ? 'success' : 'error'}>
+                {view.reconciliation.passed
+                  ? isZh ? '账本独立对账 PASS' : 'Ledger Reconciled PASS'
+                  : isZh ? '账本对账 FAIL' : 'Reconciliation FAIL'}
+              </Tag>
+              <Button size="small" onClick={() => setView(null)}>
+                {t('close')}
+              </Button>
+            </Space>
+          }
+          testId="lake-research-result"
+        >
+          <p className="qa-dim formal-note qa-mono" style={{ marginTop: 0 }}>
+            {`${view.engine} · ${view.features.set.toUpperCase()} (${view.features.count}) · ${view.backtest.start} → ${view.backtest.end} (${view.backtest.sessions} ${isZh ? '交易日' : 'sessions'}) · ${view.seconds}s`}
+          </p>
+          <KpiRow>
+            <KpiCard label="OOS Rank IC" value={fmtNum(view.oos.rank_ic_mean)} />
+            <KpiCard label="OOS Rank ICIR" value={fmtNum(view.oos.rank_icir)} />
+            <KpiCard label={isZh ? 'IC 胜率' : 'IC Win Rate'} value={fmtPct(view.oos.ic_positive_ratio, 1)} />
+            <KpiCard label={isZh ? '策略累计净收益' : 'Net Total Return'} value={fmtPct(view.backtest.total_return)} />
+            <KpiCard label={isZh ? '基准累计收益' : 'Benchmark Return'} value={fmtPct(view.backtest.benchmark_total_return)} />
+            <KpiCard label={isZh ? '净年化收益' : 'Net Ann. Return'} value={fmtPct(view.backtest.net.annualized_return)} />
+            <KpiCard label={isZh ? '超额年化 / IR' : 'Excess Ann. / IR'} value={`${fmtPct(view.backtest.excess.annualized_return)} / ${fmtNum(view.backtest.excess.information_ratio, 2)}`} />
+            <KpiCard label={isZh ? '最大回撤' : 'Max Drawdown'} value={fmtPct(view.backtest.net.max_drawdown)} />
+          </KpiRow>
+
+          <Descriptions size="small" bordered column={{ xs: 1, sm: 2, md: 3 }} style={{ marginTop: 12 }}>
+            <Descriptions.Item label={isZh ? '独立账本对账' : 'Ledger Reconciliation'}>
+              <span className="qa-mono qa-small">
+                fills={view.reconciliation.fills} · max_rel={view.reconciliation.equity_max_rel_diff.toExponential(2)} · lot_violations={view.reconciliation.lot_violations}
+              </span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '换手与交易成本' : 'Turnover & Cost'}>
+              <span className="qa-mono qa-small">
+                {isZh ? '日均换手' : 'Daily turnover'} {fmtPct(view.backtest.turnover_mean)} · {isZh ? '累计费率' : 'Total cost'} {fmtPct(view.backtest.cost_total_ratio)}
+              </span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '样本规模与滚动窗口' : 'Dataset & Windows'}>
+              <span className="qa-mono qa-small">
+                {view.dataset.rows.toLocaleString()} rows · Top {view.dataset.universe.size} · {view.windows.length} {isZh ? '窗口' : 'windows'}
+              </span>
+            </Descriptions.Item>
+            <Descriptions.Item label={isZh ? '标签与成交规则' : 'Label & Execution'} span={3}>
+              <span className="qa-small">
+                <span className="qa-mono">{view.label.expression}</span>（{view.label.semantics}）· {view.execution?.trade_unit ?? '100 raw shares'} · {view.execution?.limit_rule ?? 'board limit'} · {isZh ? '零外网调用' : 'external_calls=0'}
+              </span>
+            </Descriptions.Item>
+          </Descriptions>
+
+          {yearlyRows.length > 0 && (
+            <Table
+              className="qa-table"
+              rowKey="year"
+              size="small"
+              style={{ marginTop: 12 }}
+              pagination={false}
+              dataSource={yearlyRows}
+              columns={[
+                { title: isZh ? '年份' : 'Year', dataIndex: 'year', width: 90 },
+                { title: isZh ? '策略净收益' : 'Strategy Net', dataIndex: 'strat', render: (v: number) => <span className="qa-mono">{fmtPct(v)}</span> },
+                { title: isZh ? '等权流动池基准' : 'Universe Benchmark', dataIndex: 'bench', render: (v: number) => <span className="qa-mono">{fmtPct(v)}</span> },
+                { title: isZh ? '年度超额' : 'Excess', dataIndex: 'excess', render: (v: number) => <span className="qa-mono">{fmtPct(v)}</span> },
+              ]}
+            />
+          )}
+
+          <Table<LakeWindowRow>
+            className="qa-table"
+            rowKey="index"
+            size="small"
+            style={{ marginTop: 12 }}
+            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+            dataSource={view.windows}
+            columns={[
+              { title: '#', dataIndex: 'index', width: 52 },
+              {
+                title: isZh ? '样本外测试区间' : 'OOS Test Range',
+                width: 190,
+                render: (_v, r) => <span className="qa-mono qa-small">{r.test[0]} → {r.test[1]}</span>,
+              },
+              {
+                title: 'Rank IC',
+                width: 95,
+                render: (_v, r) => <span className="qa-mono">{fmtNum(r.oos.rank_ic_mean)}</span>,
+              },
+              {
+                title: 'ICIR',
+                width: 85,
+                render: (_v, r) => <span className="qa-mono">{fmtNum(r.oos.rank_icir, 2)}</span>,
+              },
+              { title: 'Iter', dataIndex: 'best_iteration', width: 70 },
+              {
+                title: isZh ? '样本行数(训/验/测)' : 'Rows (Tr/Va/Te)',
+                width: 170,
+                render: (_v, r) => (
+                  <span className="qa-mono qa-small">
+                    {r.rows.train.toLocaleString()} / {r.rows.valid.toLocaleString()} / {r.rows.test.toLocaleString()}
+                  </span>
+                ),
+              },
+              {
+                title: isZh ? 'Top 特征' : 'Top Features',
+                render: (_v, r) => (
+                  <span className="qa-mono qa-small">
+                    {(r.top_features ?? []).slice(0, 3).map((f) => f.feature).join(', ') || '—'}
+                  </span>
+                ),
+              },
+              {
+                title: 'Model SHA',
+                width: 100,
+                render: (_v, r) => <span className="qa-mono qa-small">{r.model_sha256.slice(0, 10)}</span>,
+              },
+            ]}
+          />
+        </Panel>
+      )}
+
+      <Panel title={isZh ? '全市场 PIT 湖滚动研究运行记录' : 'Lake Research Run History'} flush>
+        <Loadable loading={runsLoad.loading} error={runsLoad.error} reload={runsLoad.reload}>
+          <Table<LakeResearchTask>
+            className="qa-table"
+            rowKey="task_id"
+            size="small"
+            dataSource={items}
+            pagination={{ pageSize: 10, hideOnSinglePage: true }}
+            locale={{ emptyText: isZh ? '暂无全市场 PIT 湖滚动研究任务' : 'No lake research runs yet' }}
+            columns={[
+              {
+                title: tf('ui.id'),
+                dataIndex: 'task_id',
+                render: (v: string) => (
+                  <Link to={'/tasks/' + v} className="qa-link qa-mono qa-small">
+                    {v}
+                  </Link>
+                ),
+              },
+              { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 165, render: (v: string) => fmtCnTime(v) },
+              {
+                title: tf('ui.status'),
+                dataIndex: 'status',
+                width: 115,
+                render: (v: string, row) => (
+                  <Space size={4}>
+                    <Tag color={statusColor(v)}>{term(t, v)}</Tag>
+                    {row.error && <span className="qa-small qa-dim">{row.error}</span>}
+                  </Space>
+                ),
+              },
+              {
+                title: isZh ? '测试区间' : 'Backtest Span',
+                width: 185,
+                render: (_v, row) =>
+                  row.result ? (
+                    <span className="qa-mono qa-small">{row.result.backtest.start} → {row.result.backtest.end}</span>
+                  ) : '—',
+              },
+              {
+                title: 'Rank IC / Net',
+                width: 155,
+                render: (_v, row) =>
+                  row.result ? (
+                    <span className="qa-mono qa-small">
+                      {fmtNum(row.result.oos.rank_ic_mean)} / {fmtPct(row.result.backtest.total_return)}
+                    </span>
+                  ) : '—',
+              },
+              {
+                title: isZh ? '对账' : 'Reconcile',
+                width: 85,
+                render: (_v, row) =>
+                  row.result ? (
+                    <Tag color={row.result.reconciliation.passed ? 'success' : 'error'}>
+                      {row.result.reconciliation.passed ? 'PASS' : 'FAIL'}
+                    </Tag>
+                  ) : '—',
+              },
+              {
+                title: tf('ui.actions'),
+                width: 145,
+                render: (_v, row) => (
+                  <Space size={10}>
+                    {row.status === 'succeeded' && row.result && (
+                      <a className="qa-link" onClick={() => setView(row.result ?? null)}>
+                        {t('trainingView')}
+                      </a>
+                    )}
+                    {row.can_cancel && (
+                      <Popconfirm
+                        title={t('trainingCancelAsk')}
+                        okText={t('confirm')}
+                        cancelText={t('keep')}
+                        onConfirm={() => void cancelRun(row.task_id)}
+                      >
+                        <Button size="small" type="link" disabled={busy} style={{ padding: 0, height: 'auto' }}>
+                          {t('trainingCancel')}
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </Space>
+                ),
+              },
+            ]}
+          />
+        </Loadable>
+      </Panel>
+    </Space>
+  )
+}

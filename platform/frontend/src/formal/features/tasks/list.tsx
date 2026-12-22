@@ -260,7 +260,13 @@ export function TasksPage() {
                   ...[
                     'login_summary',
                     'data_sync',
+                    'pit_prepare',
                     'analysis',
+                    'screen',
+                    'backtest',
+                    'train',
+                    'predict_backtest',
+                    'lake_research',
                     'joint_screen',
                     'joint_evaluate',
                     'paper_step',

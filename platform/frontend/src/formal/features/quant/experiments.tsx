@@ -8,6 +8,7 @@ import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
 import { TrainingAdvancedConfig, TrainingInsightsBlock, type CustomExprRow, type FeatureImportanceItem, type FeatureSet, type ModelType, type OosMetrics } from './training-advanced'
+import { LakeResearchPanel } from './lake-research-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -148,6 +149,8 @@ export function QuantExperimentsPage() {
       }
     >
       <Guard perm="trainings.submit">
+        <LakeResearchPanel />
+        <div style={{ height: 16 }} />
         <Panel title={t('trainingRun')} testId="training-form">
           <p className="qa-dim formal-note">{t('trainingsHint')}</p>
           <div className="formal-toolbar">
