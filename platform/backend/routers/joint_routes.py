@@ -20,6 +20,12 @@ def create_joint_mapping(req: Request,body: joint_screens.Mapping):
         return reply(req,row,201 if created else 200)
     return authenticated(req,'joint_mapping_create',task_handler=save,permission='joint.mapping.manage')
 
+@router.get('/api/v1/joint-screens/lake-sources')
+def list_joint_lake_sources(req: Request):
+    def lookup(db,space,user):
+        return reply(req,dict(items=joint_screens.lake_sources(db,space)))
+    return authenticated(req,'joint_lake_sources_read',task_handler=lookup,permission='joint.manage')
+
 @router.post('/api/v1/joint-screens/precheck')
 def joint_precheck(req: Request,body: joint_screens.Input):
     def check(db,space,user):

@@ -10,6 +10,7 @@ import type {
   JointEntry,
   JointModel,
   JointQuote,
+  LakeSource,
   MapVersion,
   Prediction,
 } from './joint-types'
@@ -27,6 +28,9 @@ export function useJointController() {
   const i18nInstance = instance
   const canMap = can('joint.mapping.manage')
   const [predictions, setPredictions] = useState<Prediction[]>([])
+  const [lakeSources, setLakeSources] = useState<LakeSource[]>([])
+  const [sourceKind, setSourceKind] = useState<'lake_research' | 'prediction'>('lake_research')
+  const [lakeTaskId, setLakeTaskId] = useState('')
   const [maps, setMaps] = useState<MapVersion[]>([])
   const [models, setModels] = useState<JointModel[]>([])
   const [prediction, setPrediction] = useState('')
@@ -53,16 +57,31 @@ export function useJointController() {
   const [error, setError] = useState('')
   const submitKey = useRef(crypto.randomUUID())
   const draftKeys = useRef(new Map<string, string>())
-  const asOf = predictions.find((p) => p.id === prediction)?.as_of ?? ''
-  const body = {
-    prediction_id: prediction,
-    mapping_version_id: map,
-    model_config_version_id: model,
-    as_of: asOf,
-    candidate_limit: limit,
-    language,
-    mode,
-  }
+  const selectedLakeSource = lakeSources.find((s) => s.task_id === lakeTaskId)
+  const asOf =
+    sourceKind === 'lake_research'
+      ? (selectedLakeSource?.as_of ?? '')
+      : (predictions.find((p) => p.id === prediction)?.as_of ?? '')
+  const body =
+    sourceKind === 'lake_research'
+      ? {
+          lake_research_task_id: lakeTaskId,
+          mapping_version_id: map,
+          model_config_version_id: model,
+          as_of: asOf,
+          candidate_limit: limit,
+          language,
+          mode,
+        }
+      : {
+          prediction_id: prediction,
+          mapping_version_id: map,
+          model_config_version_id: model,
+          as_of: asOf,
+          candidate_limit: limit,
+          language,
+          mode,
+        }
   const signature = JSON.stringify(body)
   const reason = (code: string | null) => (code && i18n.exists(code, { ns: 'identity' }) ? t(code) : t('jointMissing'))
   const fail = (e: unknown) => {
@@ -79,14 +98,22 @@ export function useJointController() {
     let active = true
     Promise.all([
       api<{ items: Prediction[] }>('predictions'),
+      api<{ items: LakeSource[] }>('joint-screens/lake-sources').catch(() => ({ items: [] })),
       api<{ items: MapVersion[] }>('joint-mappings'),
       api<{ items: JointModel[] }>('model-configs'),
       api<{ items: JointEntry[]; next_cursor: string | null }>('joint-screens'),
       api<{ items: DraftIndex[]; next_cursor: string | null }>('joint-drafts'),
     ])
-      .then(([p, m, c, r, d]) => {
+      .then(([p, ls, m, c, r, d]) => {
         if (!active) return
         setPredictions(p.items)
+        setLakeSources(ls.items)
+        const availLake = ls.items.find((x) => x.available)
+        if (availLake) {
+          setLakeTaskId((cur) => cur || availLake.task_id)
+        } else if (p.items.length > 0) {
+          setSourceKind('prediction')
+        }
         setMaps(m.items)
         setModels(c.items)
         setItems(r.items)
@@ -287,11 +314,13 @@ export function useJointController() {
   const runs = items ?? []
   const done = runs.filter((r) => r.status === 'succeeded').length
   const active = runs.filter((r) => ['queued', 'running', 'cancel_requested'].includes(r.status)).length
-  const canSubmit = !busy && !!prediction && !!map && !!model && Number.isInteger(limit) && limit >= 1 && limit <= 5
+  const hasSource = sourceKind === 'lake_research' ? !!lakeTaskId && !!selectedLakeSource?.available : !!prediction
+  const canSubmit = !busy && hasSource && !!map && !!model && Number.isInteger(limit) && limit >= 1 && limit <= 5
 
   return {
     tn, tf, t, canMap,
-    predictions, maps, models,
+    predictions, lakeSources, sourceKind, setSourceKind, lakeTaskId, setLakeTaskId, selectedLakeSource,
+    maps, models,
     prediction, setPrediction, map, setMap, model, setModel,
     limit, setLimit, language, setLanguage,
     name, setName, weight, setWeight, up, setUp, down, setDown, flat, setFlat,

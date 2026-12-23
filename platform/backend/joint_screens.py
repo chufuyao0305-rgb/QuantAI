@@ -8,7 +8,7 @@ from typing import Literal
 from uuid import UUID,uuid4
 from pathlib import Path
 
-from pydantic import BaseModel,Field,field_validator
+from pydantic import BaseModel,Field,field_validator,model_validator
 from sqlalchemy import text
 import research_budgets as budgets
 import prediction_backtests
@@ -48,13 +48,20 @@ class Mapping(BaseModel,extra='forbid'):
 
 
 class Input(BaseModel,extra='forbid'):
-    prediction_id:UUID
+    prediction_id:UUID | None=None
+    lake_research_task_id:UUID | None=None
     mapping_version_id:UUID
     model_config_version_id:UUID
     as_of:date
     candidate_limit:int=Field(default=3,ge=1,le=5,strict=True)
     language:Literal['zh','en']='zh'
     mode:Literal['offline_contract','deepseek_live']='offline_contract'
+
+    @model_validator(mode='after')
+    def check_source(self):
+        if bool(self.prediction_id)==bool(self.lake_research_task_id):
+            raise ValueError('exactly one of prediction_id or lake_research_task_id is required')
+        return self
 
 
 class Submission(Input):
@@ -87,44 +94,213 @@ def mappings(db,space):
     return [mapping(db,space,i) for i in db.scalars(text('SELECT id FROM joint_mappings WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),dict(space=space))]
 
 
+def _canonical_instrument(symbol: str) -> str:
+    s=str(symbol).strip()
+    if s.startswith('CN:'): return s
+    if len(s)==8 and s[:2] in ('SH','SZ','BJ') and s[2:].isdigit():
+        return f'CN:{s[:2]}:{s[2:]}'
+    return s
+
+
+def _extract_lake_evidence(task_id: str,payload: dict,day: str,pred_sha: str) -> dict:
+    oos=payload.get('oos') or {}
+    bt=payload.get('backtest') or {}
+    net=bt.get('net') if isinstance(bt.get('net'),dict) else {}
+    bench=bt.get('benchmark') if isinstance(bt.get('benchmark'),dict) else {}
+    recon=payload.get('reconciliation') or {}
+    windows=payload.get('windows') or []
+    matched=next((w for w in windows if isinstance(w.get('test'),list) and len(w['test'])==2 and w['test'][0]<=day<=w['test'][1]),None)
+    win=matched or (windows[-1] if windows else {})
+    top_features=[dict(feature=str(f['feature']),gain=round(float(f['gain']),2))
+                  for f in (win.get('top_features') or [])[:5] if isinstance(f,dict) and 'feature' in f]
+    net_ret=bt.get('total_return') if isinstance(bt.get('total_return'),(int,float)) else net.get('total_return')
+    bench_ret=bt.get('benchmark_total_return') if isinstance(bt.get('benchmark_total_return'),(int,float)) else bench.get('total_return')
+    excess=round(float(net_ret)-float(bench_ret),6) if isinstance(net_ret,(int,float)) and isinstance(bench_ret,(int,float)) else None
+    yearly=bt.get('yearly') if isinstance(bt.get('yearly'),dict) else {}
+    yearly_bench=bt.get('yearly_benchmark') if isinstance(bt.get('yearly_benchmark'),dict) else {}
+    yearly_excess={str(y):round(float(yearly[y])-float(yearly_bench[y]),6)
+                   for y in sorted(yearly) if y in yearly_bench and isinstance(yearly[y],(int,float)) and isinstance(yearly_bench[y],(int,float))}
+    return dict(
+        lake_research_task_id=task_id,
+        predictions_sha256=pred_sha,
+        oos_days=int(oos['days']) if isinstance(oos.get('days'),(int,float)) else None,
+        oos_rank_ic_mean=round(float(oos['rank_ic_mean']),6) if isinstance(oos.get('rank_ic_mean'),(int,float)) else None,
+        oos_rank_icir=round(float(oos['rank_icir']),6) if isinstance(oos.get('rank_icir'),(int,float)) else None,
+        oos_ic_positive_ratio=round(float(oos['ic_positive_ratio']),6) if isinstance(oos.get('ic_positive_ratio'),(int,float)) else None,
+        reconciliation_passed=bool(recon.get('passed')),
+        equity_max_rel_diff=float(recon['equity_max_rel_diff']) if isinstance(recon.get('equity_max_rel_diff'),(int,float)) else None,
+        net_total_return=round(float(net_ret),6) if isinstance(net_ret,(int,float)) else None,
+        benchmark_total_return=round(float(bench_ret),6) if isinstance(bench_ret,(int,float)) else None,
+        excess_return=excess,
+        yearly_excess=yearly_excess,
+        top_features=top_features,
+    )
+
+
+def lake_sources(db,space) -> list[dict]:
+    rows=db.execute(text(
+        "SELECT t.id,t.created_at,lr.config,lr.artifact_dir,tr.payload "
+        "FROM tasks t JOIN lake_research_runs lr ON lr.task_id=t.id "
+        "JOIN task_results tr ON tr.task_id=t.id "
+        "WHERE t.workspace_id=:space AND t.operation='lake_research' AND t.status='succeeded' "
+        "ORDER BY t.created_at DESC LIMIT 20"
+    ),dict(space=space)).all()
+    items=[]
+    for r in rows:
+        payload=r.payload if isinstance(r.payload,dict) else {}
+        windows=payload.get('windows') or []
+        bt=payload.get('backtest') or {}
+        as_of=(windows[-1]['test'][1] if windows and isinstance(windows[-1].get('test'),list) and len(windows[-1]['test'])==2 else bt.get('end'))
+        if not as_of: continue
+        base=Path(r.artifact_dir)
+        available=(base/'output'/'predictions.parquet').exists() and (base/'input'/'bars.parquet').exists()
+        pred_sha=((payload.get('artifacts') or {}).get('predictions.parquet') or {}).get('sha256') or ''
+        ev=_extract_lake_evidence(str(r.id),payload,str(as_of),pred_sha)
+        items.append(dict(
+            task_id=str(r.id),
+            created_at=r.created_at.isoformat() if r.created_at else None,
+            as_of=str(as_of),
+            start_date=(r.config or {}).get('start_date'),
+            end_date=(r.config or {}).get('end_date'),
+            universe_size=(r.config or {}).get('universe_size'),
+            available=available,
+            evidence=ev,
+        ))
+    return items
+
+
+def _lake_research_frozen(db,space,body):
+    import duckdb
+    row=db.execute(text(
+        "SELECT t.id,t.status,lr.config,lr.artifact_dir,tr.payload "
+        "FROM tasks t JOIN lake_research_runs lr ON lr.task_id=t.id "
+        "LEFT JOIN task_results tr ON tr.task_id=t.id "
+        "WHERE t.id=:id AND t.workspace_id=:space AND t.operation='lake_research'"
+    ),dict(id=body.lake_research_task_id,space=space)).first()
+    if row is None: raise ValueError('JOINT_LAKE_RESEARCH_MISSING')
+    if row.status!='succeeded' or not isinstance(row.payload,dict): raise ValueError('JOINT_LAKE_RESEARCH_NOT_READY')
+    payload=row.payload
+    base=Path(row.artifact_dir)
+    pred_path=base/'output'/'predictions.parquet'
+    bars_path=base/'input'/'bars.parquet'
+    if not pred_path.exists() or not bars_path.exists(): raise ValueError('JOINT_LAKE_ARTIFACT_MISSING')
+    expected_sha=((payload.get('artifacts') or {}).get('predictions.parquet') or {}).get('sha256')
+    pred_sha=sha256(pred_path.read_bytes()).hexdigest()
+    if expected_sha and pred_sha!=expected_sha: raise ValueError('JOINT_PREDICTION_LINEAGE_INVALID')
+    day=body.as_of.isoformat()
+    con=duckdb.connect()
+    try:
+        day_preds=con.execute(
+            "SELECT CAST(instrument AS VARCHAR) AS inst, CAST(score AS DOUBLE) AS score "
+            "FROM read_parquet(?) WHERE CAST(datetime AS DATE)=CAST(? AS DATE) "
+            "ORDER BY score DESC, inst ASC",
+            [str(pred_path),day],
+        ).fetchall()
+        if not day_preds: raise ValueError('JOINT_AS_OF_MISMATCH')
+        universe_size=len(day_preds)
+        pool_limit=max(20,body.candidate_limit)
+        top_preds=day_preds[:pool_limit]
+        qlib_syms=[r[0] for r in top_preds]
+        placeholders=','.join(['?']*len(qlib_syms))
+        bar_rows=con.execute(
+            f"SELECT CAST(instrument AS VARCHAR) AS inst, CAST(date AS VARCHAR) AS d, "
+            f"CAST(open AS DOUBLE) AS open, CAST(high AS DOUBLE) AS high, "
+            f"CAST(low AS DOUBLE) AS low, CAST(close AS DOUBLE) AS close, "
+            f"CAST(volume AS DOUBLE) AS volume, CAST(amount AS DOUBLE) AS amount "
+            f"FROM read_parquet(?) WHERE instrument IN ({placeholders}) AND CAST(date AS DATE)<=CAST(? AS DATE) "
+            f"ORDER BY inst, d",
+            [str(bars_path),*qlib_syms,day],
+        ).fetchall()
+    finally:
+        con.close()
+    bars_by_sym: dict[str,list[dict]]={}
+    for inst,d,o,h,l,c,v,a in bar_rows:
+        canonical=_canonical_instrument(inst)
+        bars_by_sym.setdefault(inst,[]).append(dict(
+            instrument_id=canonical,date=str(d)[:10],
+            open=round(float(o),6),high=round(float(h),6),low=round(float(l),6),
+            close=round(float(c),6),volume=round(float(v),2),amount=round(float(a),2),
+        ))
+    available_at=datetime.combine(body.as_of,time(15),TZ).isoformat()
+    snapshot_version=f'lake:{str(body.lake_research_task_id)[:8]}:{pred_sha[:8]}'
+    lake_ev=_extract_lake_evidence(str(body.lake_research_task_id),payload,day,pred_sha)
+    candidates=[]
+    for index,(sym,raw_score) in enumerate(top_preds):
+        if not math.isfinite(raw_score): raise ValueError('JOINT_PREDICTION_LINEAGE_INVALID')
+        visible=(bars_by_sym.get(sym) or [])[-4:]
+        if not visible or visible[-1]['date']!=day: raise ValueError('JOINT_COVERAGE_INVALID')
+        canonical=_canonical_instrument(sym)
+        quant_score=float(Decimal(100)*(universe_size-index-1)/(universe_size-1)) if universe_size>1 else 100.0
+        quant_stance='bullish' if quant_score>=60.0 else 'bearish' if quant_score<=40.0 else 'neutral'
+        evidence=dict(
+            schema_version=1,instrument=canonical,as_of=day,available_at=available_at,
+            lake_research_task_id=str(body.lake_research_task_id),prediction_sha256=pred_sha,
+            snapshot_version=snapshot_version,
+            quant_context=dict(
+                raw_score=round(float(raw_score),6),quant_rank=index+1,quant_score=round(quant_score,6),
+                universe_size=universe_size,quant_stance=quant_stance,
+                lake_research_evidence=lake_ev,
+            ),
+            bars=visible,
+        )
+        candidates.append(dict(
+            instrument=canonical,raw_score=round(float(raw_score),6),quant_rank=index+1,
+            quant_score=round(quant_score,6),quant_stance=quant_stance,
+            selected=index<body.candidate_limit,evidence=evidence,evidence_sha256=digest(evidence),
+        ))
+    source=dict(
+        source_kind='lake_research',
+        lake_research_task_id=str(body.lake_research_task_id),
+        prediction_sha256=pred_sha,
+        snapshot_version=snapshot_version,
+        universe_size=universe_size,
+        pool_limit=len(candidates),
+        lake_research_evidence=lake_ev,
+    )
+    return source,candidates
+
+
 def frozen(db,space,body):
-    config,row=prediction_backtests.evidence(db,space,body.prediction_id)
     chosen=mapping(db,space,body.mapping_version_id)
     model=db.execute(text('SELECT * FROM model_configs WHERE id=:id AND workspace_id=:space'),dict(id=body.model_config_version_id,space=space)).first()
     if model is None: raise ValueError('JOINT_MODEL_MISSING')
     model_data=dict(name=model.name,provider=model.provider,model=model.model,max_output_tokens=model.max_output_tokens)
     if model.provider!='offline-fixture' or digest(model_data)!=model.input_hash: raise ValueError('JOINT_MODEL_INTEGRITY_FAILED')
-    day=body.as_of.isoformat()
-    predictions=config['predictions']
-    if max(p['datetime'] for p in predictions)!=day: raise ValueError('JOINT_AS_OF_MISMATCH')
-    for p in predictions:
-        expected=datetime.combine(date.fromisoformat(p['datetime']),time(15),TZ)
-        if (datetime.fromisoformat(p['available_at'])!=expected or p['snapshot_version']!=config['snapshot_version']
-            or p['model_sha256']!=config['model_sha256'] or p['feature_version']!=config['feature_version']
-            or not math.isfinite(p['score'])):
-            raise ValueError('JOINT_PREDICTION_LINEAGE_INVALID')
-    today=sorted([p for p in predictions if p['datetime']==day],key=lambda p:(-p['score'],p['instrument']))
-    if not today or len({p['instrument'] for p in today})!=len(today): raise ValueError('JOINT_COVERAGE_INVALID')
-    bars=config['input_snapshot']['bars']
-    universe={b['instrument_id'] for b in bars}
-    if len(today)!=config['securities'] or {p['instrument'] for p in today}!=universe:
-        raise ValueError('JOINT_COVERAGE_INVALID')
-    candidates=[]
-    for index,p in enumerate(today):
-        visible=sorted([b for b in bars if b['instrument_id']==p['instrument'] and b['date']<=day],key=lambda b:b['date'])[-4:]
-        if not visible or visible[-1]['date']!=day: raise ValueError('JOINT_COVERAGE_INVALID')
-        quant_score=float(Decimal(100)*(len(today)-index-1)/(len(today)-1)) if len(today)>1 else 100.0
-        quant_stance='bullish' if quant_score>=60.0 else 'bearish' if quant_score<=40.0 else 'neutral'
-        evidence=dict(schema_version=1,instrument=p['instrument'],as_of=day,available_at=p['available_at'],
-                      prediction_id=str(body.prediction_id),prediction_sha256=config['prediction_sha256'],
-                      snapshot_version=config['snapshot_version'],
-                      quant_context=dict(raw_score=p['score'],quant_rank=index+1,quant_score=quant_score,
-                                         universe_size=len(today),quant_stance=quant_stance),
-                      bars=visible)
-        candidates.append(dict(instrument=p['instrument'],raw_score=p['score'],quant_rank=index+1,
-                               quant_score=quant_score,quant_stance=quant_stance,
-                               selected=index<body.candidate_limit,evidence=evidence,evidence_sha256=digest(evidence)))
-    inputs=dict(request=body.model_dump(mode='json'),source=config,mapping=chosen,
+    if body.lake_research_task_id is not None:
+        config,candidates=_lake_research_frozen(db,space,body)
+    else:
+        config,row=prediction_backtests.evidence(db,space,body.prediction_id)
+        day=body.as_of.isoformat()
+        predictions=config['predictions']
+        if max(p['datetime'] for p in predictions)!=day: raise ValueError('JOINT_AS_OF_MISMATCH')
+        for p in predictions:
+            expected=datetime.combine(date.fromisoformat(p['datetime']),time(15),TZ)
+            if (datetime.fromisoformat(p['available_at'])!=expected or p['snapshot_version']!=config['snapshot_version']
+                or p['model_sha256']!=config['model_sha256'] or p['feature_version']!=config['feature_version']
+                or not math.isfinite(p['score'])):
+                raise ValueError('JOINT_PREDICTION_LINEAGE_INVALID')
+        today=sorted([p for p in predictions if p['datetime']==day],key=lambda p:(-p['score'],p['instrument']))
+        if not today or len({p['instrument'] for p in today})!=len(today): raise ValueError('JOINT_COVERAGE_INVALID')
+        bars=config['input_snapshot']['bars']
+        universe={b['instrument_id'] for b in bars}
+        if len(today)!=config['securities'] or {p['instrument'] for p in today}!=universe:
+            raise ValueError('JOINT_COVERAGE_INVALID')
+        candidates=[]
+        for index,p in enumerate(today):
+            visible=sorted([b for b in bars if b['instrument_id']==p['instrument'] and b['date']<=day],key=lambda b:b['date'])[-4:]
+            if not visible or visible[-1]['date']!=day: raise ValueError('JOINT_COVERAGE_INVALID')
+            quant_score=float(Decimal(100)*(len(today)-index-1)/(len(today)-1)) if len(today)>1 else 100.0
+            quant_stance='bullish' if quant_score>=60.0 else 'bearish' if quant_score<=40.0 else 'neutral'
+            evidence=dict(schema_version=1,instrument=p['instrument'],as_of=day,available_at=p['available_at'],
+                          prediction_id=str(body.prediction_id),prediction_sha256=config['prediction_sha256'],
+                          snapshot_version=config['snapshot_version'],
+                          quant_context=dict(raw_score=p['score'],quant_rank=index+1,quant_score=quant_score,
+                                             universe_size=len(today),quant_stance=quant_stance),
+                          bars=visible)
+            candidates.append(dict(instrument=p['instrument'],raw_score=p['score'],quant_rank=index+1,
+                                   quant_score=quant_score,quant_stance=quant_stance,
+                                   selected=index<body.candidate_limit,evidence=evidence,evidence_sha256=digest(evidence)))
+    inputs=dict(request=body.model_dump(mode='json',exclude_none=True),source=config,mapping=chosen,
                 model=dict(id=str(model.id),sha256=model.input_hash,**model_data),candidates=candidates,
                 engine=engine_manifest(),
                 estimated_amount='0',price_version='offline-zero-v1',currency='CNY',external_calls_enabled=False,
@@ -151,6 +327,10 @@ def precheck(db,space,user,body):
     db.execute(text('INSERT INTO joint_prechecks(token_hash,workspace_id,owner_id,input_hash,inputs,budget_version) VALUES (:token,:space,:user,:hash,CAST(:inputs AS jsonb),:version)'),
                dict(token=sha256(token.encode()).hexdigest(),space=space,user=user,hash=fingerprint,inputs=encoded(inputs),version=policy.version))
     return dict(precheck_token=token,expires_in_seconds=600,input_hash=fingerprint,
+                source_kind='lake_research' if body.lake_research_task_id else 'prediction',
+                lake_research_task_id=str(body.lake_research_task_id) if body.lake_research_task_id else None,
+                lake_research_evidence=inputs['source'].get('lake_research_evidence'),
+                universe_size=inputs['source'].get('universe_size',len(inputs['candidates'])),
                 candidates=[{k:v for k,v in c.items() if k not in ('evidence','evidence_sha256')} for c in inputs['candidates']],
                 mapping=inputs['mapping'],
                 as_of=body.as_of.isoformat(),candidate_count=sum(c['selected'] for c in inputs['candidates']),
@@ -175,11 +355,18 @@ def submit(db,space,user,key,token,body):
     db.execute(text('INSERT INTO joint_runs VALUES (:id,CAST(:inputs AS jsonb),:hash)'),dict(id=parent,inputs=encoded(inputs),hash=fingerprint))
     db.execute(text("INSERT INTO task_attempts(task_id,attempt,status) VALUES (:id,1,'queued')"),dict(id=parent))
     tasks.event(db,parent,1,'queued')
+    enqueued=0
+    concurrency_limit=max(1,int(policy.concurrency or 1))
     for candidate in inputs['candidates']:
         if not candidate['selected']: continue
         child=db.scalar(text("INSERT INTO tasks(workspace_id,owner_id,operation,input_hash,idempotency_key) VALUES (:space,:user,'joint_evaluate',:hash,:key) RETURNING id"),dict(space=space,user=user,hash=candidate['evidence_sha256'],key=uuid4()))
         db.execute(text('INSERT INTO joint_children(task_id,parent_id,position,evidence,sha256) VALUES (:id,:parent,:n,CAST(:evidence AS jsonb),:hash)'),dict(id=child,parent=parent,n=candidate['quant_rank'],evidence=encoded(candidate['evidence']),hash=candidate['evidence_sha256']))
-        tasks.enqueue(db,child,1)
+        if enqueued<concurrency_limit:
+            tasks.enqueue(db,child,1)
+            enqueued+=1
+        else:
+            db.execute(text("INSERT INTO task_attempts(task_id,attempt,status) VALUES (:id,1,'queued')"),dict(id=child))
+            tasks.event(db,child,1,'queued')
     db.execute(text('UPDATE joint_prechecks SET consumed_at=now() WHERE token_hash=:token'),dict(token=row.token_hash))
     return str(parent),True
 
@@ -232,7 +419,13 @@ def validate_output(evidence,result,live=False):
     import json
     from engines.tradingagents import COMMIT
     if result.get('commit')!=COMMIT or result.get('transport_calls')!=1 or result.get('external_calls')!=int(live): raise ValueError('JOINT_ENGINE_CONTRACT_FAILED')
-    try: output=json.loads(result['answer'])
+    raw_answer=(result.get('answer') or '').strip()
+    if live and raw_answer.startswith('```'):
+        lines=raw_answer.splitlines()
+        if lines and lines[0].startswith('```'): lines=lines[1:]
+        if lines and lines[-1].strip().startswith('```'): lines=lines[:-1]
+        raw_answer='\n'.join(lines).strip()
+    try: output=json.loads(raw_answer)
     except (ValueError,KeyError,TypeError) as error: raise ValueError('JOINT_LABEL_INVALID') from error
     expected_keys={'schema_version','instrument','as_of','label','evidence_sha256','citations'}
     optional_keys=set()
@@ -266,11 +459,25 @@ def validate_output(evidence,result,live=False):
 def reconcile(db,batch_size=100):
     # Called after recovery/settlement commits. Never lock a parent while holding
     # a child row from tasks.recover: all joint transitions use parent -> child.
-    parents=db.scalars(text("SELECT t.id FROM tasks t JOIN joint_runs j ON j.task_id=t.id WHERE t.status='queued' AND NOT EXISTS (SELECT 1 FROM joint_children c JOIN tasks child ON child.id=c.task_id WHERE c.parent_id=t.id AND child.status NOT IN ('succeeded','failed','cancelled')) ORDER BY t.created_at LIMIT :batch FOR UPDATE OF t SKIP LOCKED"),dict(batch=batch_size)).all()
-    for parent in parents:
-        count=db.scalar(text("SELECT count(*) FROM joint_children c JOIN tasks t ON t.id=c.task_id WHERE c.parent_id=:id AND t.status NOT IN ('succeeded','failed','cancelled')"),dict(id=parent))
-        if count==0:
+    parents=db.execute(text("SELECT t.id,t.workspace_id FROM tasks t JOIN joint_runs j ON j.task_id=t.id WHERE t.status='queued' ORDER BY t.created_at LIMIT :batch FOR UPDATE OF t SKIP LOCKED"),dict(batch=batch_size)).all()
+    for p in parents:
+        parent=p.id
+        pending=db.execute(text(
+            "SELECT c.task_id,t.status,t.attempt,EXISTS(SELECT 1 FROM outbox o WHERE o.task_id=c.task_id AND o.attempt=t.attempt) AS in_outbox "
+            "FROM joint_children c JOIN tasks t ON t.id=c.task_id "
+            "WHERE c.parent_id=:id AND t.status NOT IN ('succeeded','failed','cancelled') ORDER BY c.position"
+        ),dict(id=parent)).all()
+        if not pending:
             db.execute(text('INSERT INTO outbox(task_id,attempt) SELECT id,attempt FROM tasks WHERE id=:id ON CONFLICT(task_id,attempt) DO NOTHING'),dict(id=parent))
+            continue
+        policy=budgets.lock(db,p.workspace_id)
+        limit=max(1,int(policy.concurrency or 1)) if policy else 1
+        in_flight=sum(1 for c in pending if c.status!='queued' or c.in_outbox)
+        for c in pending:
+            if in_flight>=limit: break
+            if c.status=='queued' and not c.in_outbox:
+                db.execute(text('INSERT INTO outbox(task_id,attempt) VALUES (:id,:attempt) ON CONFLICT(task_id,attempt) DO NOTHING'),dict(id=c.task_id,attempt=c.attempt))
+                in_flight+=1
 
 
 def aggregate(db,parent):
@@ -323,8 +530,17 @@ def aggregate(db,parent):
     )
     is_synth=all(str(c['instrument']).startswith('SYNTH_') for c in result)
     base_restrictions=(['SYNTHETIC_ONLY'] if is_synth else ['POINT_IN_TIME_BOUNDED'])
+    req_data=frozen_row.inputs['request']
+    extra_source={}
+    if req_data.get('lake_research_task_id'):
+        extra_source=dict(
+            source_kind='lake_research',
+            lake_research_task_id=req_data['lake_research_task_id'],
+            lake_research_evidence=frozen_row.inputs['source'].get('lake_research_evidence'),
+            universe_size=frozen_row.inputs['source'].get('universe_size',len(result)),
+        )
     return dict(kind='joint_screen_report',schema_version=1,parent_task_id=str(parent),synthetic=is_synth,mode=mode,external_calls=external_calls,
-                as_of=frozen_row.inputs['request']['as_of'],prediction_id=frozen_row.inputs['request']['prediction_id'],
+                as_of=req_data['as_of'],prediction_id=req_data.get('prediction_id'),**extra_source,
                 input_sha256=frozen_row.sha256,mapping=frozen_row.inputs['mapping'],model=frozen_row.inputs['model'],engine=frozen_row.inputs['engine'],
                 candidates=result,joint_order=[c['instrument'] for c in ordered],
                 counts=dict(total=len(result),selected=expected,evaluated=success,unassessed=expected-success,not_selected=len(result)-expected),
@@ -373,7 +589,11 @@ def draft(db,space,user,parent,key,body):
         return read_draft(db,space,user,previous.id),False
     identifier=str(uuid4())
     payload=dict(id=identifier,kind='joint_strategy_draft',executable=False,parent_task_id=str(parent),report_sha256=digest(report),
-                 prediction_id=report['prediction_id'],mapping=report['mapping'],as_of=report['as_of'],
+                 source_kind=report.get('source_kind','prediction'),
+                 prediction_id=report.get('prediction_id'),
+                 lake_research_task_id=report.get('lake_research_task_id'),
+                 lake_research_evidence=report.get('lake_research_evidence'),
+                 mapping=report['mapping'],as_of=report['as_of'],
                  instruments=body.instruments,candidates=[next(c for c in report['candidates'] if c['instrument']==s) for s in body.instruments],restrictions=report['restrictions'])
     db.execute(text('INSERT INTO joint_drafts(id,workspace_id,owner_id,parent_id,idempotency_key,input_hash,payload,sha256) VALUES (:id,:space,:user,:parent,:key,:input,CAST(:p AS jsonb),:hash)'),dict(id=identifier,space=space,user=user,parent=parent,key=key,input=fingerprint,p=encoded(payload),hash=digest(payload)))
     return payload,True

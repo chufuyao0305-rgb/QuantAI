@@ -23,12 +23,41 @@ export type JointModel = { id: string; name: string; max_output_tokens: number }
 
 export type Prediction = { id: string; as_of: string }
 
+export type LakeResearchEvidence = {
+  lake_research_task_id: string
+  predictions_sha256: string
+  oos_days: number | null
+  oos_rank_ic_mean: number | null
+  oos_rank_icir: number | null
+  oos_ic_positive_ratio: number | null
+  reconciliation_passed: boolean
+  equity_max_rel_diff: number | null
+  net_total_return: number | null
+  benchmark_total_return: number | null
+  excess_return: number | null
+  top_features: { feature: string; gain: number }[]
+}
+
+export type LakeSource = {
+  task_id: string
+  created_at: string | null
+  as_of: string
+  start_date: string | null
+  end_date: string | null
+  universe_size: number | null
+  available: boolean
+  evidence: LakeResearchEvidence
+}
+
 export type JointCandidate = {
   assessment?: string
   instrument: string
   raw_score: number
   quant_rank: number
   quant_score: number
+  quant_stance?: 'bullish' | 'bearish' | 'neutral'
+  ai_stance?: 'bullish' | 'bearish' | 'neutral'
+  divergence?: 'aligned' | 'divergent' | 'partial'
   selected: boolean
   ai_status: string
   reason: string | null
@@ -43,10 +72,15 @@ export type JointCandidate = {
 
 export type JointResult = {
   mode?: string
+  source_kind?: 'lake_research' | 'prediction'
   parent_task_id: string
   as_of: string
   mapping: MapVersion
-  prediction_id: string
+  prediction_id: string | null
+  lake_research_task_id?: string | null
+  lake_research_evidence?: LakeResearchEvidence | null
+  universe_size?: number
+  fusion_summary?: { aligned: number; divergent: number; partial: number }
   counts: { total: number; selected: number; evaluated: number; unassessed: number }
   completion: 'complete' | 'partial' | 'unassessed'
   candidates: JointCandidate[]

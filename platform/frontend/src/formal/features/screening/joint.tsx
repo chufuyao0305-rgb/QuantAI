@@ -35,8 +35,8 @@ export function JointScreensPage() {
           message={
             c.mode === 'deepseek_live'
               ? c.language === 'zh'
-                ? '入选候选的合成日线将发送给 DeepSeek，共用上海自然月 20 元共享预算。'
-                : 'Selected candidates’ synthetic bars are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).'
+                ? '入选候选的 PIT 日线与量化研究上下文将发送给 DeepSeek，共用上海自然月 20 元共享预算。'
+                : 'Selected candidates’ PIT bars and quant research context are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).'
               : t('jointHint')
           }
         />
@@ -52,6 +52,7 @@ export function JointScreensPage() {
         />
         {c.error && <Alert type="error" showIcon message={term(t, c.error)} />}
         <KpiRow>
+          <KpiCard label="5年湖研究源" value={c.lakeSources.filter((s) => s.available).length} testId="joint-lake-sources-kpi" />
           <KpiCard label={t('jointPrediction')} value={c.predictions.length} testId="joint-predictions-kpi" />
           <KpiCard label={t('jointMapping')} value={c.maps.length} />
           <KpiCard label={t('jointEmpty')} value={c.runs.length} foot={tf('ui.createdAt')} />
@@ -61,6 +62,12 @@ export function JointScreensPage() {
         </KpiRow>
         <div className="formal-grid-2">
           <JointSubmitPanel
+            sourceKind={c.sourceKind}
+            setSourceKind={c.setSourceKind}
+            lakeSources={c.lakeSources}
+            lakeTaskId={c.lakeTaskId}
+            setLakeTaskId={c.setLakeTaskId}
+            selectedLakeSource={c.selectedLakeSource}
             predictions={c.predictions}
             maps={c.maps}
             models={c.models}

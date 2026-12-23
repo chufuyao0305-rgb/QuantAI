@@ -1,9 +1,15 @@
-import { Alert, Button, Input, Select, Space, Table } from 'antd'
+import { Alert, Button, Input, Select, Space, Table, Tag } from 'antd'
 import { Panel } from '../../kit'
 import { useJointLabels } from './joint-controller'
-import type { JointCandidate, JointModel, JointQuote, MapVersion, Prediction } from './joint-types'
+import type { JointCandidate, JointModel, JointQuote, LakeSource, MapVersion, Prediction } from './joint-types'
 
 type JointSubmitPanelProps = {
+  sourceKind: 'lake_research' | 'prediction'
+  setSourceKind: (v: 'lake_research' | 'prediction') => void
+  lakeSources: LakeSource[]
+  lakeTaskId: string
+  setLakeTaskId: (v: string) => void
+  selectedLakeSource: LakeSource | undefined
   predictions: Prediction[]
   maps: MapVersion[]
   models: JointModel[]
@@ -30,6 +36,12 @@ type JointSubmitPanelProps = {
 export function JointSubmitPanel(props: JointSubmitPanelProps) {
   const { t } = useJointLabels()
   const {
+    sourceKind,
+    setSourceKind,
+    lakeSources,
+    lakeTaskId,
+    setLakeTaskId,
+    selectedLakeSource,
     predictions,
     maps,
     models,
@@ -57,14 +69,41 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
     <Panel title={t('jointTitle')} testId="joint-submit-panel">
       <div className="formal-toolbar">
         <Select
-          style={{ minWidth: 240 }}
-          aria-label={t('jointPrediction')}
-          placeholder={t('jointEmptySource')}
+          style={{ width: 210 }}
+          aria-label="Quant source kind"
           disabled={busy}
-          value={prediction || undefined}
-          onChange={setPrediction}
-          options={predictions.map((p) => ({ value: p.id, label: `${p.id} · ${p.as_of}` }))}
+          value={sourceKind}
+          onChange={setSourceKind}
+          options={[
+            { value: 'lake_research', label: '5年 PIT 湖滚动研究 (全市场)' },
+            { value: 'prediction', label: '注册预测快照' },
+          ]}
         />
+        {sourceKind === 'lake_research' ? (
+          <Select
+            style={{ minWidth: 300 }}
+            aria-label="Lake research source"
+            placeholder="选择已完成的 5 年湖滚动研究"
+            disabled={busy}
+            value={lakeTaskId || undefined}
+            onChange={setLakeTaskId}
+            options={lakeSources.map((s) => ({
+              value: s.task_id,
+              disabled: !s.available,
+              label: `${s.task_id.slice(0, 8)} · ${s.as_of} · IC=${s.evidence.oos_rank_ic_mean?.toFixed(4) ?? '—'} · ${s.evidence.reconciliation_passed ? '对账PASS' : '未对账'}`,
+            }))}
+          />
+        ) : (
+          <Select
+            style={{ minWidth: 240 }}
+            aria-label={t('jointPrediction')}
+            placeholder={t('jointEmptySource')}
+            disabled={busy}
+            value={prediction || undefined}
+            onChange={setPrediction}
+            options={predictions.map((p) => ({ value: p.id, label: `${p.id} · ${p.as_of}` }))}
+          />
+        )}
         <Select
           style={{ minWidth: 190 }}
           aria-label={t('jointMapping')}
@@ -115,6 +154,19 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
       <p className="qa-dim formal-note">
         {t('jointAsOf')}: <span className="qa-mono">{asOf || '—'}</span>
       </p>
+      {sourceKind === 'lake_research' && selectedLakeSource && (
+        <Space wrap size={[6, 6]} style={{ marginBottom: 10 }}>
+          <Tag color="blue">全市场池 Top {selectedLakeSource.universe_size ?? '—'}</Tag>
+          <Tag color="cyan">OOS Rank IC: {selectedLakeSource.evidence.oos_rank_ic_mean?.toFixed(4) ?? '—'}</Tag>
+          <Tag color="cyan">Rank ICIR: {selectedLakeSource.evidence.oos_rank_icir?.toFixed(4) ?? '—'}</Tag>
+          <Tag color={selectedLakeSource.evidence.reconciliation_passed ? 'green' : 'red'}>
+            账本对账: {selectedLakeSource.evidence.reconciliation_passed ? 'PASS' : 'FAIL'}
+          </Tag>
+          {selectedLakeSource.evidence.top_features.slice(0, 3).map((f) => (
+            <Tag key={f.feature}>特征 {f.feature}</Tag>
+          ))}
+        </Space>
+      )}
       {maps.length === 0 && <Alert type="info" showIcon message={t('jointMapEmpty')} />}
       {quote && (
         <>

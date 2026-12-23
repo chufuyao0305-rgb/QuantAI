@@ -1,5 +1,5 @@
 import type { Dispatch, SetStateAction } from 'react'
-import { Alert, Button, Checkbox, Descriptions, Modal, Table } from 'antd'
+import { Alert, Button, Checkbox, Descriptions, Modal, Space, Table, Tag } from 'antd'
 import { KpiCard, KpiRow } from '../../kit'
 import { fmtCnTime, term } from '../shared'
 import { useJointLabels } from './joint-controller'
@@ -67,8 +67,39 @@ export function JointDetailModal({
               label={t('jointCount')}
               value={`${view.result.counts.evaluated} / ${view.result.counts.selected} / ${view.result.counts.total}`}
             />
-            <KpiCard label={t('jointQuantScore')} value={view.result.prediction_id} />
+            <KpiCard
+              label={view.result.source_kind === 'lake_research' ? '5年湖研究源' : t('jointQuantScore')}
+              value={view.result.lake_research_task_id ?? view.result.prediction_id ?? '—'}
+            />
+            {view.result.universe_size && (
+              <KpiCard label="全市场截面标的数" value={view.result.universe_size} />
+            )}
+            {view.result.fusion_summary && (
+              <KpiCard
+                label="共识 / 分歧 / 部分"
+                value={`${view.result.fusion_summary.aligned} / ${view.result.fusion_summary.divergent} / ${view.result.fusion_summary.partial}`}
+              />
+            )}
           </KpiRow>
+          {view.result.lake_research_evidence && (
+            <Space wrap size={[6, 6]} style={{ marginBottom: 12 }}>
+              <Tag color="blue">OOS 天数: {view.result.lake_research_evidence.oos_days ?? '—'}</Tag>
+              <Tag color="cyan">
+                OOS Rank IC: {view.result.lake_research_evidence.oos_rank_ic_mean?.toFixed(4) ?? '—'}
+              </Tag>
+              <Tag color="cyan">
+                Rank ICIR: {view.result.lake_research_evidence.oos_rank_icir?.toFixed(4) ?? '—'}
+              </Tag>
+              <Tag color={view.result.lake_research_evidence.reconciliation_passed ? 'green' : 'red'}>
+                独立对账: {view.result.lake_research_evidence.reconciliation_passed ? 'PASS' : 'FAIL'}
+              </Tag>
+              {view.result.lake_research_evidence.top_features.slice(0, 4).map((f) => (
+                <Tag key={f.feature}>
+                  {f.feature} ({f.gain})
+                </Tag>
+              ))}
+            </Space>
+          )}
           <JointMapDetails mapping={view.result.mapping} />
           <h4 className="formal-subhead">{t('jointAll')}</h4>
           <Table<JointCandidate>
@@ -110,6 +141,31 @@ export function JointDetailModal({
                       : row.ai_status === 'not_selected'
                         ? 'jointNotSelected'
                         : 'jointMissing',
+                  ),
+              },
+              {
+                title: '立场 / 分歧',
+                width: 140,
+                render: (_v, row) =>
+                  row.divergence ? (
+                    <Space size={4}>
+                      <Tag
+                        color={
+                          row.divergence === 'aligned'
+                            ? 'green'
+                            : row.divergence === 'divergent'
+                              ? 'red'
+                              : 'gold'
+                        }
+                      >
+                        {row.divergence === 'aligned' ? '共识' : row.divergence === 'divergent' ? '分歧' : '部分'}
+                      </Tag>
+                      <span className="qa-dim qa-small">
+                        Q:{row.quant_stance ?? '—'} / A:{row.ai_stance ?? '—'}
+                      </span>
+                    </Space>
+                  ) : (
+                    '—'
                   ),
               },
               {

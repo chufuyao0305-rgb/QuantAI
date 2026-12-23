@@ -174,9 +174,10 @@ def invoke_mcp_tool(db, space, scopes: list[str], call: McpCall) -> dict:
         limit = max(1, min(20, int((call.arguments or {}).get('limit') or 10)))
         rows = db.execute(
             text(
-                "SELECT id, status, created_at, result FROM tasks "
-                "WHERE workspace_id=:space AND operation='lake_research' "
-                "ORDER BY created_at DESC LIMIT :lim"
+                "SELECT t.id, t.status, t.created_at, tr.payload AS result "
+                "FROM tasks t LEFT JOIN task_results tr ON tr.task_id=t.id "
+                "WHERE t.workspace_id=:space AND t.operation='lake_research' "
+                "ORDER BY t.created_at DESC LIMIT :lim"
             ),
             dict(space=space, lim=limit),
         ).all()
