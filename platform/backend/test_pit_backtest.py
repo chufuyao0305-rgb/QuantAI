@@ -304,14 +304,19 @@ def test_dsl_backtest_directly_on_pit_lake_reference_tables(tmp_path, monkeypatc
     import strategy_dsl
 
     monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
-    days = [f"2025-01-{d:02d}" for d in (2, 3, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24)]
+    # December sessions decide January membership; January amount must not leak backward.
+    days = (
+        [f"2024-12-{d:02d}" for d in (2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27, 30, 31)]
+        + [f"2025-01-{d:02d}" for d in (2, 3, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24)]
+    )
     for idx, day in enumerate(days):
         px_a = round(20.0 + idx * 0.4, 2)
         px_b = round(15.0 + idx * 0.2, 2)
         prev_a = round(px_a - 0.4, 2) if idx else 20.0
-        # Simulate an ex-dividend day on idx == 8 for 600519
-        if idx == 8:
+        # Simulate an ex-dividend day on the January window for 600519
+        if day == "2025-01-13":
             prev_a = round(prev_a - 1.0, 2)
+        late_amount = 50_000_000.0 if day.startswith("2025-01") else 1_000.0
         rows = [
             dict(instrument_id="CN:SH:600519", date=day, name="贵州茅台", prev_close=prev_a,
                  open=px_a, high=round(px_a * 1.01, 2), low=round(px_a * 0.99, 2), close=px_a,
@@ -321,13 +326,17 @@ def test_dsl_backtest_directly_on_pit_lake_reference_tables(tmp_path, monkeypatc
                  volume=200000.0, amount=px_b * 200000.0),
             dict(instrument_id="CN:SH:600001", date=day, name="*ST样本", prev_close=5.0,
                  open=5.0, high=5.05, low=4.95, close=5.0, volume=50000.0, amount=250000.0),
+            dict(instrument_id="CN:SZ:000002", date=day, name="万科A", prev_close=8.0,
+                 open=8.0, high=8.1, low=7.9, close=8.0, volume=1000.0, amount=late_amount),
         ]
         pit_lake._write_parquet(pit_lake.lake_root() / "bars" / f"_tdx_day_{day.replace('-', '')}.parquet", rows)
 
     pit_lake_reference.build()
-    dataset = pit_backtest.load_from_lake(days[0], days[-1], universe_size=10)
+    dataset = pit_backtest.load_from_lake("2025-01-02", days[-1], universe_size=2)
     assert "CN:SH:600001" not in dataset["universe"], "ST stock excluded from default top-N universe"
+    assert "CN:SZ:000002" not in dataset["universe"], "January liquidity must not enter the January universe"
     assert set(dataset["universe"]) == {"CN:SH:600519", "CN:SZ:000001"}
+    assert dataset["manifest"]["universe_rule"] == "pit_monthly_trailing_amount"
 
     strat = dict(
         id="s-dsl-lake",
@@ -345,7 +354,12 @@ def test_dsl_backtest_directly_on_pit_lake_reference_tables(tmp_path, monkeypatc
     )
     orders, equity, cash, blocked, price_basis = strategy_dsl.run_dsl(strat, dataset, pit_backtest.INITIAL_CASH)
     assert price_basis == "hfq"
-    assert len(equity) == len(days)
+    assert len(equity) == 17
     assert len(orders) > 0
     assert all(o["shares"] % 100 == 0 for o in orders)
+    rows, _ = pit_backtest.prepare_bars(dataset)
+    checks = pit_backtest.reconcile_ledger(orders, equity, rows, pit_backtest.INITIAL_CASH)
+    assert checks["passed"], checks
+    bench = pit_backtest.equal_weight_benchmark(dataset, rows)
+    assert bench["curve"] and bench["name"] == "equal_weight_pit_universe"
 

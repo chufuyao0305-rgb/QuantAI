@@ -225,7 +225,7 @@ export function BacktestNewPage() {
                   rows={2}
                   value={lakeSymbols}
                   onChange={(e) => setLakeSymbols(e.target.value)}
-                  placeholder={isZh ? '可选：指定证券代码（如 600519.SH, 000001.SZ）；留空则自动按区间成交额取 Top N 非 ST 活跃股' : 'Optional symbols (e.g. 600519.SH); leave blank for top-N liquid non-ST stocks'}
+                  placeholder={isZh ? '可选：指定证券代码（如 600519.SH, 000001.SZ）；留空则按每月末之前的成交额选取 Top N 非 ST 股票' : 'Optional symbols (e.g. 600519.SH); leave blank for a month-end point-in-time top-N universe'}
                 />
               </div>
             </Panel>

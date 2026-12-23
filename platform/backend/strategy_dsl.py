@@ -215,8 +215,12 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
     for day in days:
         # 1. Check stop-loss / take-profit / exit_rules using strictly prior close (index - 1)
         forced_exits: set[str] = set()
+        eligible_today = pit_backtest.members_on(dataset, day)
         for sym in ordered_symbols:
             if _held(sym) <= 0:
+                continue
+            if eligible_today is not None and sym not in eligible_today:
+                forced_exits.add(sym)
                 continue
             entry = by_day[sym].get(day)
             if entry is None:
@@ -264,6 +268,8 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
             for sym in ordered_symbols:
                 entry = by_day[sym].get(day)
                 if entry is None:
+                    continue
+                if eligible_today is not None and sym not in eligible_today:
                     continue
                 idx, _ = entry
                 if idx < 1:

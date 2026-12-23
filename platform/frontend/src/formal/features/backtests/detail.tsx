@@ -33,7 +33,17 @@ type BacktestResult = {
   risks?: string[]
   uncertainties?: string[]
   execution?: Record<string, unknown>
-  metrics?: { orders: number; sessions: number; final_cash: number; return_rate: number; final_equity?: number }
+  metrics?: {
+    orders: number
+    sessions: number
+    final_cash: number
+    return_rate: number
+    final_equity?: number
+    benchmark_total_return?: number | null
+    excess_return?: number | null
+  }
+  universe_rule?: string | null
+  reconciliation?: { passed: boolean; equity_max_rel_diff: number; lot_violations: number; fills: number } | null
   orders?: { side: string; instrument_id: string; date: string; price: number; shares: number; fee: number }[]
   equity?: { date: string; cash: number; equity?: number }[]
   strategy?: Record<string, unknown>
@@ -54,6 +64,8 @@ export function BacktestDetailPage() {
   const { api, onExpired, can } = useFormal()
   const navigate = useNavigate()
   const { tn, tf, t } = useLabels()
+  const { i18n } = useTranslation()
+  const isZh = (i18n.language || 'zh').startsWith('zh')
   const detail = useLoad<BacktestDetail>(backtestId ? 'backtests/' + backtestId : null)
   const view = detail.data?.result
   const m = view?.metrics
@@ -193,7 +205,25 @@ export function BacktestDetailPage() {
                 <KpiCard label={t('backtestFinalCash')} value={m ? m.final_cash : '—'} />
                 <KpiCard label={t('backtestOrders')} value={m ? m.orders : '—'} />
                 <KpiCard label={t('backtestSessions')} value={m ? m.sessions : '—'} />
+                {m?.benchmark_total_return != null && (
+                  <KpiCard label={isZh ? '基准累计收益' : 'Benchmark return'} value={m.benchmark_total_return} />
+                )}
+                {m?.excess_return != null && (
+                  <KpiCard label={isZh ? '相对基准超额' : 'Excess return'} value={m.excess_return} />
+                )}
               </KpiRow>
+              {view?.reconciliation && (
+                <Alert
+                  type={view.reconciliation.passed ? 'success' : 'error'}
+                  showIcon
+                  message={
+                    (view.reconciliation.passed
+                      ? (isZh ? '独立账本对账通过' : 'Independent ledger reconciliation passed')
+                      : (isZh ? '独立账本对账未通过' : 'Independent ledger reconciliation failed'))
+                    + ` · fills=${view.reconciliation.fills} · max_rel=${view.reconciliation.equity_max_rel_diff.toExponential(2)} · lot_violations=${view.reconciliation.lot_violations}`
+                  }
+                />
+              )}
               {!view && !detail.loading && (
                 <Alert type="info" showIcon message={detail.data.status === 'failed' ? t('failed') : tf('ui.empty')} />
               )}

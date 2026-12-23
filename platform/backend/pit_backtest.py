@@ -115,18 +115,12 @@ def load_from_lake(
             con.execute("CREATE TEMP TABLE sel(inst VARCHAR)")
             con.executemany("INSERT INTO sel VALUES (?)", [(s,) for s in norm_syms])
         else:
-            con.execute(f"""
-                CREATE TEMP TABLE sel AS
-                SELECT instrument_id AS inst
-                FROM read_parquet('{day_glob}', union_by_name=true)
-                WHERE CAST(date AS DATE) BETWEEN DATE '{start}' AND DATE '{end}'
-                  AND open > 0 AND close > 0
-                  AND upper(CAST(name AS VARCHAR)) NOT LIKE '%ST%'
-                  AND CAST(name AS VARCHAR) NOT LIKE '%退%'
-                GROUP BY instrument_id
-                ORDER BY avg(amount) DESC, instrument_id
-                LIMIT {usize}
-            """)
+            membership = _lake_pit_membership(con, day_glob, start, end, usize)
+            members = sorted({row["instrument"] for row in membership})
+            if not members:
+                raise ValueError("LAKE_BACKTEST_EMPTY_BARS")
+            con.execute("CREATE TEMP TABLE sel(inst VARCHAR)")
+            con.executemany("INSERT INTO sel VALUES (?)", [(s,) for s in members])
 
         bar_rows = con.execute(f"""
             SELECT d.instrument_id, CAST(d.date AS VARCHAR) AS date,
@@ -226,6 +220,14 @@ def load_from_lake(
                 pb_mrq=v["pb_mrq"] if v else None,
             ))
 
+    if norm_syms:
+        membership = [
+            dict(instrument=inst, start=start.isoformat(), end=end.isoformat())
+            for inst in sorted(universe)
+        ]
+        universe_rule = "explicit_symbols"
+    else:
+        universe_rule = "pit_monthly_trailing_amount"
     manifest = dict(
         source="pit_lake_tdx",
         start_date=start.isoformat(),
@@ -234,6 +236,8 @@ def load_from_lake(
         valuation_source="pit_lake_snapshot_val" if val_by_key else "pit_lake_status_intervals",
         restrictions=list(ref.get("restrictions") or ["scraped_public_unlicensed", "personal_only"]),
         reference_built_at=ref.get("built_at"),
+        universe_rule=universe_rule,
+        universe_size=usize if not norm_syms else len(universe),
     )
     return dict(
         bars=bars,
@@ -241,8 +245,200 @@ def load_from_lake(
         valuations=valuations,
         universe=universe,
         delisting=delisting,
+        membership=membership,
         manifest=manifest,
     )
+
+
+def _lake_pit_membership(con, day_glob, start, end, universe_size, liquidity_window=60, min_history=40):
+    """Month-end liquidity membership. Ranking on month-end m uses only sessions <= m.
+
+    Membership chosen at m applies from the next session through the next month-end.
+    """
+    sessions = [r[0] for r in con.execute(f"""
+        SELECT DISTINCT CAST(date AS DATE)
+        FROM read_parquet('{day_glob}', union_by_name=true)
+        WHERE CAST(date AS DATE) <= DATE '{end}' AND open > 0 AND close > 0
+        ORDER BY 1
+    """).fetchall()]
+    if not sessions:
+        return []
+    month_ends = [
+        s for i, s in enumerate(sessions)
+        if i + 1 == len(sessions) or sessions[i + 1].month != s.month or sessions[i + 1].year != s.year
+    ]
+    next_session = {sessions[i]: sessions[i + 1] for i in range(len(sessions) - 1)}
+    # Decision dates whose following holding period can overlap the backtest window.
+    decisions = [m for m in month_ends if m in next_session and next_session[m] <= end and (m < start or next_session[m] >= start)]
+    if not decisions:
+        # No completed month-end before the window: decide on the last session strictly before start.
+        prior = [s for s in sessions if s < start]
+        if not prior:
+            return []
+        decisions = [prior[-1]]
+        next_session = dict(next_session)
+        next_session[prior[-1]] = start if start in sessions else next((s for s in sessions if s >= start), None)
+        if next_session[prior[-1]] is None:
+            return []
+
+    con.execute(f"""
+        CREATE TEMP TABLE liq AS
+        SELECT instrument_id AS inst, CAST(date AS DATE) AS d, CAST(name AS VARCHAR) AS name,
+               avg(amount) OVER w AS avg_amount,
+               count(*) OVER w AS hist
+        FROM read_parquet('{day_glob}', union_by_name=true)
+        WHERE CAST(date AS DATE) <= DATE '{end}' AND open > 0 AND close > 0
+        WINDOW w AS (PARTITION BY instrument_id ORDER BY CAST(date AS DATE)
+                     ROWS BETWEEN {int(liquidity_window) - 1} PRECEDING AND CURRENT ROW)
+    """)
+    con.execute("CREATE TEMP TABLE me(d DATE)")
+    con.executemany("INSERT INTO me VALUES (?)", [(m,) for m in decisions])
+    # Short synthetic lakes cannot satisfy the production 40-session floor; cap by sessions available.
+    session_index = {s: i + 1 for i, s in enumerate(sessions)}
+    floor_by_day = {m: min(min_history, session_index.get(m, 1)) for m in decisions}
+    picks = con.execute("""
+        SELECT l.d, l.inst, l.avg_amount, l.hist, l.name
+        FROM liq l JOIN me ON me.d = l.d
+        WHERE upper(l.name) NOT LIKE '%ST%' AND l.name NOT LIKE '%退%'
+    """).fetchall()
+    by_day = {}
+    for day, inst, avg_amount, hist, name in picks:
+        need = floor_by_day.get(day, min_history)
+        if hist < need:
+            continue
+        by_day.setdefault(day, []).append((float(avg_amount or 0.0), inst))
+    chosen = []
+    for day, rows in by_day.items():
+        rows.sort(key=lambda item: (-item[0], item[1]))
+        for _, inst in rows[:universe_size]:
+            chosen.append((day, inst))
+
+    period_end = {}
+    ordered_decisions = sorted(decisions)
+    for i, m in enumerate(ordered_decisions):
+        if i + 1 < len(ordered_decisions):
+            period_end[m] = ordered_decisions[i + 1]
+        else:
+            period_end[m] = end
+    spans = []
+    for m, inst in chosen:
+        apply_from = next_session.get(m)
+        if apply_from is None or apply_from > end:
+            continue
+        span_start = max(apply_from, start)
+        span_end = min(period_end[m], end)
+        if span_start <= span_end:
+            spans.append(dict(instrument=inst, start=span_start.isoformat(), end=span_end.isoformat()))
+    return spans
+
+
+def members_on(dataset, day):
+    """Instruments eligible on `day`. None means the dataset has no point-in-time membership."""
+    spans = dataset.get("membership")
+    if spans is None:
+        return None
+    day = str(day)[:10]
+    return {row["instrument"] for row in spans if row["start"] <= day <= row["end"]}
+
+
+def equal_weight_benchmark(dataset, rows):
+    """Close-to-close equal-weight return of the membership in force on each session."""
+    closes = {}
+    for row in rows:
+        closes.setdefault(row["date"], {})[row["instrument_id"]] = float(row["close"])
+    days = sorted(closes)
+    prev = {}
+    level = 1.0
+    curve = []
+    for day in days:
+        eligible = members_on(dataset, day)
+        rets = []
+        for sym, close in closes[day].items():
+            if eligible is not None and sym not in eligible:
+                prev[sym] = close
+                continue
+            prior = prev.get(sym)
+            if prior and prior > 0 and close > 0:
+                rets.append(close / prior - 1.0)
+            prev[sym] = close
+        if rets:
+            level *= 1.0 + sum(rets) / len(rets)
+        curve.append(dict(date=day, benchmark=round(level, 8)))
+    total = round(level - 1.0, 6) if curve else 0.0
+    return dict(name="equal_weight_pit_universe", total_return=total, curve=curve)
+
+
+def reconcile_ledger(orders, equity, rows, initial_cash):
+    """Independent cash and mark-to-market replay from fills and adjusted closes."""
+    closes = {}
+    for row in rows:
+        closes.setdefault(row["instrument_id"], {})[row["date"]] = float(row["close"])
+    by_day = {}
+    for order in orders:
+        by_day.setdefault(order["date"], []).append(order)
+    cash = float(initial_cash)
+    lots = {}
+    last_close = {}
+    lot_violations = 0
+    t1_violations = 0
+    max_rel = 0.0
+    cash_mismatch = 0
+    for point in equity:
+        day = point["date"]
+        for order in by_day.get(day, []):
+            shares = int(order["shares"])
+            if shares <= 0 or shares % 100 != 0:
+                lot_violations += 1
+            sym = order["instrument_id"]
+            held = lots.setdefault(sym, [])
+            if order["side"] == "buy":
+                cash -= order["price"] * shares + order["fee"]
+                held.append((shares, day))
+            else:
+                sellable = sum(q for q, bought in held if bought < day)
+                if shares > sellable:
+                    t1_violations += 1
+                cash += order["price"] * shares - order["fee"]
+                remain = shares
+                nxt = []
+                for q, bought in held:
+                    if remain > 0 and bought < day:
+                        take = min(remain, q)
+                        remain -= take
+                        if q > take:
+                            nxt.append((q - take, bought))
+                    else:
+                        nxt.append((q, bought))
+                lots[sym] = nxt
+        for sym, series in closes.items():
+            if day in series:
+                last_close[sym] = series[day]
+        market = 0.0
+        for sym, held in lots.items():
+            qty = sum(q for q, _ in held)
+            if qty and sym in last_close:
+                market += qty * last_close[sym]
+        replay_equity = cash + market
+        reported = float(point["equity"])
+        if reported:
+            max_rel = max(max_rel, abs(replay_equity - reported) / abs(reported))
+        if abs(cash - float(point["cash"])) > 0.02:
+            cash_mismatch += 1
+    checks = dict(
+        fills=len(orders),
+        lot_violations=lot_violations,
+        t1_violations=t1_violations,
+        cash_mismatch_days=cash_mismatch,
+        equity_max_rel_diff=float(max_rel),
+        equity_reconciled=bool(max_rel < 1e-6),
+        cash_reconciled=cash_mismatch == 0,
+        lots_ok=lot_violations == 0,
+        t1_ok=t1_violations == 0,
+    )
+    checks["passed"] = bool(
+        checks["equity_reconciled"] and checks["cash_reconciled"] and checks["lots_ok"] and checks["t1_ok"]
+    )
+    return checks
 
 
 def _st_lookup(dataset):
@@ -401,7 +597,7 @@ def valuation_as_of(dataset, as_of, field="pe_ttm"):
     return scores
 
 
-def _execute_momentum_cn(strategy, rows, st_flags):
+def _execute_momentum_cn(strategy, rows, st_flags, dataset=None):
     """A-share compliant momentum execution (100-share lots, T+1, price limits, stamp duty, slippage)."""
     window = strategy["params"].get("window", 1)
     by_instrument = {}
@@ -470,6 +666,9 @@ def _execute_momentum_cn(strategy, rows, st_flags):
             index, buy_row = entry
             if index <= window:
                 continue
+            eligible_today = members_on(dataset or {}, day)
+            if eligible_today is not None and symbol not in eligible_today:
+                continue
             signal_day = series[index - 1]
             momentum = signal_day["close"] / series[index - 1 - window]["close"] - 1.0
             if momentum <= 0:
@@ -515,7 +714,7 @@ def _execute_momentum_cn(strategy, rows, st_flags):
 
 def run_momentum(strategy, dataset, *, return_details=False):
     rows, price_basis = prepare_bars(dataset)
-    orders, equity, cash, blocked = _execute_momentum_cn(strategy, rows, _st_lookup(dataset))
+    orders, equity, cash, blocked = _execute_momentum_cn(strategy, rows, _st_lookup(dataset), dataset)
     if return_details:
         return orders, equity, cash, blocked, price_basis
     return orders, equity, cash
@@ -579,8 +778,11 @@ def run_valuation(strategy, dataset, *, return_details=False):
         if index > 0 and since_rebalance >= hold_days and today_bars:
             signal_day = days[index - 1]
             scores = valuation_as_of(dataset, date.fromisoformat(signal_day), field)
+            eligible_today = members_on(dataset, day)
             ranked = sorted(
-                ((inst, value) for inst, value in scores.items() if value is not None and inst in today_bars),
+                ((inst, value) for inst, value in scores.items()
+                 if value is not None and inst in today_bars
+                 and (eligible_today is None or inst in eligible_today)),
                 key=lambda item: (item[1], item[0]),
             )
             selected = [inst for inst, _ in ranked[:top_n]]
@@ -733,6 +935,10 @@ def result(db, task):
     else:
         raise ValueError("STRATEGY_TYPE_MISMATCH")
 
+    prepared_rows, _ = prepare_bars(dataset)
+    benchmark = equal_weight_benchmark(dataset, prepared_rows) if engine_name == "pit_lake" else None
+    reconciliation = reconcile_ledger(orders, equity, prepared_rows, INITIAL_CASH) if engine_name == "pit_lake" else None
+
     final_equity = equity[-1]["equity"] if equity else INITIAL_CASH
     total_commission = round(sum(o.get("commission", 0.0) for o in orders), 6)
     total_tax = round(sum(o.get("tax", 0.0) for o in orders), 6)
@@ -766,7 +972,7 @@ def result(db, task):
         ),
         currency="CNY",
         initial_cash=int(INITIAL_CASH),
-        benchmark="none",
+        benchmark=(benchmark or {}).get("name", "none") if engine_name == "pit_lake" else "none",
         metric_schema=backtest_metrics.SCHEMA,
         mode="point_in_time",
         price_basis=price_basis,
@@ -788,6 +994,7 @@ def result(db, task):
         ),
         execution=execution,
         manifest=manifest,
+        manifest_sha256=__import__("strategy_versions").digest(manifest),
         standard_metrics=standard_metrics,
         metrics=dict(
             orders=len(orders),
@@ -803,6 +1010,9 @@ def result(db, task):
             annual_return=standard_metrics["values"]["annual_return"]["value"],
             volatility=standard_metrics["values"]["volatility"]["value"],
             sharpe=standard_metrics["values"]["sharpe"]["value"],
+            benchmark_total_return=(benchmark or {}).get("total_return"),
+            excess_return=(round((final_equity - INITIAL_CASH) / INITIAL_CASH - benchmark["total_return"], 6)
+                           if benchmark else None),
         ),
         orders=orders,
         blocked_orders=blocked,
@@ -810,8 +1020,13 @@ def result(db, task):
         fundamental_signal=growth,
         risks=risks,
         uncertainties=uncertainties,
+        universe_rule=(dataset.get("manifest") or {}).get("universe_rule"),
+        benchmark=benchmark,
+        reconciliation=reconciliation,
     )
     if valuation_signal is not None:
         payload["valuation_signal"] = valuation_signal
     import backtest_engine_unified
-    return backtest_engine_unified.enrich_backtest_result(payload, engine_name="pit", initial_cash=INITIAL_CASH)
+    bench_name = (benchmark or {}).get("name") if engine_name == "pit_lake" else None
+    return backtest_engine_unified.enrich_backtest_result(
+        payload, engine_name=engine_name, initial_cash=INITIAL_CASH, benchmark=bench_name)
