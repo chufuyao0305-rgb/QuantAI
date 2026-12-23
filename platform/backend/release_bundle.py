@@ -77,13 +77,16 @@ def create(destination,api_wheels,qlib_wheels,source=PLATFORM):
     source=Path(source).resolve();destination=Path(destination).absolute()
     if destination.exists(): raise ValueError('RELEASE_DESTINATION_EXISTS')
     if not (source/'frontend/dist/index.html').is_file(): raise ValueError('RELEASE_BUILD_REQUIRED')
-    engine=source/'.tmp/m0-tradingagents/locked-14413379'
+    from engines.tradingagents_paths import resolve_engine_dir
+    engine=resolve_engine_dir(source)
     ref=source.parent/'references/TradingAgents'
     tree=subprocess.check_output(['git','-C',str(ref),'ls-tree','-r',COMMIT,'src'],text=True).strip().splitlines()
     for entry in tree:
         metadata,name=entry.split('\t');content=(engine/name).read_bytes().replace(b'\r\n',b'\n')
         if hashlib.sha1(b'blob '+str(len(content)).encode()+b'\0'+content).hexdigest()!=metadata.split()[2]: raise ValueError('RELEASE_ENGINE_SOURCE_CHANGED')
-    reproduced=json.loads((source/'.tmp/m0-tradingagents/build-reproduction.json').read_text())
+    repro_path=engine.parent/'build-reproduction.json'
+    if not repro_path.is_file(): repro_path=source/'.tmp/m0-tradingagents/build-reproduction.json'
+    reproduced=json.loads(repro_path.read_text())
     dist={k:v['sha256'] for k,v in files(engine/'dist').items()}
     if reproduced['commit']!=COMMIT or reproduced['status']!='passed' or reproduced['files']!=dist: raise ValueError('RELEASE_ENGINE_BUILD_UNVERIFIED')
     destination.mkdir(parents=True);app=destination/'platform';backend=app/'backend';backend.mkdir(parents=True)
@@ -101,8 +104,9 @@ def create(destination,api_wheels,qlib_wheels,source=PLATFORM):
     for name in ('verify_qlib_pipeline.py','verify_qlib_model_backtest.py',qlib_lock): shutil.copy2(source/'experiments/m0'/name,experiment/name)
     reference=destination/'references/qlib';(reference/'scripts').mkdir(parents=True)
     for name in ('LICENSE','scripts/dump_bin.py'): shutil.copy2(source.parent/'references/qlib'/name,reference/name)
-    locked=app/'.tmp/m0-tradingagents/locked-14413379';locked.mkdir(parents=True)
-    for name in ('src','dist','node_modules','licenses'): copy_tree(engine/name,locked/name)
+    locked=app/'vendor/tradingagents/locked-14413379';locked.mkdir(parents=True)
+    for name in ('src','dist','node_modules','licenses'):
+        if (engine/name).exists(): copy_tree(engine/name,locked/name)
     for name in ('package.json','package-lock.json','LICENSE'): shutil.copy2(engine/name,locked/name)
     (locked/'pinned-source-tree.json').write_text(json.dumps(dict(commit=COMMIT,tree=tree),sort_keys=True),encoding='utf-8')
     for wheels,name in ((api_wheels,'api'),(qlib_wheels,'qlib')):
@@ -112,7 +116,7 @@ def create(destination,api_wheels,qlib_wheels,source=PLATFORM):
         for p in candidates:
             if p.is_symlink() or p.is_junction(): raise ValueError('RELEASE_LINKED_PATH')
             shutil.copy2(p,target/p.name)
-    immutable=['platform/backend','platform/frontend','platform/experiments','platform/.tmp/m0-tradingagents','references','wheelhouse']
+    immutable=['platform/backend','platform/frontend','platform/experiments','platform/vendor/tradingagents','references','wheelhouse']
     if is_linux:
         copy_tree(source/'deploy/linux',app/'deploy/linux')
         immutable.append('platform/deploy/linux')

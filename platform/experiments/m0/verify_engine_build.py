@@ -10,7 +10,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 COMMIT = '1441337941cfca71085719daa1997cb3a4335694'
 REFERENCE = ROOT / 'references/TradingAgents'
-ENGINE = ROOT / 'platform/.tmp/m0-tradingagents/locked-14413379'
+_VENDOR_ENGINE = ROOT / 'platform/vendor/tradingagents/locked-14413379'
+ENGINE = _VENDOR_ENGINE if (_VENDOR_ENGINE / 'package.json').is_file() else ROOT / 'platform/.tmp/m0-tradingagents/locked-14413379'
 
 
 def inventory(folder):

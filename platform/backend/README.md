@@ -229,6 +229,6 @@ D-049更新：`local-env.ps1`会从backend/deepseek.env.local（Git忽略）只�
 
 ## TradingAgents 离线执行依赖
 
-offline-evidence-v2需要Node 22及experiments/m0/README.md所述本机固定引擎构建 `.tmp/m0-tradingagents/locked-14413379`，同时只读references/TradingAgents须保留对应提交用于核对源码。缺失时任务失败，不自动下载、不调用真实模型、不回退伪造引擎成功。当前依赖本机实验产物，尚非可移植生产安装包。DeepSeek配置仍不加载。
+offline-evidence-v2 及多智能体桥接需要 Node 22 与固定提交引擎 `platform/vendor/tradingagents/locked-14413379`（可通过环境变量 `QUANTAI_TRADINGAGENTS_DIR` 覆盖，本地开发仍兼容旧路径 `.tmp/m0-tradingagents/locked-14413379`）。容器镜像在构建阶段通过 `npm ci --omit=dev` 安装依赖；缺失时任务失败，不自动下载、不回退伪造引擎成功。
 
 M2回测阶段验收还需要独立的`.venv-m0-qlib`环境与只读参考dump脚本，详见platform/README.md。通用后端依赖不能代替量化引擎环境。新增M2数据结构需升级至023_fixture_inputs；不得在存在研究版本数据时强制降级丢弃来源或任务输入。

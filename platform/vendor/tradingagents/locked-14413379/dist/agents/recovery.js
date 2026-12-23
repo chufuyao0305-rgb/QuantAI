@@ -1,0 +1,127 @@
+// Copyright 2026 Tauric Research
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * What to do after a model call: one policy for every call the engine makes (agent steps, history
+ * summaries, lessons). A failure that may pass (a stream cut mid-reply included) is tried again after a
+ * pause, what arrived of it set aside; a context that did not fit is made smaller once, where the caller
+ * can; a reply that came back blank is asked for once more, with twice the output when thinking took all
+ * of it.
+ */
+import { setTimeout as delay } from "node:timers/promises";
+import { addUsage, } from "../contracts/index.js";
+import { MODEL } from "../contracts/limits.js";
+export function recover(attempt, tried, allowed) {
+    const { error } = attempt;
+    if (error) {
+        if (error.kind === "aborted")
+            return { action: "fatal" };
+        const delayMs = MODEL.retryMs[tried.backoffs];
+        if (error.retryable && delayMs !== undefined)
+            return { action: "backoff", delayMs };
+        if (error.kind === "context" && allowed.compact && !tried.compacted)
+            return { action: "compact" };
+        return { action: "fatal" };
+    }
+    const blank = !attempt.text.trim() && attempt.calls === 0;
+    const cut = attempt.finish === "length" && attempt.calls === 0 && (blank || allowed.unseen === true);
+    if ((!blank && !cut) || tried.regenerated)
+        return { action: "done" };
+    if (cut) {
+        const { outputTokens, outputCeiling } = allowed;
+        if (outputTokens === undefined || outputCeiling === undefined || outputTokens >= outputCeiling) {
+            return { action: "done" };
+        }
+        return { action: "regenerate", maxOutputTokens: Math.min(outputTokens * 2, outputCeiling) };
+    }
+    if (attempt.finish === "stop" || attempt.finish === "other")
+        return { action: "regenerate" };
+    return { action: "done" };
+}
+/** A pause that ends early, rejecting, when `signal` aborts. */
+export function abortableSleep(ms, signal) {
+    return delay(ms, undefined, { signal });
+}
+/**
+ * One model call under the policy: `attempt` makes it with an output limit, `view` reads it for the
+ * policy, and `onRetry` hears of each pause (which retry it is, of how many). What comes back is the
+ * last attempt, the tokens of the attempts set aside before it, and whether the caller is to make room
+ * (`compact`) or the pause was cancelled (`cancelled`).
+ */
+export async function underPolicy(attempt, view, { outputTokens, outputCeiling, compact, compacted = false, unseen }, signal, sleep, onRetry = () => { }) {
+    const tried = { backoffs: 0, regenerated: false, compacted };
+    let limit = outputTokens;
+    let setAside;
+    for (;;) {
+        const last = await attempt(limit);
+        // The attempts before this one; this one's own tokens are the caller's to count.
+        const set = setAside ? { setAside } : {};
+        const decision = recover(view(last), tried, {
+            compact,
+            ...(unseen ? { unseen } : {}),
+            ...(limit !== undefined ? { outputTokens: limit } : {}),
+            ...(outputCeiling !== undefined ? { outputCeiling } : {}),
+        });
+        if (signal.aborted || decision.action === "done" || decision.action === "fatal")
+            return { last, ...set };
+        if (decision.action === "compact")
+            return { last, ...set, compact: true };
+        setAside = { ...(setAside ?? { inputTokens: 0, outputTokens: 0 }) };
+        addUsage(setAside, last.usage);
+        if (decision.action === "regenerate") {
+            tried.regenerated = true;
+            if (decision.maxOutputTokens !== undefined)
+                limit = decision.maxOutputTokens;
+            continue;
+        }
+        tried.backoffs++;
+        onRetry(last, { attempt: tried.backoffs, of: MODEL.retryMs.length });
+        try {
+            await sleep(decision.delayMs, signal);
+        }
+        catch {
+            return { last, ...set, cancelled: true };
+        }
+    }
+}
+/**
+ * A model call whose reply is read whole rather than shown as it streams (a history summary, a
+ * lesson), under the recovery policy; a cut reply is asked for again with up to twice the output.
+ * Every attempt's tokens count in `usage`.
+ */
+export async function complete(client, request, signal, sleep = abortableSleep) {
+    const limit = request.maxOutputTokens;
+    const { last, setAside } = await underPolicy(async (maxOutputTokens) => {
+        const attempt = {
+            text: "",
+            calls: 0,
+            usage: { inputTokens: 0, outputTokens: 0 },
+        };
+        for await (const chunk of client.stream({ ...request, ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}) }, signal)) {
+            if (chunk.type === "text")
+                attempt.text += chunk.text;
+            if (chunk.type === "tool-call")
+                attempt.calls++;
+            if (chunk.type === "finish") {
+                attempt.finish = chunk.reason;
+                addUsage(attempt.usage, chunk.usage);
+            }
+            if (chunk.type === "error")
+                attempt.error = chunk.error;
+        }
+        return attempt;
+    }, (attempt) => attempt, {
+        compact: false,
+        unseen: true,
+        ...(limit !== undefined ? { outputTokens: limit, outputCeiling: limit * 2 } : {}),
+    }, signal, sleep);
+    const usage = { inputTokens: 0, outputTokens: 0 };
+    addUsage(usage, setAside);
+    addUsage(usage, last.usage);
+    return {
+        text: last.text,
+        ...(last.finish ? { finish: last.finish } : {}),
+        usage,
+        ...(last.error ? { error: last.error } : {}),
+    };
+}
+//# sourceMappingURL=recovery.js.map

@@ -1,6 +1,7 @@
 # 依赖与构建产物
 node_modules/
 dist/
+!platform/vendor/tradingagents/locked-14413379/dist/
 dist-ssr/
 .vite/
 *.tsbuildinfo

@@ -12,14 +12,15 @@ test ! -e "$destination"
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 
 # Run only in a clean Linux build checkout with the pinned references available.
-engine=.tmp/m0-tradingagents/locked-14413379
+engine=vendor/tradingagents/locked-14413379
 commit=1441337941cfca71085719daa1997cb3a4335694
 if [[ ! -d ../references/TradingAgents && -f ../references/TradingAgents.bundle ]]; then
     git clone --no-checkout ../references/TradingAgents.bundle ../references/TradingAgents
 fi
-mkdir -p -- .tmp/m0-tradingagents
-mkdir -- "$engine"
-git -C ../references/TradingAgents archive "$commit" | tar -xf - -C "$engine"
+if [[ ! -f "$engine/package.json" ]]; then
+    mkdir -p -- "$engine"
+    git -C ../references/TradingAgents archive "$commit" | tar -xf - -C "$engine"
+fi
 npm --prefix "$engine" ci --ignore-scripts --no-audit --no-fund
 npm --prefix "$engine" run build
 python3.12 experiments/m0/verify_engine_build.py

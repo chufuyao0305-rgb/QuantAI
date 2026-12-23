@@ -1,0 +1,6 @@
+node_modules/
+# dist/ is intentionally tracked in QuantAI vendor package
+coverage/
+*.log
+.env
+dist-bin/

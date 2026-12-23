@@ -5,9 +5,11 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { resolveTradingAgentsDir } from '../../backend/engines/tradingagents_paths.mjs';
+
 const commit = '1441337941cfca71085719daa1997cb3a4335694';
 const experiment = resolve(dirname(fileURLToPath(import.meta.url)), '../../.tmp/m0-tradingagents');
-const upstream = join(experiment, 'locked-14413379');
+const upstream = resolveTradingAgentsDir();
 const version = JSON.parse(await readFile(join(upstream, 'package.json'), 'utf8')).version;
 const question = 'Return the fixed offline contract fixture.';
 const answer = 'Synthetic contract fixture.';
