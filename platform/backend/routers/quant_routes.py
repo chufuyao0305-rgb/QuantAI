@@ -285,6 +285,8 @@ def cancel_lake_research(req: Request, task_id: UUID, body: Cancel):
 
 @router.post('/api/v1/lake-research/{task_id}/ai-diagnose')
 def ai_diagnose_lake_research(req: Request, task_id: UUID, body: dict | None = None):
+    import strategy_ai_draft
+    from pydantic import ValidationError
     try:
         parsed = strategy_ai_draft.DiagnoseRequest.model_validate(body or {})
     except ValidationError:
