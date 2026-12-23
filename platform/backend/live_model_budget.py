@@ -8,6 +8,7 @@ LIMIT = Decimal('20')
 MODEL = 'deepseek-flash'
 PRICE_VERSION = 'deepseek-flash-peak-2026-12-15'
 CONTEXT_TOKENS = 1_048_576
+JOINT_INPUT_TOKENS = 32_768
 LIVE_MODE = 'deepseek_live'
 
 
@@ -20,14 +21,14 @@ def peak_cost(input_tokens, output_tokens):
     return Decimal(input_tokens * 2 + output_tokens * 8) / Decimal(1_000_000)
 
 
-def maximum_cost(output_limit):
-    return peak_cost(CONTEXT_TOKENS, output_limit)
+def maximum_cost(output_limit, input_limit=CONTEXT_TOKENS):
+    return peak_cost(input_limit, output_limit)
 
 
-def check_available(db, output_limit, count=1):
+def check_available(db, output_limit, count=1, input_limit=CONTEXT_TOKENS):
     if type(count) is not int or count < 1:
         raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
-    amount = maximum_cost(output_limit) * count
+    amount = maximum_cost(output_limit, input_limit=input_limit) * count
     spent = db.scalar(text("""
         SELECT COALESCE(sum(amount), 0) FROM live_model_calls
         WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
@@ -37,10 +38,10 @@ def check_available(db, output_limit, count=1):
     return amount
 
 
-def reserve(db, task, output_limit):
+def reserve(db, task, output_limit, input_limit=CONTEXT_TOKENS):
     """Charge the conservative maximum until validated provider usage arrives."""
     db.execute(text("SELECT pg_advisory_xact_lock(19472026, 10)"))
-    amount = check_available(db, output_limit)
+    amount = check_available(db, output_limit, input_limit=input_limit)
     inserted = db.scalar(text("""
         INSERT INTO live_model_calls (task_id, amount, price_version)
         VALUES (:task, :amount, :price)

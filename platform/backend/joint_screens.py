@@ -307,7 +307,7 @@ def frozen(db,space,body):
                 estimated_amount='0',price_version='offline-zero-v1',currency='CNY',external_calls_enabled=False,
                 output_token_upper=sum(c['selected'] for c in candidates)*model.max_output_tokens)
     if body.mode==live_budget.LIVE_MODE:
-        estimate=live_budget.maximum_cost(model.max_output_tokens)*sum(c['selected'] for c in candidates)
+        estimate=live_budget.maximum_cost(model.max_output_tokens,input_limit=live_budget.JOINT_INPUT_TOKENS)*sum(c['selected'] for c in candidates)
         inputs.update(estimated_amount=str(estimate),price_version=live_budget.PRICE_VERSION,
                       external_calls_enabled=True,provider_model=live_budget.MODEL)
     return inputs,digest(inputs)
@@ -318,7 +318,7 @@ def precheck(db,space,user,body):
     selected_count=sum(c['selected'] for c in inputs['candidates'])
     if body.mode==live_budget.LIVE_MODE:
         live_budget.require_enabled()
-        live_budget.check_available(db,inputs['model']['max_output_tokens'],count=max(1,selected_count))
+        live_budget.check_available(db,inputs['model']['max_output_tokens'],count=max(1,selected_count),input_limit=live_budget.JOINT_INPUT_TOKENS)
     policy=budgets.lock(db,space)
     if policy is None: raise budgets.BudgetError('BUDGET_NOT_CONFIGURED')
     usage=budgets.usage(db,space)
@@ -378,7 +378,7 @@ def load(db,parent,verify=True,verify_engine=False):
     if verify:
         current,_=frozen(db,row.workspace_id,Input(**row.inputs['request']))
         if verify_engine and current['engine']!=row.inputs['engine']: raise ValueError('JOINT_ENGINE_VERSION_UNAVAILABLE')
-        if {k:v for k,v in current.items() if k!='engine'}!={k:v for k,v in row.inputs.items() if k!='engine'}:
+        if {k:v for k,v in current.items() if k not in ('engine','estimated_amount')}!={k:v for k,v in row.inputs.items() if k not in ('engine','estimated_amount')}:
             raise ValueError('JOINT_SOURCE_CHANGED')
     return row
 
@@ -397,7 +397,7 @@ def child_input(db,task):
     expected=next((c for c in parent.inputs['candidates'] if c['quant_rank']==child.position and c['selected']),None)
     if expected is None or expected['evidence']!=child.evidence: raise ValueError('JOINT_EVIDENCE_INTEGRITY_FAILED')
     live=parent.inputs['request'].get('mode')==live_budget.LIVE_MODE
-    child_amount=str(live_budget.maximum_cost(parent.inputs['model']['max_output_tokens'])) if live else '0'
+    child_amount=str(live_budget.maximum_cost(parent.inputs['model']['max_output_tokens'],input_limit=live_budget.JOINT_INPUT_TOKENS)) if live else '0'
     child_price=live_budget.PRICE_VERSION if live else 'offline-zero-v1'
     reservation,_=budgets.reserve(db,child.workspace_id,child.owner_id,task,child.sha256,child_amount,child_price)
     db.execute(text('UPDATE joint_children SET reservation_id=:res WHERE task_id=:id'),dict(id=task,res=reservation))
@@ -560,6 +560,14 @@ def aggregate(db,parent):
             lake_research_evidence=frozen_row.inputs['source'].get('lake_research_evidence'),
             universe_size=frozen_row.inputs['source'].get('universe_size',len(result)),
         )
+    usage_rows=[dict(task_id=str(c.task_id),usage=c.payload['engine_result'].get('usage') if c.status=='succeeded' else None,
+                     node_version=c.payload['engine_result'].get('node_version') if c.status=='succeeded' else None) for c in children]
+    live_actual=Decimal('0')
+    if live:
+        for urow in usage_rows:
+            u=urow.get('usage')
+            if isinstance(u,dict) and isinstance(u.get('inputTokens'),int) and isinstance(u.get('outputTokens'),int):
+                live_actual+=live_budget.peak_cost(u['inputTokens'],u['outputTokens'])
     return dict(kind='joint_screen_report',schema_version=1,parent_task_id=str(parent),synthetic=is_synth,mode=mode,external_calls=external_calls,
                 as_of=req_data['as_of'],prediction_id=req_data.get('prediction_id'),**extra_source,
                 input_sha256=frozen_row.sha256,mapping=frozen_row.inputs['mapping'],model=frozen_row.inputs['model'],engine=frozen_row.inputs['engine'],
@@ -568,10 +576,9 @@ def aggregate(db,parent):
                 fusion_summary=fusion_summary,
                 completion='complete' if success==expected else 'partial' if success else 'unassessed',
                 child_results=[dict(task_id=str(c.task_id),status=c.status,result_sha256=c.result_sha256) for c in children],
-                **{('provider_usage' if live else 'fixture_usage'):[dict(task_id=str(c.task_id),usage=c.payload['engine_result'].get('usage') if c.status=='succeeded' else None,
-                                    node_version=c.payload['engine_result'].get('node_version') if c.status=='succeeded' else None) for c in children]},
+                **{('provider_usage' if live else 'fixture_usage'):usage_rows},
                 price_version=frozen_row.inputs['price_version'],estimated_amount=frozen_row.inputs['estimated_amount'],
-                actual_amount=None if live else '0',currency='CNY',
+                actual_amount=str(live_actual) if live else '0',currency='CNY',
                 restrictions=base_restrictions+([] if live else ['OFFLINE_CONTRACT_LABELS_NOT_LIVE_AI'])+
                              ['NOT_INVESTMENT_ADVICE']+(['STRICT_UNAVAILABLE'] if is_synth else []))
 
@@ -581,7 +588,11 @@ def read(db,space,user,parent,verify=True):
     if row is None: raise ValueError('JOINT_RUN_MISSING')
     if row.payload:
         if digest(row.payload)!=row.result_sha256: raise ValueError('JOINT_RESULT_INTEGRITY_FAILED')
-        if verify and aggregate(db,parent)!=row.payload: raise ValueError('JOINT_RESULT_INTEGRITY_FAILED')
+        if verify:
+            recomputed=aggregate(db,parent)
+            if row.payload.get('actual_amount') is None and recomputed.get('actual_amount') is not None:
+                recomputed=dict(recomputed,actual_amount=None)
+            if recomputed!=row.payload: raise ValueError('JOINT_RESULT_INTEGRITY_FAILED')
     frozen_row=load(db,parent,verify=verify)
     children=db.execute(text('SELECT t.id,t.status,t.error_code,c.position FROM joint_children c JOIN tasks t ON t.id=c.task_id WHERE c.parent_id=:id ORDER BY c.position'),dict(id=parent)).all()
     return dict(task_id=str(parent),status=row.status,error_code=row.error_code,result=row.payload,
