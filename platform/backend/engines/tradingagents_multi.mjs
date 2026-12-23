@@ -52,8 +52,26 @@ const [{ createEngine }, { parseEnvelope }, { DEFAULT_LIMITS }, { builtinCatalog
 
 const toolAudit = [];
 
-function sourced(data, notes = []) {
-  return { data, source: 'quantai-local-pit', notes, after: [] };
+// Providers return their raw data: the engine's router wraps it as { data, source, notes, after }.
+// Wrapping it here as well made every capability read `answer.data` as an envelope (no price, no bars).
+function sourced(data) {
+  return data;
+}
+
+// The engine's instrument keys name an A-share by MIC:SYMBOL (XSHG:600009), not by CN:SH:600009
+// or 600009.SH. Used for the question text and the provider's instrument keys.
+const MIC_OF_EXCHANGE = { SH: 'XSHG', SZ: 'XSHE', BJ: 'XBSE' };
+function engineKey(raw) {
+  const s = String(raw || '').trim();
+  const colonParts = s.split(':');
+  if (colonParts.length === 3 && colonParts[0] === 'CN' && MIC_OF_EXCHANGE[colonParts[1]]) {
+    return `${MIC_OF_EXCHANGE[colonParts[1]]}:${colonParts[2]}`;
+  }
+  const dotMatch = /^(\d{6})\.(SH|SZ|BJ)$/i.exec(s);
+  if (dotMatch) {
+    return `${MIC_OF_EXCHANGE[dotMatch[2].toUpperCase()]}:${dotMatch[1]}`;
+  }
+  return s;
 }
 
 function buildLocalPitProvider(ev) {
@@ -61,16 +79,27 @@ function buildLocalPitProvider(ev) {
   const last = bars.at(-1) || {};
   const prev = bars.length >= 2 ? bars.at(-2) : last;
   const symbol = ev.instrument || last.instrument_id || 'CN:SZ:000001';
+  const targetCode = String(symbol).match(/\d{6}/)?.[0] || String(symbol).split(':').pop();
+  // The local PIT data is for one instrument only: any other request is reported as unserved,
+  // never answered with this instrument's figures.
+  const serves = (instr) => {
+    const code = String(instr ?? '').match(/\d{6}/)?.[0];
+    return Boolean(code && code === targetCode);
+  };
+  const notServed = (instr) => `no data for ${instr} in the local PIT source (it holds ${engineKey(symbol)} only)`;
   const qsum = ev.quantitative_summary || {};
   const disclosures = Array.isArray(ev.fundamental_disclosures) ? ev.fundamental_disclosures : [];
   const newsItems = Array.isArray(ev.news) ? ev.news : [];
   const quantCtx = ev.quant_context || {};
 
+  const upperSym = String(symbol).toUpperCase();
   const instMeta = {
-    key: symbol,
+    key: engineKey(symbol),
     name: ev.name || symbol,
     currency: 'CNY',
-    venue: symbol.includes(':SH:') ? 'SSE' : (symbol.includes(':SZ:') ? 'SZSE' : 'CN'),
+    venue: (upperSym.includes(':SH:') || upperSym.endsWith('.SH'))
+      ? 'SSE'
+      : ((upperSym.includes(':SZ:') || upperSym.endsWith('.SZ')) ? 'SZSE' : 'CN'),
     classification: { instrument_type: 'stock' },
   };
 
@@ -92,15 +121,19 @@ function buildLocalPitProvider(ev) {
         open: Number(last.open ?? close),
         high: Number(last.high ?? close),
         low: Number(last.low ?? close),
-        volume: Number(last.volume ?? 0),
+        // A missing volume stays missing (null), never a zero the model would read as a real figure.
+        volume: last.volume == null ? null : Number(last.volume),
       },
     };
   };
 
-  const noop = (capName) => new Proxy({}, {
+  // Capabilities this source holds no data for: empty results. Those keyed by an instrument refuse
+  // any other instrument (no describing this one's record for another).
+  const noop = (capName, byInstrument = true) => new Proxy({}, {
     get(_t, prop) {
       return async (...args) => {
         toolAudit.push({ capability: capName, method: String(prop), argsCount: args.length });
+        if (byInstrument && !serves(args[0])) throw new Error(notServed(args[0]));
         return sourced({ instrument: instMeta, items: [], quant_context: quantCtx, note: `Local PIT ${capName}.${String(prop)}` });
       };
     },
@@ -112,16 +145,24 @@ function buildLocalPitProvider(ev) {
       quotes: {
         async quote(instr) {
           toolAudit.push({ capability: 'quotes', method: 'quote', instrument: instr });
+          if (!serves(instr)) throw new Error(notServed(instr));
           return sourced(makeQuote());
         },
         async many(instrs) {
           toolAudit.push({ capability: 'quotes', method: 'many', count: instrs?.length || 0 });
-          return sourced({ quotes: [{ instrument: symbol, quote: makeQuote(), source: 'quantai-local-pit' }], errors: [] });
+          const quotes = [];
+          const errors = [];
+          for (const instr of instrs || []) {
+            if (serves(instr)) quotes.push({ instrument: engineKey(symbol), quote: makeQuote(), source: 'quantai-local-pit' });
+            else errors.push({ instrument: String(instr), message: notServed(instr) });
+          }
+          return sourced({ quotes, errors });
         },
       },
       priceHistory: {
         async daily(instr) {
           toolAudit.push({ capability: 'priceHistory', method: 'daily', instrument: instr, rows: bars.length });
+          if (!serves(instr)) throw new Error(notServed(instr));
           return sourced({
             instrument: instMeta,
             price_basis: 'pit_verified',
@@ -131,7 +172,7 @@ function buildLocalPitProvider(ev) {
               high: Number(b.high ?? b.close),
               low: Number(b.low ?? b.close),
               close: Number(b.close),
-              volume: Number(b.volume ?? 0),
+              volume: b.volume == null ? null : Number(b.volume),
               revision: 'final',
             })),
             coverage: {
@@ -147,6 +188,7 @@ function buildLocalPitProvider(ev) {
       statements: {
         async get(instr) {
           toolAudit.push({ capability: 'statements', method: 'get', instrument: instr, rows: disclosures.length });
+          if (!serves(instr)) throw new Error(notServed(instr));
           return sourced({
             instrument: instMeta,
             statements: disclosures.map(d => ({
@@ -181,6 +223,7 @@ function buildLocalPitProvider(ev) {
       technicals: {
         async compute(instr) {
           toolAudit.push({ capability: 'technicals', method: 'compute', instrument: instr });
+          if (!serves(instr)) throw new Error(notServed(instr));
           return sourced({
             instrument: instMeta,
             as_of: ev.as_of,
@@ -193,11 +236,27 @@ function buildLocalPitProvider(ev) {
       filings: noop('filings'),
       ownership: noop('ownership'),
       corporateActions: noop('corporateActions'),
-      syntheses: noop('syntheses'),
-      crossSections: noop('crossSections'),
-      macroSeries: noop('macroSeries'),
-      markets: noop('markets'),
-      instruments: noop('instruments'),
+      syntheses: noop('syntheses', false),
+      crossSections: noop('crossSections', false),
+      macroSeries: noop('macroSeries', false),
+      markets: noop('markets', false),
+      instruments: {
+        // find_instrument: returns a match only when the query names this instrument (by code or name);
+        // a query for anything else (gold, EURUSD, ...) matches nothing, as the source holds no such listing.
+        async search(query, kind) {
+          toolAudit.push({ capability: 'instruments', method: 'search', query: String(query || ''), kind: kind || null });
+          const q = String(query || '').trim().toUpperCase();
+          const haystack = [engineKey(symbol), String(symbol), targetCode, String(ev.name || '')].join(' ').toUpperCase();
+          const named = q.length > 0 && haystack.includes(q) && (!kind || kind === 'security');
+          return sourced(named ? [{
+            key: engineKey(symbol),
+            name: ev.name || symbol,
+            type: 'equity',
+            listing_state: 'listed',
+            serves: ['quotes', 'priceHistory', 'technicals', 'statements'],
+          }] : []);
+        },
+      },
     },
   };
 }
@@ -316,18 +375,40 @@ function offlineMultiTransport() {
   };
 }
 
+function flattenToolHistory(messages) {
+  return messages.map(m => {
+    if (m.role === 'tool') {
+      return { role: 'user', content: `[tool result]\n${m.content ?? ''}` };
+    }
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const requested = m.tool_calls.map(c => `${c.function?.name}(${c.function?.arguments ?? ''})`).join('\n');
+      return { role: 'assistant', content: [m.content, `[requested tool calls]\n${requested}`].filter(Boolean).join('\n') };
+    }
+    return { role: m.role, content: m.content };
+  });
+}
+
 function deepseekMultiTransport() {
   const calls = { count: 0 };
   return {
     calls,
     async fetch(input, init) {
       assert.equal(String(input), endpoint + '/chat/completions');
-      assert.ok(calls.count < maxCalls + 2, 'Multi-agent live request limit reached');
+      // Allow enough headroom for parallel specialist sub-agents to finish cleanly once finalCall closes tool use.
+      assert.ok(calls.count < maxCalls * 2 + 4, 'Multi-agent live request limit reached');
       assert.ok(process.env.DEEPSEEK_API_KEY, 'DEEPSEEK_API_KEY missing');
       const request = JSON.parse(init.body);
       calls.count++;
-      // On the final allowed call, omit tools so the model synthesizes a final answer cleanly.
-      const allowTools = calls.count < maxCalls && request.tools?.length;
+      // DeepSeek-chat emits DSML tool-call markup as plain text whenever the request history contains
+      // structured tool_calls/tool messages but the call does not offer tools (and it ignores
+      // tool_choice:'none'). The final call therefore carries no tools and no structured tool history:
+      // prior tool exchanges are flattened to plain text, and the model is told to answer in prose.
+      const finalCall = calls.count >= maxCalls;
+      const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
+      const messages = finalCall ? [
+        ...flattenToolHistory(request.messages),
+        { role: 'user', content: 'Tool use is now closed. Using only the tool results above, write the final answer in plain prose. Do not request or write any tool call.' },
+      ] : request.messages;
       return nativeFetch(input, {
         method: 'POST',
         redirect: 'error',
@@ -335,8 +416,8 @@ function deepseekMultiTransport() {
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.DEEPSEEK_API_KEY },
         body: JSON.stringify({
           model: 'deepseek-chat',
-          messages: request.messages,
-          ...(allowTools ? { tools: request.tools } : {}),
+          messages,
+          ...(hasTools && !finalCall ? { tools: request.tools, tool_choice: 'auto' } : {}),
           stream: true,
           stream_options: { include_usage: true },
           max_tokens: outputLimit,
@@ -374,8 +455,9 @@ const engine = createEngine({
 });
 
 const question =
-  `Conduct a multi-agent investment research analysis for ${evidence.instrument || 'the target security'} ` +
-  `as of ${evidence.as_of || 'latest available date'}. Use the local PIT data tools (quote, price_history, statements, technicals, news) ` +
+  `Conduct a multi-agent investment research analysis for ${engineKey(evidence.instrument) || 'the target security'} ` +
+  `as of ${evidence.as_of || 'latest available date'}. Use the local PIT data tools (quote, price_history, statements, technicals, news). ` +
+  `Pass this instrument to the price tools exactly as written (${engineKey(evidence.instrument) || 'the key above'}); if unsure of a key, call find_instrument first. ` +
   `and delegate to specialist agents (quant, equity, risk) where helpful. Cite exact YYYY-MM-DD dates from tool outputs. ` +
   `Distinguish observations, interpretations, risks, and uncertainties. Do not invent numbers or recommend trades.`;
 

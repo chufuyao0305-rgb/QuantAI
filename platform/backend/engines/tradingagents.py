@@ -1,9 +1,12 @@
 """Bounded subprocess adapter for the pinned M0 engine; with isolated model transport."""
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import time
+
+_log = logging.getLogger(__name__)
 import tempfile
 
 COMMIT = '1441337941cfca71085719daa1997cb3a4335694'
@@ -115,6 +118,9 @@ def run_multi_agent(
                 if not check_live():
                     raise ValueError('ANALYSIS_STOPPED')
         if process.returncode or len(output) > 262144 or not check_live():
+            stderr_tail = (err or b'').decode('utf-8', errors='replace').strip()[-300:]
+            _log.warning('multi-agent engine failed rc=%s out_bytes=%s stderr=%s',
+                         process.returncode, len(output or b''), stderr_tail)
             raise ValueError('ENGINE_CONTRACT_FAILED')
         result = json.loads(output)
         if (result.get('commit') != COMMIT
@@ -126,6 +132,9 @@ def run_multi_agent(
             raise ValueError('ENGINE_CONTRACT_FAILED')
         if not live and result.get('external_calls') != 0:
             raise ValueError('ENGINE_CONTRACT_FAILED')
+        # Raw tool-call markup in the answer means the model's tool calls were never executed.
+        if 'DSML' in str(result.get('answer') or ''):
+            raise ValueError('MULTI_AGENT_TOOL_MARKUP_LEAK')
         return result
     finally:
         if process.poll() is None:

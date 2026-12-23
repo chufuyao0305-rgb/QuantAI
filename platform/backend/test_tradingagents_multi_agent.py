@@ -48,3 +48,24 @@ def test_tradingagents_multi_agent_tools_and_delegation():
     # Verify hallucination guard accepts verified multi-agent report
     guard = ai_hallucination_guard.verify_market_report(res["answer"], evidence["bars"], symbol=evidence["instrument"])
     assert guard["passed"] is True
+
+
+def test_tradingagents_multi_agent_accepts_dot_suffix_symbol():
+    """Online research_evidence passes dot-suffix symbols like 600009.SH; provider must serve them."""
+    evidence = {
+        "kind": "single_stock",
+        "instrument": "600009.SH",
+        "name": "上海机场",
+        "as_of": "2026-12-17",
+        "bars": [
+            {"instrument_id": "600009.SH", "date": "2026-12-16", "open": 25.0, "high": 25.2, "low": 24.9, "close": 25.01, "volume": None},
+            {"instrument_id": "600009.SH", "date": "2026-12-17", "open": 24.97, "high": 24.98, "low": 24.7, "close": 24.77, "volume": None},
+        ],
+    }
+    res = tradingagents.run_multi_agent(lambda: True, evidence, live=False, max_calls=6)
+    assert res["external_calls"] == 0
+    assert "2026-12-17" in res["answer"]
+    assert "24.77" in res["answer"]
+    guard = ai_hallucination_guard.verify_market_report(res["answer"], evidence["bars"], symbol=evidence["instrument"])
+    assert guard["passed"] is True
+    assert 24.77 in guard["checked_prices"]
