@@ -57,6 +57,10 @@ export type JointCandidate = {
   quant_score: number
   quant_stance?: 'bullish' | 'bearish' | 'neutral'
   ai_stance?: 'bullish' | 'bearish' | 'neutral'
+  ai_score?: number
+  confidence?: 'low' | 'medium' | 'high'
+  key_risks?: string[]
+  score_source?: 'ai_score' | 'session_label_mapping'
   divergence?: 'aligned' | 'divergent' | 'partial'
   selected: boolean
   ai_status: string

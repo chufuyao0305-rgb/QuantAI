@@ -370,75 +370,8 @@ def equal_weight_benchmark(dataset, rows):
 
 def reconcile_ledger(orders, equity, rows, initial_cash):
     """Independent cash and mark-to-market replay from fills and adjusted closes."""
-    closes = {}
-    for row in rows:
-        closes.setdefault(row["instrument_id"], {})[row["date"]] = float(row["close"])
-    by_day = {}
-    for order in orders:
-        by_day.setdefault(order["date"], []).append(order)
-    cash = float(initial_cash)
-    lots = {}
-    last_close = {}
-    lot_violations = 0
-    t1_violations = 0
-    max_rel = 0.0
-    cash_mismatch = 0
-    for point in equity:
-        day = point["date"]
-        for order in by_day.get(day, []):
-            shares = int(order["shares"])
-            if shares <= 0 or shares % 100 != 0:
-                lot_violations += 1
-            sym = order["instrument_id"]
-            held = lots.setdefault(sym, [])
-            if order["side"] == "buy":
-                cash -= order["price"] * shares + order["fee"]
-                held.append((shares, day))
-            else:
-                sellable = sum(q for q, bought in held if bought < day)
-                if shares > sellable:
-                    t1_violations += 1
-                cash += order["price"] * shares - order["fee"]
-                remain = shares
-                nxt = []
-                for q, bought in held:
-                    if remain > 0 and bought < day:
-                        take = min(remain, q)
-                        remain -= take
-                        if q > take:
-                            nxt.append((q - take, bought))
-                    else:
-                        nxt.append((q, bought))
-                lots[sym] = nxt
-        for sym, series in closes.items():
-            if day in series:
-                last_close[sym] = series[day]
-        market = 0.0
-        for sym, held in lots.items():
-            qty = sum(q for q, _ in held)
-            if qty and sym in last_close:
-                market += qty * last_close[sym]
-        replay_equity = cash + market
-        reported = float(point["equity"])
-        if reported:
-            max_rel = max(max_rel, abs(replay_equity - reported) / abs(reported))
-        if abs(cash - float(point["cash"])) > 0.02:
-            cash_mismatch += 1
-    checks = dict(
-        fills=len(orders),
-        lot_violations=lot_violations,
-        t1_violations=t1_violations,
-        cash_mismatch_days=cash_mismatch,
-        equity_max_rel_diff=float(max_rel),
-        equity_reconciled=bool(max_rel < 1e-6),
-        cash_reconciled=cash_mismatch == 0,
-        lots_ok=lot_violations == 0,
-        t1_ok=t1_violations == 0,
-    )
-    checks["passed"] = bool(
-        checks["equity_reconciled"] and checks["cash_reconciled"] and checks["lots_ok"] and checks["t1_ok"]
-    )
-    return checks
+    import backtest_engine_unified
+    return backtest_engine_unified.reconcile_ledger(orders, equity, rows, initial_cash)
 
 
 def _st_lookup(dataset):
@@ -598,7 +531,9 @@ def valuation_as_of(dataset, as_of, field="pe_ttm"):
 
 
 def _execute_momentum_cn(strategy, rows, st_flags, dataset=None):
-    """A-share compliant momentum execution (100-share lots, T+1, price limits, stamp duty, slippage)."""
+    """A-share compliant momentum execution via unified `CNBacktestKernel`."""
+    import backtest_engine_unified
+
     window = strategy["params"].get("window", 1)
     by_instrument = {}
     for row in rows:
@@ -609,15 +544,8 @@ def _execute_momentum_cn(strategy, rows, st_flags, dataset=None):
     by_day = {symbol: {r["date"]: (idx, r) for idx, r in enumerate(by_instrument[symbol])} for symbol in ordered_symbols}
     days = sorted({r["date"] for r in rows})
 
-    orders = []
-    blocked = []
-    equity = []
-    cash = INITIAL_CASH
-    # Track holdings as list of (shares, bought_date) lots to enforce T+1 strictly.
-    lots = {symbol: [] for symbol in ordered_symbols}
+    kernel = backtest_engine_unified.CNBacktestKernel(ordered_symbols, INITIAL_CASH, st_flags)
     pending_sell = {symbol: 0 for symbol in ordered_symbols}
-    last_close = {}
-    last_raw_close = {}
 
     for day in days:
         # 1. Process scheduled next-session sells (respecting T+1 & limit-down).
@@ -626,38 +554,11 @@ def _execute_momentum_cn(strategy, rows, st_flags, dataset=None):
             if entry is None or pending_sell[symbol] <= 0:
                 continue
             _, row = entry
-            sellable = sum(qty for qty, bought_day in lots[symbol] if bought_day < day)
-            want_sell = min(pending_sell[symbol], sellable)
-            if want_sell <= 0:
-                continue
-            limit = cn.price_limit_ratio(symbol, day, is_st=st_flags.get((symbol, day), False))
-            reason = cn.limit_block_reason("sell", row["raw_open"], last_raw_close.get(symbol), limit)
-            if reason:
-                blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=want_sell, reason=reason))
-                continue  # keep pending_sell queued for next tradable session
-            exec_price, commission, tax, total_fee = cn.fill_and_costs(
-                "sell", row["open"], want_sell, day, low=row["low"], high=row["high"],
-            )
-            cash += exec_price * want_sell - total_fee
-            remaining = want_sell
-            new_lots = []
-            for qty, bought_day in lots[symbol]:
-                if remaining > 0 and bought_day < day:
-                    take = min(qty, remaining)
-                    remaining -= take
-                    if qty > take:
-                        new_lots.append((qty - take, bought_day))
-                else:
-                    new_lots.append((qty, bought_day))
-            lots[symbol] = new_lots
-            pending_sell[symbol] -= want_sell
-            orders.append(dict(
-                side="sell", instrument_id=symbol, date=day, price=exec_price,
-                shares=want_sell, commission=commission, tax=tax, fee=total_fee,
-                signal_available_at=None, executed_at=day + "T09:30:00+08:00",
-            ))
+            sold = kernel.try_sell(symbol, pending_sell[symbol], row, day)
+            pending_sell[symbol] -= sold
 
         # 2. Evaluate prior-close momentum signals and buy at open (respecting limit-up & 100-share lots).
+        eligible_today = members_on(dataset or {}, day)
         for symbol in ordered_symbols:
             series = by_instrument[symbol]
             entry = by_day[symbol].get(day)
@@ -666,50 +567,23 @@ def _execute_momentum_cn(strategy, rows, st_flags, dataset=None):
             index, buy_row = entry
             if index <= window:
                 continue
-            eligible_today = members_on(dataset or {}, day)
             if eligible_today is not None and symbol not in eligible_today:
                 continue
             signal_day = series[index - 1]
             momentum = signal_day["close"] / series[index - 1 - window]["close"] - 1.0
             if momentum <= 0:
                 continue
-            limit = cn.price_limit_ratio(symbol, day, is_st=st_flags.get((symbol, day), False))
-            reason = cn.limit_block_reason("buy", buy_row["raw_open"], last_raw_close.get(symbol), limit)
-            if reason:
-                blocked.append(dict(side="buy", instrument_id=symbol, date=day, shares=0, reason=reason))
-                continue
-            shares = cn.max_affordable_lots(cash * 0.95, buy_row["open"], day, high=buy_row["high"])
-            if shares <= 0:
-                continue
-            exec_price, commission, tax, total_fee = cn.fill_and_costs(
-                "buy", buy_row["open"], shares, day, low=buy_row["low"], high=buy_row["high"],
+            bought = kernel.try_buy(
+                symbol, buy_row, day,
+                budget_cap=kernel.cash * 0.95,
+                signal_at=signal_day["date"] + "T15:00:00+08:00",
             )
-            if exec_price * shares + total_fee > cash + 1e-9:
-                continue
-            cash -= exec_price * shares + total_fee
-            lots[symbol].append((shares, day))
-            pending_sell[symbol] += shares  # eligible from next session onward (T+1)
-            orders.append(dict(
-                side="buy", instrument_id=symbol, date=day, price=exec_price,
-                shares=shares, commission=commission, tax=tax, fee=total_fee,
-                signal_available_at=signal_day["date"] + "T15:00:00+08:00",
-                executed_at=day + "T09:30:00+08:00",
-            ))
+            pending_sell[symbol] += bought  # eligible from next session onward (T+1)
 
         # 3. Mark-to-last-close valuation (suspended holdings keep last valid close).
-        for symbol in ordered_symbols:
-            entry = by_day[symbol].get(day)
-            if entry is not None:
-                last_close[symbol] = entry[1]["close"]
-                last_raw_close[symbol] = entry[1]["raw_close"]
-        market_value = sum(
-            sum(qty for qty, _ in lots[symbol]) * last_close[symbol]
-            for symbol in ordered_symbols if lots[symbol] and symbol in last_close
-        )
-        equity.append(dict(date=day, cash=round(cash, 4),
-                           market_value=round(market_value, 4),
-                           equity=round(cash + market_value, 4)))
-    return orders, equity, cash, blocked
+        today_bars = {symbol: by_day[symbol][day][1] for symbol in ordered_symbols if day in by_day[symbol]}
+        kernel.mark_to_market(today_bars, day)
+    return kernel.orders, kernel.equity, kernel.cash, kernel.blocked
 
 
 def run_momentum(strategy, dataset, *, return_details=False):
@@ -733,6 +607,8 @@ def run_valuation(strategy, dataset, *, return_details=False):
     if not 1 <= top_n <= 20 or not 1 <= hold_days <= 20:
         raise ValueError("PIT_VALUATION_PARAMS_INVALID")
 
+    import backtest_engine_unified
+
     rows, price_basis = prepare_bars(dataset)
     st_flags = _st_lookup(dataset)
     by_instrument = {}
@@ -744,33 +620,8 @@ def run_valuation(strategy, dataset, *, return_details=False):
     by_day = {symbol: {r["date"]: r for r in by_instrument[symbol]} for symbol in ordered_symbols}
     days = sorted({r["date"] for r in rows})
 
-    orders = []
-    blocked = []
-    equity = []
-    cash = INITIAL_CASH
-    lots = {symbol: [] for symbol in ordered_symbols}
-    last_close = {}
-    last_raw_close = {}
+    kernel = backtest_engine_unified.CNBacktestKernel(ordered_symbols, INITIAL_CASH, st_flags)
     since_rebalance = hold_days  # force first eligible session to rebalance
-
-    def _held(sym):
-        return sum(qty for qty, _ in lots[sym])
-
-    def _sellable(sym, today):
-        return sum(qty for qty, bought_day in lots[sym] if bought_day < today)
-
-    def _remove_lots(sym, count, today):
-        remaining = count
-        kept = []
-        for qty, bought_day in lots[sym]:
-            if remaining > 0 and bought_day < today:
-                take = min(qty, remaining)
-                remaining -= take
-                if qty > take:
-                    kept.append((qty - take, bought_day))
-            else:
-                kept.append((qty, bought_day))
-        lots[sym] = kept
 
     for index, day in enumerate(days):
         today_bars = {symbol: by_day[symbol][day] for symbol in ordered_symbols if day in by_day[symbol]}
@@ -786,112 +637,18 @@ def run_valuation(strategy, dataset, *, return_details=False):
                 key=lambda item: (item[1], item[0]),
             )
             selected = [inst for inst, _ in ranked[:top_n]]
-            selected_set = set(selected)
-            signal_at = signal_day + "T15:00:00+08:00"
-            executed_at = day + "T09:30:00+08:00"
-
-            # 1. Sell names leaving selection (respecting T+1 & limit-down).
-            for symbol in ordered_symbols:
-                held = _held(symbol)
-                if held <= 0 or symbol not in today_bars or symbol in selected_set:
-                    continue
-                can_sell = _sellable(symbol, day)
-                if can_sell <= 0:
-                    blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=held, reason="T_PLUS_1_BLOCKED"))
-                    continue
-                bar = today_bars[symbol]
-                limit = cn.price_limit_ratio(symbol, day, is_st=st_flags.get((symbol, day), False))
-                reason = cn.limit_block_reason("sell", bar["raw_open"], last_raw_close.get(symbol), limit)
-                if reason:
-                    blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=can_sell, reason=reason))
-                    continue
-                exec_price, commission, tax, total_fee = cn.fill_and_costs(
-                    "sell", bar["open"], can_sell, day, low=bar["low"], high=bar["high"],
-                )
-                cash += exec_price * can_sell - total_fee
-                _remove_lots(symbol, can_sell, day)
-                orders.append(dict(
-                    side="sell", instrument_id=symbol, date=day, price=exec_price,
-                    shares=can_sell, commission=commission, tax=tax, fee=total_fee,
-                    signal_available_at=signal_at, executed_at=executed_at,
-                ))
-
-            # 2. Compute equal-weight target lots for selected names, trim overweight, then top up underweight.
-            if selected:
-                tradable_value = cash + sum(_held(symbol) * today_bars[symbol]["open"] for symbol in selected)
-                target_budget = tradable_value * 0.95 / len(selected)
-                target_shares = {
-                    symbol: cn.lot_shares(target_budget, today_bars[symbol]["open"])
-                    for symbol in selected
-                }
-                for symbol in selected:
-                    excess = _held(symbol) - target_shares[symbol]
-                    excess = (excess // cn.DEFAULT_TRADE_UNIT) * cn.DEFAULT_TRADE_UNIT
-                    if excess <= 0:
-                        continue
-                    can_sell = min(excess, _sellable(symbol, day))
-                    if can_sell <= 0:
-                        blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=excess, reason="T_PLUS_1_BLOCKED"))
-                        continue
-                    bar = today_bars[symbol]
-                    limit = cn.price_limit_ratio(symbol, day, is_st=st_flags.get((symbol, day), False))
-                    reason = cn.limit_block_reason("sell", bar["raw_open"], last_raw_close.get(symbol), limit)
-                    if reason:
-                        blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=can_sell, reason=reason))
-                        continue
-                    exec_price, commission, tax, total_fee = cn.fill_and_costs(
-                        "sell", bar["open"], can_sell, day, low=bar["low"], high=bar["high"],
-                    )
-                    cash += exec_price * can_sell - total_fee
-                    _remove_lots(symbol, can_sell, day)
-                    orders.append(dict(
-                        side="sell", instrument_id=symbol, date=day, price=exec_price,
-                        shares=can_sell, commission=commission, tax=tax, fee=total_fee,
-                        signal_available_at=signal_at, executed_at=executed_at,
-                    ))
-
-                for symbol in selected:
-                    deficit = target_shares[symbol] - _held(symbol)
-                    deficit = (deficit // cn.DEFAULT_TRADE_UNIT) * cn.DEFAULT_TRADE_UNIT
-                    if deficit <= 0:
-                        continue
-                    bar = today_bars[symbol]
-                    limit = cn.price_limit_ratio(symbol, day, is_st=st_flags.get((symbol, day), False))
-                    reason = cn.limit_block_reason("buy", bar["raw_open"], last_raw_close.get(symbol), limit)
-                    if reason:
-                        blocked.append(dict(side="buy", instrument_id=symbol, date=day, shares=deficit, reason=reason))
-                        continue
-                    affordable = cn.max_affordable_lots(cash, bar["open"], day, high=bar["high"])
-                    shares = min(deficit, affordable)
-                    if shares <= 0:
-                        continue
-                    exec_price, commission, tax, total_fee = cn.fill_and_costs(
-                        "buy", bar["open"], shares, day, low=bar["low"], high=bar["high"],
-                    )
-                    if exec_price * shares + total_fee > cash + 1e-9:
-                        continue
-                    cash -= exec_price * shares + total_fee
-                    lots[symbol].append((shares, day))
-                    orders.append(dict(
-                        side="buy", instrument_id=symbol, date=day, price=exec_price,
-                        shares=shares, commission=commission, tax=tax, fee=total_fee,
-                        signal_available_at=signal_at, executed_at=executed_at,
-                    ))
+            kernel.rebalance_equal_weight(
+                selected, today_bars, day,
+                default_signal_at=signal_day + "T15:00:00+08:00",
+                invest_ratio=0.95,
+                record_t1_block=True,
+            )
             since_rebalance = 0
 
-        for symbol, bar in today_bars.items():
-            last_close[symbol] = bar["close"]
-            last_raw_close[symbol] = bar["raw_close"]
-        market_value = sum(
-            _held(symbol) * last_close[symbol]
-            for symbol in ordered_symbols if _held(symbol) > 0 and symbol in last_close
-        )
-        equity.append(dict(date=day, cash=round(cash, 4),
-                           market_value=round(market_value, 4),
-                           equity=round(cash + market_value, 4)))
+        kernel.mark_to_market(today_bars, day)
     if return_details:
-        return orders, equity, cash, blocked, price_basis
-    return orders, equity, cash
+        return kernel.orders, kernel.equity, kernel.cash, kernel.blocked, price_basis
+    return kernel.orders, kernel.equity, kernel.cash
 
 
 def result(db, task):

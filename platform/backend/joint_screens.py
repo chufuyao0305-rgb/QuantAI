@@ -23,7 +23,8 @@ TZ=timezone(timedelta(hours=8))
 
 
 def engine_manifest():
-    root=Path(__file__).resolve().parents[1]/'.tmp/m0-tradingagents/locked-14413379'
+    from engines.tradingagents_paths import resolve_engine_dir
+    root=resolve_engine_dir()
     script=Path(__file__).with_name('engines')/'tradingagents_offline.mjs'
     files={p.relative_to(root/'dist').as_posix():sha256(p.read_bytes()).hexdigest() for p in sorted((root/'dist').rglob('*.js'))}
     if not files: raise ValueError('JOINT_ENGINE_UNAVAILABLE')
@@ -53,7 +54,7 @@ class Input(BaseModel,extra='forbid'):
     mapping_version_id:UUID
     model_config_version_id:UUID
     as_of:date
-    candidate_limit:int=Field(default=3,ge=1,le=5,strict=True)
+    candidate_limit:int=Field(default=3,ge=1,le=20,strict=True)
     language:Literal['zh','en']='zh'
     mode:Literal['offline_contract','deepseek_live']='offline_contract'
 
@@ -431,12 +432,22 @@ def validate_output(evidence,result,live=False):
     optional_keys=set()
     if live:
         expected_keys.add('assessment')
-        optional_keys.add('ai_stance')
+        optional_keys.update({'ai_stance','ai_score','confidence','key_risks'})
         assessment=output.get('assessment') if isinstance(output,dict) else None
         if not isinstance(assessment,str) or not 1<=len(assessment.strip())<=1500:
             raise ValueError('JOINT_LABEL_INVALID')
         if isinstance(output,dict) and 'ai_stance' in output and output['ai_stance'] not in ('bullish','bearish','neutral'):
             raise ValueError('JOINT_LABEL_INVALID')
+        if isinstance(output,dict) and 'ai_score' in output:
+            raw_ai=output['ai_score']
+            if isinstance(raw_ai,bool) or not isinstance(raw_ai,(int,float)) or not math.isfinite(raw_ai) or not 0<=float(raw_ai)<=100:
+                raise ValueError('JOINT_LABEL_INVALID')
+        if isinstance(output,dict) and 'confidence' in output and output['confidence'] not in ('low','medium','high'):
+            raise ValueError('JOINT_LABEL_INVALID')
+        if isinstance(output,dict) and 'key_risks' in output:
+            kr=output['key_risks']
+            if not isinstance(kr,list) or len(kr)>5 or any(not isinstance(x,str) or not 1<=len(x.strip())<=200 for x in kr):
+                raise ValueError('JOINT_LABEL_INVALID')
     last=evidence['bars'][-1]
     label='up_session' if last['close']>last['open'] else 'down_session' if last['close']<last['open'] else 'flat_session'
     citation=dict(snapshot_version=evidence['snapshot_version'],instrument=evidence['instrument'],date=evidence['as_of'],fields=['open','close'],evidence_sha256=digest(evidence))
@@ -505,7 +516,14 @@ def aggregate(db,parent):
                 if valid!=child.payload: raise ValueError('JOINT_CHILD_INTEGRITY_FAILED')
                 label=valid['evaluation']['label']
                 weight=Decimal(map_config['quant_weight'])
-                score=weight*Decimal(str(candidate['quant_score']))+(1-weight)*Decimal(map_config[label])
+                raw_ai_score=valid['evaluation'].get('ai_score') if live else None
+                if raw_ai_score is not None:
+                    ai_component=Decimal(str(raw_ai_score))
+                    score_source='ai_score'
+                else:
+                    ai_component=Decimal(map_config[label])
+                    score_source='session_label_mapping'
+                score=weight*Decimal(str(candidate['quant_score']))+(1-weight)*ai_component
                 q_stance=candidate.get('quant_stance') or ('bullish' if candidate['quant_score']>=60.0 else 'bearish' if candidate['quant_score']<=40.0 else 'neutral')
                 a_stance=(valid['evaluation'].get('ai_stance') if live else None) or {'up_session':'bullish','down_session':'bearish','flat_session':'neutral'}[label]
                 if (q_stance=='bullish' and a_stance=='bearish') or (q_stance=='bearish' and a_stance=='bullish'):
@@ -515,9 +533,16 @@ def aggregate(db,parent):
                 else:
                     divergence='partial'
                 item.update(ai_status='evaluated',reason=None,label=label,quant_stance=q_stance,ai_stance=a_stance,divergence=divergence,
+                            score_source=score_source,
                             joint_score=float(score.quantize(Decimal('0.000001'),rounding=ROUND_HALF_UP)),citations=valid['evaluation']['citations'])
                 if live:
                     item['assessment']=valid['evaluation']['assessment']
+                    if raw_ai_score is not None:
+                        item['ai_score']=round(float(raw_ai_score),2)
+                    if 'confidence' in valid['evaluation']:
+                        item['confidence']=valid['evaluation']['confidence']
+                    if 'key_risks' in valid['evaluation']:
+                        item['key_risks']=valid['evaluation']['key_risks']
             else: item.update(ai_status='unassessed',reason=child.error_code or ('CANCELLED' if child.status=='cancelled' else 'JOINT_CHILD_FAILED'))
         result.append(item)
     ordered=sorted([c for c in result if c['ai_status']=='evaluated'],key=lambda c:(-c['joint_score'],c['quant_rank'],c['instrument']))

@@ -1,5 +1,6 @@
 """Budget rows serialize admission and settlement. Amounts use decimal CNY."""
-from decimal import Decimal
+from decimal import Decimal, ROUND_UP
+import os
 from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import text
@@ -7,6 +8,34 @@ from sqlalchemy import text
 
 class BudgetError(ValueError):
     pass
+
+
+def _live_calls_enabled() -> bool:
+    return (
+        os.environ.get('QUANTAI_TRADINGAGENTS_LIVE_ENABLED') == '1'
+        and bool(os.environ.get('DEEPSEEK_API_KEY'))
+    )
+
+
+def global_live_summary(db) -> dict:
+    """Platform-wide monthly DeepSeek safety cap summary (`live_model_calls`)."""
+    import live_model_budget as live_budget
+    try:
+        spent = db.scalar(text("""
+            SELECT COALESCE(sum(amount), 0) FROM live_model_calls
+            WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
+        """))
+    except Exception:
+        spent = Decimal('0')
+    spent_dec = Decimal(str(spent or 0))
+    remaining = max(Decimal('0'), live_budget.LIMIT - spent_dec)
+    return dict(
+        currency='CNY',
+        limit=str(live_budget.LIMIT),
+        spent=str(spent_dec),
+        remaining=str(remaining),
+        price_version=live_budget.PRICE_VERSION,
+    )
 
 
 class Policy(BaseModel, extra='forbid'):
@@ -33,7 +62,9 @@ def read(db, space):
     row=db.execute(text('SELECT * FROM research_budgets WHERE workspace_id=:space'),dict(space=space)).first()
     return dict(configured=row is not None,currency='CNY',period='calendar_month_utc',
       monthly_limit=str(row.monthly_limit) if row else '0',concurrency=row.concurrency if row else 1,
-      version=row.version if row else 0,usage=usage(db,space),external_calls_enabled=False)
+      version=row.version if row else 0,usage=usage(db,space),
+      external_calls_enabled=_live_calls_enabled(),
+      global_live_cap=global_live_summary(db))
 
 
 def configure(db,space,body):
@@ -88,3 +119,39 @@ def finish(db,space,reservation,actual=None):
             raise BudgetError('BUDGET_TERMINAL')
         return
     db.execute(text('UPDATE budget_reservations SET status=:status,actual=:actual WHERE id=:id'),dict(id=reservation,status=status,actual=actual))
+
+
+def reserve_live_call(db, space, owner, call_id, output_limit, fingerprint: str):
+    """Unified live-model reservation across workspace budget + global safety cap.
+
+    When the workspace has a configured `research_budgets` policy, the conservative peak
+    cost is reserved in `budget_reservations` (enforcing workspace monthly limit and
+    concurrency) before reserving the global `live_model_calls` safety cap in the same
+    transaction.
+    """
+    import live_model_budget as live_budget
+    reservation_id = None
+    policy = lock(db, space)
+    if policy is not None:
+        peak = live_budget.maximum_cost(output_limit).quantize(Decimal('0.000001'), rounding=ROUND_UP)
+        reservation_id, _ = reserve(db, space, owner, call_id, fingerprint, peak, live_budget.PRICE_VERSION)
+    live_budget.reserve(db, call_id, output_limit)
+    return reservation_id
+
+
+def settle_live_call(db, space, reservation_id, call_id, usage_dict, output_limit):
+    """Settle both the global safety cap and the workspace reservation with actual token cost."""
+    import live_model_budget as live_budget
+    amount = live_budget.settle(db, call_id, usage_dict, output_limit)
+    if reservation_id is not None:
+        actual = Decimal(amount).quantize(Decimal('0.000001'), rounding=ROUND_UP)
+        finish(db, space, reservation_id, actual=actual)
+    return amount
+
+
+def release_live_call(db, space, reservation_id, call_id):
+    """Release both the global safety cap and the workspace reservation on failure."""
+    import live_model_budget as live_budget
+    live_budget.release(db, call_id)
+    if reservation_id is not None:
+        finish(db, space, reservation_id, actual=None)

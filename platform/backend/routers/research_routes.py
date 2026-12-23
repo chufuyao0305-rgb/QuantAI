@@ -28,25 +28,34 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
         return evidence
     data, space, user = evidence
     call_id = uuid4()
+    reservation_id = None
     try:
         deepseek_evidence.require_enabled()
-        # Commit the reservation before sending data or incurring any charge.
+        # Commit unified workspace + global safety-cap reservation before calling external provider.
         with engine.begin() as budget_db:
-            live_model_budget.reserve(budget_db, call_id, deepseek_evidence.OUTPUT_LIMIT)
+            reservation_id = research_budgets.reserve_live_call(
+                budget_db, space, user, call_id, deepseek_evidence.OUTPUT_LIMIT,
+                f"deepseek-evidence:{body.instrument_id}:{body.start}:{body.end}",
+            )
         report = deepseek_evidence.analyze(data)
         usage = report["usage"]
         if not isinstance(usage, dict):
             raise ValueError("LIVE_MODEL_INVALID_USAGE")
         with engine.begin() as budget_db:
-            amount = live_model_budget.settle(budget_db, call_id, {
+            amount = research_budgets.settle_live_call(budget_db, space, reservation_id, call_id, {
                 "inputTokens": usage.get("prompt_tokens"),
                 "outputTokens": usage.get("completion_tokens"),
             }, deepseek_evidence.OUTPUT_LIMIT)
     except ValueError as exc:
         with engine.begin() as budget_db:
-            live_model_budget.release(budget_db, call_id)
+            research_budgets.release_live_call(budget_db, space, reservation_id, call_id)
         code = str(exc)
-        status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
+        status = {
+            "DEEPSEEK_DISABLED": 503,
+            "LIVE_MODEL_BUDGET_EXCEEDED": 422,
+            "BUDGET_EXCEEDED": 422,
+            "BUDGET_CONCURRENCY": 422,
+        }.get(code, 502)
         return reply(req, status=status, code=code)
     report.update(estimated_peak_amount=amount, currency="CNY", price_version=live_model_budget.PRICE_VERSION)
     with engine.begin() as db:
@@ -84,11 +93,15 @@ def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
     evidence, space, user = prepared
     live = body.mode == "deepseek_multi"
     call_id = uuid4()
+    reservation_id = None
     try:
         if live:
             live_model_budget.require_enabled()
             with engine.begin() as budget_db:
-                live_model_budget.reserve(budget_db, call_id, 1536 * body.max_calls)
+                reservation_id = research_budgets.reserve_live_call(
+                    budget_db, space, user, call_id, 1536 * body.max_calls,
+                    f"multi-agent:{body.instrument_id}:{evidence.get('as_of')}:{body.max_calls}",
+                )
         result = tradingagents.run_multi_agent(
             lambda: True, evidence, output_limit=1536, max_calls=body.max_calls, live=live,
             timeout_seconds=55 if live else 25,
@@ -96,13 +109,22 @@ def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
         if live:
             usage = result.get("usage") or {}
             with engine.begin() as budget_db:
-                live_model_budget.settle(budget_db, call_id, usage, 1536 * body.max_calls)
+                amount = research_budgets.settle_live_call(
+                    budget_db, space, reservation_id, call_id, usage, 1536 * body.max_calls,
+                )
+                result["actual_amount"] = amount
+                result["currency"] = "CNY"
     except ValueError as exc:
         if live:
             with engine.begin() as budget_db:
-                live_model_budget.release(budget_db, call_id)
+                research_budgets.release_live_call(budget_db, space, reservation_id, call_id)
         code = str(exc)
-        status = {"DEEPSEEK_DISABLED": 503, "LIVE_MODEL_BUDGET_EXCEEDED": 422}.get(code, 502)
+        status = {
+            "DEEPSEEK_DISABLED": 503,
+            "LIVE_MODEL_BUDGET_EXCEEDED": 422,
+            "BUDGET_EXCEEDED": 422,
+            "BUDGET_CONCURRENCY": 422,
+        }.get(code, 502)
         return reply(req, status=status, code=code)
     result["hallucination_guard"] = ai_hallucination_guard.verify_market_report(
         result.get("answer") or "", evidence.get("bars") or [], symbol=evidence.get("instrument")

@@ -30,11 +30,12 @@ RUN python -m venv /opt/qlib-venv \
 ENV QUANTAI_QLIB_PYTHON=/opt/qlib-venv/bin/python
 COPY references/qlib/scripts/dump_bin.py /app/references/qlib/scripts/dump_bin.py
 
-COPY platform/.tmp/m0-tradingagents /app/platform/.tmp/m0-tradingagents
-RUN if [ -f /app/platform/.tmp/m0-tradingagents/locked-14413379/package.json ]; then \
-      cd /app/platform/.tmp/m0-tradingagents/locked-14413379 && \
+COPY platform/vendor/tradingagents /app/platform/vendor/tradingagents
+RUN if [ -f /app/platform/vendor/tradingagents/locked-14413379/package.json ]; then \
+      cd /app/platform/vendor/tradingagents/locked-14413379 && \
       npm ci --omit=dev --ignore-scripts --registry=https://registry.npmmirror.com; \
     fi
+ENV QUANTAI_TRADINGAGENTS_DIR=/app/platform/vendor/tradingagents/locked-14413379
 
 COPY deploy/start-worker.sh /usr/local/bin/start-worker.sh
 RUN chmod +x /usr/local/bin/start-worker.sh

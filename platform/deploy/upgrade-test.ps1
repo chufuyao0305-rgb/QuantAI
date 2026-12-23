@@ -230,9 +230,11 @@ try {
         $ctxDir = Join-Path $StageDir 'ctx'
         if (-not $DryRun) {
             Copy-CleanTree $BackendDir (Join-Path $ctxDir 'platform\backend') @('__pycache__', '.pytest_cache', '.mypy_cache')
-            if (Test-Path $TradingAgentsDir) {
-                $ctxEngineDir = Join-Path $ctxDir 'platform\.tmp\m0-tradingagents\locked-14413379'
-                Copy-CleanTree $TradingAgentsDir $ctxEngineDir @('node_modules', '.git')
+            $vendorSource = Join-Path $PlatformDir 'vendor\tradingagents\locked-14413379'
+            $engineSource = if (Test-Path $vendorSource) { $vendorSource } else { $TradingAgentsDir }
+            if (Test-Path $engineSource) {
+                $ctxEngineDir = Join-Path $ctxDir 'platform\vendor\tradingagents\locked-14413379'
+                Copy-CleanTree $engineSource $ctxEngineDir @('node_modules', '.git')
                 # 容器内无 git：预生成锁定提交的源码树清单，引擎据此逐文件校验 SHA-1
                 $pinnedTree = Join-Path $ctxEngineDir 'pinned-source-tree.json'
                 if (-not (Test-Path $pinnedTree)) {
@@ -246,7 +248,7 @@ try {
                     [System.IO.File]::WriteAllText($pinnedTree, $treeJson, [System.Text.UTF8Encoding]::new($false))
                 }
             } else {
-                New-Item -ItemType Directory -Force -Path (Join-Path $ctxDir 'platform\.tmp\m0-tradingagents') | Out-Null
+                New-Item -ItemType Directory -Force -Path (Join-Path $ctxDir 'platform\vendor\tradingagents') | Out-Null
             }
             # Qlib 二进制导出脚本：按锁定提交只读导出，镜像内路径与 qlib_pipeline 期望一致
             $qlibCommit = '8a165037314818e6d6b93dc165841e5582063a74'

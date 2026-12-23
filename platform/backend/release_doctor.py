@@ -53,7 +53,8 @@ def check(root=None, services=True):
         try: result[name]=dependencies(python,lock)
         except Exception: result[name]=False
     result['frontend']=(app/'frontend/dist/index.html').is_file()
-    result['engine']=(app/'.tmp/m0-tradingagents/locked-14413379/dist/cli/main.js').is_file()
+    from engines.tradingagents_paths import resolve_engine_dir
+    result['engine']=(resolve_engine_dir(app)/'dist/cli/main.js').is_file()
     # A path is never printed: even paths may include private account names.
     try: result['disk_available']=shutil.disk_usage(app).free>=1024**3
     except Exception: result['disk_available']=False

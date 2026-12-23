@@ -6,10 +6,10 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { existsSync } from 'node:fs';
+import { resolveTradingAgentsDir } from './tradingagents_paths.mjs';
 
 const commit = '1441337941cfca71085719daa1997cb3a4335694';
-const experiment = resolve(dirname(fileURLToPath(import.meta.url)), '../../.tmp/m0-tradingagents');
-const upstream = join(experiment, 'locked-14413379');
+const upstream = resolveTradingAgentsDir();
 const reference=resolve(dirname(fileURLToPath(import.meta.url)), '../../../references/TradingAgents');
 const treePath=join(upstream,'pinned-source-tree.json');
 const pinned=existsSync(treePath)?JSON.parse(await readFile(treePath,'utf8')):null;
@@ -44,7 +44,7 @@ if(jointEvidence){
     citations:[{snapshot_version:evidence.snapshot_version,instrument:evidence.instrument,date:evidence.as_of,fields:['open','close'],evidence_sha256:evidenceHash}]});
 }
 const liveQuestion = jointEvidence
-  ? 'Analyze the supplied daily bars and read-only quant_context (never alter quant numbers) and return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Set ai_stance independently ("bullish", "bearish", or "neutral") and write a concise assessment (under 100 words) explaining agreement or divergence with quant_context based strictly on the supplied evidence. ' + JSON.stringify({...JSON.parse(answer), label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', assessment: '<concise evidence-based observation under 100 words>'}) + '\nEvidence: ' + JSON.stringify(evidence)
+  ? 'Analyze the supplied daily bars and read-only quant_context (never alter quant numbers) and return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Independently score ai_score (0-100 number), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief strings), and write a concise assessment (under 100 words) explaining agreement or divergence with quant_context based strictly on the supplied evidence. ' + JSON.stringify({...JSON.parse(answer), label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', ai_score: 65, confidence: 'medium', key_risks: ['<brief risk>'], assessment: '<concise evidence-based observation under 100 words>'}) + '\nEvidence: ' + JSON.stringify(evidence)
   : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Reply in the requested language. ' + JSON.stringify(evidence);
 if (workflowPrompt !== null) {
   assert.ok(typeof workflowPrompt === 'string' && Buffer.byteLength(workflowPrompt) <= 16000);

@@ -127,7 +127,7 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
           <Input
             type="number"
             min={1}
-            max={5}
+            max={20}
             step={1}
             style={{ width: 80 }}
             aria-label={t('jointLimit')}

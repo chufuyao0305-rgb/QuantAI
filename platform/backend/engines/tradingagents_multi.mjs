@@ -12,10 +12,10 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveTradingAgentsDir } from './tradingagents_paths.mjs';
 
 const COMMIT = '1441337941cfca71085719daa1997cb3a4335694';
-const experiment = resolve(dirname(fileURLToPath(import.meta.url)), '../../.tmp/m0-tradingagents');
-const upstream = join(experiment, 'locked-14413379');
+const upstream = resolveTradingAgentsDir();
 const treePath = join(upstream, 'pinned-source-tree.json');
 if (existsSync(treePath)) {
   const pinned = JSON.parse(await readFile(treePath, 'utf8'));

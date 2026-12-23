@@ -26,7 +26,7 @@ def run(check_live,output_limit=512,*,timeout_seconds=25,transport_mode='success
     script=Path(__file__).with_name('tradingagents_offline.mjs')
     # Only the explicitly enabled provider credential enters the live subprocess.
     env={k:v for k,v in os.environ.items() if k.upper() in
-         {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','PATHEXT','SYSTEMDRIVE'}}
+         {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','PATHEXT','SYSTEMDRIVE','QUANTAI_TRADINGAGENTS_DIR'}}
     if live:
         env['DEEPSEEK_API_KEY']=os.environ['DEEPSEEK_API_KEY']
     flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
@@ -91,7 +91,7 @@ def run_multi_agent(
         raise ValueError('ANALYSIS_STOPPED')
     script = Path(__file__).with_name('tradingagents_multi.mjs')
     env = {k: v for k, v in os.environ.items() if k.upper() in
-           {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATHEXT', 'SYSTEMDRIVE'}}
+           {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PATHEXT', 'SYSTEMDRIVE', 'QUANTAI_TRADINGAGENTS_DIR'}}
     if live:
         env['DEEPSEEK_API_KEY'] = os.environ['DEEPSEEK_API_KEY']
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
