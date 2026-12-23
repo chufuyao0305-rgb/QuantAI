@@ -21,32 +21,57 @@ type StrategyOption = { id: string; name: string; kind: string }
 
 type PitDataset = { id: string; instrument_count: number; start_date: string; end_date: string }
 
+type LakeRef = { first_session: string; last_session: string; sessions: number }
+
 export function BacktestNewPage() {
   const { api, onExpired } = useFormal()
   const { tn, tf, t } = useLabels()
+  const { i18n } = useTranslation()
+  const isZh = (i18n.language || 'zh').startsWith('zh')
   const navigate = useNavigate()
   const [search] = useSearchParams()
   const strategies = useLoad<{ items: StrategyOption[] }>('strategies')
   const [strategyId, setStrategyId] = useState(search.get('strategy') ?? '')
   const initialEngine = search.get('engine')
-  const [engine, setEngine] = useState<'baseline' | 'qlib' | 'pit'>(
-    initialEngine === 'baseline' || initialEngine === 'qlib' || initialEngine === 'pit' ? initialEngine : 'pit',
+  const [engine, setEngine] = useState<'baseline' | 'qlib' | 'pit' | 'pit_lake'>(
+    initialEngine === 'baseline' || initialEngine === 'qlib' || initialEngine === 'pit' || initialEngine === 'pit_lake'
+      ? initialEngine
+      : 'pit_lake',
   )
   const [pitDatasetId, setPitDatasetId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const pitDatasets = useLoad<{ items: PitDataset[] }>(engine === 'pit' ? 'pit-datasets' : null)
+  const lakeRef = useLoad<{ manifest: LakeRef | null }>(engine === 'pit_lake' ? 'lake-research/reference' : null)
+  const [lakeStart, setLakeStart] = useState('')
+  const [lakeEnd, setLakeEnd] = useState('')
+  const [lakeSymbols, setLakeSymbols] = useState('')
+  const [lakeUniverseSize, setLakeUniverseSize] = useState('30')
+
   useEffect(() => {
     const first = pitDatasets.data?.items?.[0]?.id
     if (engine === 'pit' && !pitDatasetId && first) setPitDatasetId(first)
   }, [engine, pitDatasetId, pitDatasets.data])
+
+  useEffect(() => {
+    const m = lakeRef.data?.manifest
+    if (engine === 'pit_lake' && m && !lakeStart && !lakeEnd) {
+      const [y, mo, d] = m.last_session.split('-').map(Number)
+      const oneYrAgo = y ? `${y - 1}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` : m.first_session
+      setLakeStart(oneYrAgo < m.first_session ? m.first_session : oneYrAgo)
+      setLakeEnd(m.last_session)
+    }
+  }, [engine, lakeRef.data, lakeStart, lakeEnd])
+
   const [codes, setCodes] = useState('')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [preparing, setPreparing] = useState(false)
   const [prepareMsg, setPrepareMsg] = useState('')
   const strategyOptions = (strategies.data?.items ?? []).filter((s) =>
-    engine === 'pit' ? s.kind === 'close_momentum' || s.kind === 'valuation_value' : s.kind === 'close_momentum',
+    engine === 'pit' || engine === 'pit_lake'
+      ? s.kind === 'close_momentum' || s.kind === 'valuation_value' || s.kind === 'dsl_rules'
+      : s.kind === 'close_momentum',
   )
 
   async function submit() {
@@ -56,6 +81,15 @@ export function BacktestNewPage() {
     try {
       const body: Record<string, unknown> = { strategy_id: strategyId, engine }
       if (engine === 'pit') body.pit_dataset_id = pitDatasetId
+      if (engine === 'pit_lake') {
+        const syms = lakeSymbols.split(/[\n,，\s]+/).map((s) => s.trim()).filter(Boolean)
+        body.lake_config = {
+          ...(lakeStart ? { start_date: lakeStart } : {}),
+          ...(lakeEnd ? { end_date: lakeEnd } : {}),
+          universe_size: Number(lakeUniverseSize) || 30,
+          ...(syms.length ? { symbols: syms } : {}),
+        }
+      }
       const task = await api<{ task_id: string }>('backtests', body, crypto.randomUUID(), 'POST')
       navigate('/backtests/' + task.task_id)
     } catch (reason) {
@@ -96,7 +130,19 @@ export function BacktestNewPage() {
       actions={<BackLink to="/backtests" label={tn('nav.backtests')} />}
     >
       <Guard perm="backtests.submit">
-        <Alert type="warning" showIcon message={engine === 'pit' ? t('backtestPitScope') : t('backtestExploratory')} />
+        <Alert
+          type="warning"
+          showIcon
+          message={
+            engine === 'pit_lake'
+              ? isZh
+                ? '5 年 PIT 湖回测直接复用本地通达信日包与派生复权/ST 参考表，执行后复权、100 股整手、T+1、分板块涨跌停、历史印花税与滑点规则，仅供研究评估。'
+                : '5Y PIT Lake backtest uses local TDX bars and derived corporate-action/ST tables with hfq, 100-share lots, T+1, board limits, stamp duty, and slippage.'
+              : engine === 'pit'
+                ? t('backtestPitScope')
+                : t('backtestExploratory')
+          }
+        />
         <Panel title={t('backtestsTitle')} testId="backtest-new-panel">
           <p className="qa-dim formal-note">{t('backtestsHint')}</p>
           <Loadable loading={strategies.loading} error={strategies.error} reload={strategies.reload}>
@@ -110,18 +156,19 @@ export function BacktestNewPage() {
                 options={strategyOptions.map((s) => ({ value: s.id, label: `${s.name} · ${s.kind}` }))}
               />
               <Select
-                style={{ width: 220 }}
+                style={{ width: 250 }}
                 value={engine}
                 onChange={(v) => {
                   setEngine(v)
                   const current = (strategies.data?.items ?? []).find((s) => s.id === strategyId)
-                  const compatible = current && (v === 'pit'
-                    ? current.kind === 'close_momentum' || current.kind === 'valuation_value'
+                  const compatible = current && (v === 'pit' || v === 'pit_lake'
+                    ? current.kind === 'close_momentum' || current.kind === 'valuation_value' || current.kind === 'dsl_rules'
                     : current.kind === 'close_momentum')
                   if (!compatible) setStrategyId('')
                 }}
                 aria-label={t('backtestEngine')}
                 options={[
+                  { value: 'pit_lake', label: isZh ? '时点湖回测（5 年 TDX 湖）' : 'PIT Lake (5Y TDX)' },
                   { value: 'pit', label: t('backtestPit') },
                   { value: 'qlib', label: t('backtestQlib') },
                   { value: 'baseline', label: t('backtestBaseline') },
@@ -148,6 +195,41 @@ export function BacktestNewPage() {
               />
             )}
           </Loadable>
+          {engine === 'pit_lake' && (
+            <Panel title={isZh ? '5 年 PIT 湖回测区间与股票池' : '5Y PIT Lake Backtest Window & Universe'} flush>
+              <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {lakeRef.data?.manifest ? (
+                  <p className="qa-dim qa-small qa-mono" style={{ margin: 0 }}>
+                    {isZh ? '当前湖覆盖：' : 'Lake coverage: '}
+                    {lakeRef.data.manifest.first_session} → {lakeRef.data.manifest.last_session} ({lakeRef.data.manifest.sessions})
+                  </p>
+                ) : (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message={isZh ? 'PIT 湖参考表尚未构建，请先在「实验与训练」页重建湖参考表。' : 'PIT lake reference tables not built yet.'}
+                  />
+                )}
+                <Space wrap>
+                  <Input type="date" value={lakeStart} onChange={(e) => setLakeStart(e.target.value)} aria-label={t('backtestPitStart')} />
+                  <Input type="date" value={lakeEnd} onChange={(e) => setLakeEnd(e.target.value)} aria-label={t('backtestPitEnd')} />
+                  <Input
+                    type="number"
+                    style={{ width: 120 }}
+                    value={lakeUniverseSize}
+                    onChange={(e) => setLakeUniverseSize(e.target.value)}
+                    addonBefore="Top"
+                  />
+                </Space>
+                <Input.TextArea
+                  rows={2}
+                  value={lakeSymbols}
+                  onChange={(e) => setLakeSymbols(e.target.value)}
+                  placeholder={isZh ? '可选：指定证券代码（如 600519.SH, 000001.SZ）；留空则自动按区间成交额取 Top N 非 ST 活跃股' : 'Optional symbols (e.g. 600519.SH); leave blank for top-N liquid non-ST stocks'}
+                />
+              </div>
+            </Panel>
+          )}
           {engine === 'pit' && <Alert type="info" showIcon message={t('backtestPitScope')} />}
           {engine === 'pit' && (
             <Panel title={t('backtestPitDataset')} flush>

@@ -296,3 +296,56 @@ def test_run_valuation_requires_rows():
         assert False, "expected PIT_VALUATIONS_REQUIRED"
     except ValueError as error:
         assert str(error) == "PIT_VALUATIONS_REQUIRED"
+
+
+def test_dsl_backtest_directly_on_pit_lake_reference_tables(tmp_path, monkeypatch):
+    import pit_lake
+    import pit_lake_reference
+    import strategy_dsl
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    days = [f"2025-01-{d:02d}" for d in (2, 3, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24)]
+    for idx, day in enumerate(days):
+        px_a = round(20.0 + idx * 0.4, 2)
+        px_b = round(15.0 + idx * 0.2, 2)
+        prev_a = round(px_a - 0.4, 2) if idx else 20.0
+        # Simulate an ex-dividend day on idx == 8 for 600519
+        if idx == 8:
+            prev_a = round(prev_a - 1.0, 2)
+        rows = [
+            dict(instrument_id="CN:SH:600519", date=day, name="贵州茅台", prev_close=prev_a,
+                 open=px_a, high=round(px_a * 1.01, 2), low=round(px_a * 0.99, 2), close=px_a,
+                 volume=100000.0, amount=px_a * 100000.0),
+            dict(instrument_id="CN:SZ:000001", date=day, name="平安银行", prev_close=round(px_b - 0.2, 2) if idx else 15.0,
+                 open=px_b, high=round(px_b * 1.01, 2), low=round(px_b * 0.99, 2), close=px_b,
+                 volume=200000.0, amount=px_b * 200000.0),
+            dict(instrument_id="CN:SH:600001", date=day, name="*ST样本", prev_close=5.0,
+                 open=5.0, high=5.05, low=4.95, close=5.0, volume=50000.0, amount=250000.0),
+        ]
+        pit_lake._write_parquet(pit_lake.lake_root() / "bars" / f"_tdx_day_{day.replace('-', '')}.parquet", rows)
+
+    pit_lake_reference.build()
+    dataset = pit_backtest.load_from_lake(days[0], days[-1], universe_size=10)
+    assert "CN:SH:600001" not in dataset["universe"], "ST stock excluded from default top-N universe"
+    assert set(dataset["universe"]) == {"CN:SH:600519", "CN:SZ:000001"}
+
+    strat = dict(
+        id="s-dsl-lake",
+        kind="dsl_rules",
+        params=strategy_dsl.validate_params(dict(
+            entry_logic="all",
+            entry_rules=[dict(indicator="return_5", op="gt", value=0.0)],
+            exit_rules=[],
+            rank_by="return_5",
+            rank_order="desc",
+            top_n=2,
+            hold_days=3,
+            max_position_weight=0.5,
+        )),
+    )
+    orders, equity, cash, blocked, price_basis = strategy_dsl.run_dsl(strat, dataset, pit_backtest.INITIAL_CASH)
+    assert price_basis == "hfq"
+    assert len(equity) == len(days)
+    assert len(orders) > 0
+    assert all(o["shares"] % 100 == 0 for o in orders)
+

@@ -62,6 +62,12 @@ MCP_TOOLS = [
         required_scope='portfolios.read',
         input_schema={'type': 'object', 'properties': {}, 'additionalProperties': False},
     ),
+    dict(
+        name='get_lake_research_runs',
+        description='List read-only full-market PIT lake Qlib rolling research runs (OOS IC, backtest metrics, ledger reconciliation) and lake reference coverage.',
+        required_scope='datasets.read',
+        input_schema={'type': 'object', 'properties': {'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}}, 'additionalProperties': False},
+    ),
 ]
 
 
@@ -163,4 +169,28 @@ def invoke_mcp_tool(db, space, scopes: list[str], call: McpCall) -> dict:
     if call.tool == 'list_portfolios':
         import portfolios
         return dict(tool=call.tool, items=portfolios.list_portfolios(db, space))
+    if call.tool == 'get_lake_research_runs':
+        import pit_lake_reference
+        limit = max(1, min(20, int((call.arguments or {}).get('limit') or 10)))
+        rows = db.execute(
+            text(
+                "SELECT id, status, created_at, result FROM tasks "
+                "WHERE workspace_id=:space AND operation='lake_research' "
+                "ORDER BY created_at DESC LIMIT :lim"
+            ),
+            dict(space=space, lim=limit),
+        ).all()
+        items = []
+        for r in rows:
+            res = r.result if isinstance(r.result, dict) else None
+            items.append(dict(
+                task_id=str(r.id),
+                status=r.status,
+                created_at=r.created_at.isoformat() if r.created_at else None,
+                oos=res.get('oos') if res else None,
+                backtest=res.get('backtest') if res else None,
+                reconciliation=res.get('reconciliation') if res else None,
+                windows_count=len(res.get('windows') or []) if res else 0,
+            ))
+        return dict(tool=call.tool, reference=pit_lake_reference.load_manifest(), items=items)
     raise ValueError('MCP_TOOL_UNKNOWN')

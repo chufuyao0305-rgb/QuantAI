@@ -60,6 +60,191 @@ def load(db, space, dataset_id):
                 delisting=delisting, manifest=manifest)
 
 
+def _norm_lake_symbol(raw: str) -> str | None:
+    s = (raw or "").strip().upper()
+    if not s:
+        return None
+    if s.startswith("CN:") and len(s.split(":")) == 3:
+        return s
+    if "." in s:
+        code, ex = s.split(".", 1)
+        if ex in ("SH", "SZ", "BJ") and code.isdigit():
+            return f"CN:{ex}:{code}"
+    if s.isdigit() and len(s) == 6:
+        if s.startswith(("6", "9")):
+            return f"CN:SH:{s}"
+        if s.startswith(("4", "8")):
+            return f"CN:BJ:{s}"
+        return f"CN:SZ:{s}"
+    return None
+
+
+def load_from_lake(
+    start_date: str | date,
+    end_date: str | date,
+    *,
+    symbols: list[str] | None = None,
+    universe_size: int = 30,
+) -> dict:
+    """Load a PIT-safe backtest dataset directly from the 5-year TDX PIT lake & derived reference tables."""
+    import duckdb
+    import pit_lake
+    import pit_lake_reference
+
+    ref = pit_lake_reference.load_manifest()
+    if not ref:
+        raise ValueError("LAKE_REFERENCE_MISSING")
+    start = date.fromisoformat(start_date) if isinstance(start_date, str) else start_date
+    end = date.fromisoformat(end_date) if isinstance(end_date, str) else end_date
+    if start > end:
+        raise ValueError("INVALID_DATE_RANGE")
+    if start < date.fromisoformat(ref["first_session"]) or end > date.fromisoformat(ref["last_session"]):
+        raise ValueError("LAKE_EXPORT_OUT_OF_COVERAGE")
+
+    usize = max(1, min(200, int(universe_size or 30)))
+    norm_syms = sorted({n for s in (symbols or []) if (n := _norm_lake_symbol(s))})
+    day_glob = pit_lake_reference._day_glob()
+    ref_dir = pit_lake_reference.reference_dir()
+    events_path = str(ref_dir / "adj_events.parquet").replace("\\", "/")
+    inst_path = str(ref_dir / "instruments.parquet").replace("\\", "/")
+    st_path = str(ref_dir / "status_intervals.parquet").replace("\\", "/")
+
+    con = duckdb.connect()
+    try:
+        if norm_syms:
+            con.execute("CREATE TEMP TABLE sel(inst VARCHAR)")
+            con.executemany("INSERT INTO sel VALUES (?)", [(s,) for s in norm_syms])
+        else:
+            con.execute(f"""
+                CREATE TEMP TABLE sel AS
+                SELECT instrument_id AS inst
+                FROM read_parquet('{day_glob}', union_by_name=true)
+                WHERE CAST(date AS DATE) BETWEEN DATE '{start}' AND DATE '{end}'
+                  AND open > 0 AND close > 0
+                  AND upper(CAST(name AS VARCHAR)) NOT LIKE '%ST%'
+                  AND CAST(name AS VARCHAR) NOT LIKE '%退%'
+                GROUP BY instrument_id
+                ORDER BY avg(amount) DESC, instrument_id
+                LIMIT {usize}
+            """)
+
+        bar_rows = con.execute(f"""
+            SELECT d.instrument_id, CAST(d.date AS VARCHAR) AS date,
+                   d.open, d.high, d.low, d.close, d.volume, d.amount,
+                   coalesce(e.hfq_factor, 1.0) AS adj_factor
+            FROM (
+                SELECT instrument_id, CAST(date AS DATE) AS date, open, high, low, close, volume, amount
+                FROM read_parquet('{day_glob}', union_by_name=true)
+                WHERE CAST(date AS DATE) BETWEEN DATE '{start}' AND DATE '{end}'
+                  AND open > 0 AND close > 0
+            ) d
+            JOIN sel ON sel.inst = d.instrument_id
+            ASOF LEFT JOIN read_parquet('{events_path}') e
+              ON d.instrument_id = e.instrument_id AND d.date >= e.ex_date
+            ORDER BY d.instrument_id, d.date
+        """).fetchall()
+
+        inst_rows = con.execute(f"""
+            SELECT i.instrument_id, i.ipo_date, i.delisted, i.last_date
+            FROM read_parquet('{inst_path}') i
+            JOIN sel ON sel.inst = i.instrument_id
+        """).fetchall()
+
+        st_rows = con.execute(f"""
+            SELECT s.instrument_id, CAST(s.start_date AS VARCHAR), CAST(s.end_date AS VARCHAR)
+            FROM read_parquet('{st_path}') s
+            JOIN sel ON sel.inst = s.instrument_id
+            WHERE s.start_date <= DATE '{end}' AND s.end_date >= DATE '{start}'
+        """).fetchall()
+    finally:
+        con.close()
+
+    if not bar_rows:
+        raise ValueError("LAKE_BACKTEST_EMPTY_BARS")
+
+    bars = [
+        dict(
+            instrument=r[0],
+            date=str(r[1])[:10],
+            open=float(r[2]),
+            high=float(r[3]),
+            low=float(r[4]),
+            close=float(r[5]),
+            volume=float(r[6] or 0.0),
+            volume_shares=float(r[6] or 0.0),
+            amount=float(r[7] or 0.0),
+            adj_factor=float(r[8] or 1.0),
+        )
+        for r in bar_rows
+    ]
+
+    universe: dict[str, date | None] = {}
+    delisting: dict[str, date | None] = {}
+    for inst_id, ipo, is_delisted, last_sess in inst_rows:
+        universe[inst_id] = date.fromisoformat(str(ipo)[:10]) if ipo else None
+        if is_delisted and last_sess:
+            delisting[inst_id] = date.fromisoformat(str(last_sess)[:10])
+    for b in bars:
+        universe.setdefault(b["instrument"], None)
+
+    st_by_inst: dict[str, list[tuple[str, str]]] = {}
+    for inst_id, s_start, s_end in st_rows:
+        st_by_inst.setdefault(inst_id, []).append((str(s_start)[:10], str(s_end)[:10]))
+
+    valuations: list[dict] = []
+    val_dir = pit_lake.lake_root() / "valuations"
+    val_files = sorted(val_dir.glob("_snapshot_val_*.parquet")) if val_dir.exists() else []
+    val_by_key: dict[tuple[str, str], dict] = {}
+    if val_files:
+        vcon = duckdb.connect()
+        try:
+            vglob = str(val_dir / "_snapshot_val_*.parquet").replace("\\", "/")
+            vrows = vcon.execute(f"""
+                SELECT instrument_id, CAST(date AS VARCHAR), pe_ttm, pb_mrq
+                FROM read_parquet('{vglob}', union_by_name=true)
+                WHERE CAST(date AS DATE) <= DATE '{end}'
+            """).fetchall()
+            selected_set = set(universe)
+            for inst_id, vdate, pe, pb in vrows:
+                if inst_id in selected_set:
+                    val_by_key[(inst_id, str(vdate)[:10])] = dict(pe_ttm=pe, pb_mrq=pb)
+        except Exception:
+            pass
+        finally:
+            vcon.close()
+
+    for b in bars:
+        inst_id, d = b["instrument"], b["date"]
+        is_st = any(a <= d <= z for a, z in st_by_inst.get(inst_id, ()))
+        v = val_by_key.get((inst_id, d))
+        if is_st or v:
+            valuations.append(dict(
+                instrument=inst_id,
+                date=d,
+                is_st=is_st,
+                pe_ttm=v["pe_ttm"] if v else None,
+                pb_mrq=v["pb_mrq"] if v else None,
+            ))
+
+    manifest = dict(
+        source="pit_lake_tdx",
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
+        instrument_count=len(universe),
+        valuation_source="pit_lake_snapshot_val" if val_by_key else "pit_lake_status_intervals",
+        restrictions=list(ref.get("restrictions") or ["scraped_public_unlicensed", "personal_only"]),
+        reference_built_at=ref.get("built_at"),
+    )
+    return dict(
+        bars=bars,
+        fundamentals=[],
+        valuations=valuations,
+        universe=universe,
+        delisting=delisting,
+        manifest=manifest,
+    )
+
+
 def _st_lookup(dataset):
     """Map (instrument, date) -> bool is_st from baostock valuation rows when available."""
     flags = {}
@@ -86,7 +271,26 @@ def prepare_bars(dataset, prefer_adjust="hfq"):
             instrument_id=bar["instrument"], date=bar["date"],
             open=bar["open"], high=bar["high"], low=bar["low"], close=bar["close"],
             volume=bar["volume_shares"],
+            _lake_hfq=bar.get("adj_factor"),
         ))
+
+    if (dataset.get("manifest") or {}).get("source") == "pit_lake_tdx" and prefer_adjust == "hfq" and by_instrument:
+        rows = []
+        for instrument in sorted(by_instrument):
+            for item in sorted(by_instrument[instrument], key=lambda r: r["date"]):
+                fac = float(item.pop("_lake_hfq", None) or 1.0)
+                ro, rh, rl, rc = float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"])
+                item.update(
+                    raw_open=ro, raw_high=rh, raw_low=rl, raw_close=rc, adj_factor=fac,
+                    open=round(ro * fac, 6), high=round(rh * fac, 6),
+                    low=round(rl * fac, 6), close=round(rc * fac, 6),
+                )
+                rows.append(item)
+        return rows, "hfq"
+
+    for series in by_instrument.values():
+        for item in series:
+            item.pop("_lake_hfq", None)
 
     factors_map = (dataset.get("manifest") or {}).get("adjust_factors") or {}
     kinds_order = (prefer_adjust, "qfq" if prefer_adjust == "hfq" else "hfq") if prefer_adjust in ("hfq", "qfq") else ()
@@ -493,7 +697,19 @@ def result(db, task):
         "SELECT b.strategy_id,b.config,s.kind,s.params,s.provenance,t.workspace_id "
         "FROM backtests b JOIN strategies s ON s.id=b.strategy_id JOIN tasks t ON t.id=b.task_id "
         "WHERE b.task_id=:id"), dict(id=task)).one()
-    dataset = load(db, row.workspace_id, row.config["pit_dataset_id"])
+    engine_name = row.config.get("engine", "pit")
+    if engine_name == "pit_lake":
+        lcfg = row.config.get("lake_config") or {}
+        dataset = load_from_lake(
+            lcfg["start_date"],
+            lcfg["end_date"],
+            symbols=lcfg.get("symbols"),
+            universe_size=int(lcfg.get("universe_size") or 30),
+        )
+        snapshot_ref = "pit_lake"
+    else:
+        dataset = load(db, row.workspace_id, row.config["pit_dataset_id"])
+        snapshot_ref = row.config["pit_dataset_id"]
     strategy = dict(id=str(row.strategy_id), kind=row.kind, params=row.params, provenance=row.provenance)
     as_of = date.fromisoformat(dataset["manifest"]["end_date"])
     growth = fundamental_growth(dataset, as_of)
@@ -542,7 +758,7 @@ def result(db, task):
     ]
     uncertainties = ["RAW_PRICE_CORPORATE_ACTION_GAP_UNMODELED"] if price_basis == "raw" else []
     manifest = dict(
-        data_snapshot=row.config["pit_dataset_id"],
+        data_snapshot=snapshot_ref,
         universe=sorted(dataset["universe"]),
         dates=dict(
             start=dataset["manifest"].get("start_date"),
@@ -555,7 +771,7 @@ def result(db, task):
         mode="point_in_time",
         price_basis=price_basis,
         execution=execution,
-        engine="pit",
+        engine=engine_name,
         environment="python-pit-cn-v2",
         strategy=strategy,
     )
@@ -563,7 +779,8 @@ def result(db, task):
         kind="rule_baseline_backtest", schema_version=2, synthetic=False,
         mode="point_in_time", strategy=strategy, external_calls=0,
         input_evidence=dict(
-            pit_dataset_id=row.config["pit_dataset_id"],
+            pit_dataset_id=row.config.get("pit_dataset_id"),
+            source=dataset["manifest"].get("source", "pit_dataset"),
             instrument_count=dataset["manifest"]["instrument_count"],
             as_of=dataset["manifest"]["end_date"],
             price_basis=price_basis,

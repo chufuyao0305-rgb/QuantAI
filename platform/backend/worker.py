@@ -269,7 +269,7 @@ def execute(self, task_id, attempt):
         try:
             with engine.connect() as db:
                 config = db.execute(text("SELECT t.workspace_id,b.strategy_id,b.config,s.params,s.provenance FROM backtests b JOIN strategies s ON s.id=b.strategy_id JOIN tasks t ON t.id=b.task_id WHERE b.task_id=:id"), dict(id=task)).one()
-            if config.config.get('engine') == 'pit':
+            if config.config.get('engine') in ('pit', 'pit_lake'):
                 import pit_backtest
                 with engine.begin() as db:
                     tasks.finish(db, task, attempt, token, publish=lambda: pit_backtest.result(db, task))

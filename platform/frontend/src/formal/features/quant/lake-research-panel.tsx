@@ -109,6 +109,32 @@ type LakeResearchResult = {
   artifacts?: Record<string, { sha256: string; bytes: number }>
 }
 
+type LakeDiagnosisItem = {
+  code: string
+  severity: 'high' | 'medium' | 'info' | string
+  summary: string
+  evidence: string
+}
+
+type LakeDiagnosisResponse = {
+  mode: 'offline' | 'live'
+  task_id: string
+  diagnosis: LakeDiagnosisItem[]
+  suggested_config: {
+    start_date: string
+    end_date: string
+    universe_size: number
+    train_sessions: number
+    valid_sessions: number
+    test_sessions: number
+    topk: number
+    n_drop: number
+    num_boost_round: number
+  }
+  auto_persisted: boolean
+  confirmation_required: boolean
+}
+
 type LakeResearchTask = {
   task_id: string
   status: string
@@ -166,8 +192,10 @@ export function LakeResearchPanel() {
   const [numBoostRound, setNumBoostRound] = useState('1000')
   const [busy, setBusy] = useState(false)
   const [rebuilding, setRebuilding] = useState(false)
+  const [diagnosing, setDiagnosing] = useState(false)
   const [actionError, setActionError] = useState('')
-  const [view, setView] = useState<LakeResearchResult | null>(null)
+  const [view, setView] = useState<{ taskId: string; result: LakeResearchResult } | null>(null)
+  const [diag, setDiag] = useState<LakeDiagnosisResponse | null>(null)
   const submitKey = useRef(crypto.randomUUID())
 
   useEffect(() => {
@@ -180,7 +208,7 @@ export function LakeResearchPanel() {
   useEffect(() => {
     if (!view) {
       const firstDone = items.find((r) => r.status === 'succeeded' && r.result)
-      if (firstDone?.result) setView(firstDone.result)
+      if (firstDone?.result) setView({ taskId: firstDone.task_id, result: firstDone.result })
     }
   }, [items, view])
 
@@ -272,12 +300,40 @@ export function LakeResearchPanel() {
     }
   }
 
-  const yearlyRows = view?.backtest.yearly
-    ? Object.keys(view.backtest.yearly)
+  async function runDiagnose(mode: 'offline' | 'live') {
+    if (!view) return
+    setDiagnosing(true)
+    setActionError('')
+    try {
+      const res = await api<LakeDiagnosisResponse>(`lake-research/${view.taskId}/ai-diagnose`, { mode })
+      setDiag(res)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setActionError(errorLabel(t, typeof reason === 'string' ? reason : '', isZh ? 'AI 诊断失败' : 'AI diagnosis failed'))
+    } finally {
+      setDiagnosing(false)
+    }
+  }
+
+  function applySuggestedConfig(cfg: LakeDiagnosisResponse['suggested_config']) {
+    if (cfg.start_date) setStartDate(cfg.start_date)
+    if (cfg.end_date) setEndDate(cfg.end_date)
+    setUniverseSize(String(cfg.universe_size))
+    setTrainSessions(String(cfg.train_sessions))
+    setValidSessions(String(cfg.valid_sessions))
+    setTestSessions(String(cfg.test_sessions))
+    setTopk(String(cfg.topk))
+    setNDrop(String(cfg.n_drop))
+    setNumBoostRound(String(cfg.num_boost_round))
+  }
+
+  const resView = view?.result ?? null
+  const yearlyRows = resView?.backtest.yearly
+    ? Object.keys(resView.backtest.yearly)
         .sort()
         .map((year) => {
-          const strat = view.backtest.yearly?.[year] ?? 0
-          const bench = view.backtest.yearly_benchmark?.[year] ?? 0
+          const strat = resView.backtest.yearly?.[year] ?? 0
+          const bench = resView.backtest.yearly_benchmark?.[year] ?? 0
           return { year, strat, bench, excess: strat - bench }
         })
     : []
@@ -463,17 +519,29 @@ export function LakeResearchPanel() {
         </Space>
       </Panel>
 
-      {view && (
+      {resView && (
         <Panel
           title={isZh ? '全市场 PIT 湖滚动研究结果与账本对账报告' : 'Lake Rolling Research Result & Reconciliation'}
           extra={
-            <Space size={8}>
-              <Tag color={view.reconciliation.passed ? 'success' : 'error'}>
-                {view.reconciliation.passed
+            <Space size={8} wrap>
+              <Tag color={resView.reconciliation.passed ? 'success' : 'error'}>
+                {resView.reconciliation.passed
                   ? isZh ? '账本独立对账 PASS' : 'Ledger Reconciled PASS'
                   : isZh ? '账本对账 FAIL' : 'Reconciliation FAIL'}
               </Tag>
-              <Button size="small" onClick={() => setView(null)}>
+              <Button size="small" loading={diagnosing} onClick={() => void runDiagnose('offline')}>
+                {isZh ? 'AI 诊断（规则）' : 'AI Diagnose (Rules)'}
+              </Button>
+              <Button size="small" type="primary" ghost loading={diagnosing} onClick={() => void runDiagnose('live')}>
+                {isZh ? 'AI 诊断（DeepSeek）' : 'AI Diagnose (DeepSeek)'}
+              </Button>
+              <Button
+                size="small"
+                onClick={() => {
+                  setView(null)
+                  setDiag(null)
+                }}
+              >
                 {t('close')}
               </Button>
             </Space>
@@ -481,38 +549,68 @@ export function LakeResearchPanel() {
           testId="lake-research-result"
         >
           <p className="qa-dim formal-note qa-mono" style={{ marginTop: 0 }}>
-            {`${view.engine} · ${view.features.set.toUpperCase()} (${view.features.count}) · ${view.backtest.start} → ${view.backtest.end} (${view.backtest.sessions} ${isZh ? '交易日' : 'sessions'}) · ${view.seconds}s`}
+            {`${resView.engine} · ${resView.features.set.toUpperCase()} (${resView.features.count}) · ${resView.backtest.start} → ${resView.backtest.end} (${resView.backtest.sessions} ${isZh ? '交易日' : 'sessions'}) · ${resView.seconds}s`}
           </p>
+          {diag && diag.task_id === view?.taskId && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={
+                <Space wrap size={8}>
+                  <span>{isZh ? `AI 归因诊断与参数调优建议（${diag.mode === 'live' ? 'DeepSeek 实网' : '离线确定性规则'}）` : `AI Diagnosis & Tuning (${diag.mode})`}</span>
+                  <Button size="small" type="primary" onClick={() => applySuggestedConfig(diag.suggested_config)}>
+                    {isZh ? '一键回填建议参数到表单' : 'Apply Suggested Params'}
+                  </Button>
+                </Space>
+              }
+              description={
+                <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 4 }}>
+                  {diag.diagnosis.map((d, idx) => (
+                    <div key={`${d.code}-${idx}`}>
+                      <Tag color={d.severity === 'high' ? 'error' : d.severity === 'medium' ? 'warning' : 'blue'}>{d.code}</Tag>
+                      <span>{d.summary}</span>
+                      <div className="qa-mono qa-small qa-dim">{d.evidence}</div>
+                    </div>
+                  ))}
+                  <div className="qa-mono qa-small">
+                    {isZh ? '建议参数：' : 'Suggested: '}
+                    {`universe=${diag.suggested_config.universe_size}, train=${diag.suggested_config.train_sessions}, valid=${diag.suggested_config.valid_sessions}, test=${diag.suggested_config.test_sessions}, topk=${diag.suggested_config.topk}, n_drop=${diag.suggested_config.n_drop}, rounds=${diag.suggested_config.num_boost_round}`}
+                  </div>
+                </Space>
+              }
+            />
+          )}
           <KpiRow>
-            <KpiCard label="OOS Rank IC" value={fmtNum(view.oos.rank_ic_mean)} />
-            <KpiCard label="OOS Rank ICIR" value={fmtNum(view.oos.rank_icir)} />
-            <KpiCard label={isZh ? 'IC 胜率' : 'IC Win Rate'} value={fmtPct(view.oos.ic_positive_ratio, 1)} />
-            <KpiCard label={isZh ? '策略累计净收益' : 'Net Total Return'} value={fmtPct(view.backtest.total_return)} />
-            <KpiCard label={isZh ? '基准累计收益' : 'Benchmark Return'} value={fmtPct(view.backtest.benchmark_total_return)} />
-            <KpiCard label={isZh ? '净年化收益' : 'Net Ann. Return'} value={fmtPct(view.backtest.net.annualized_return)} />
-            <KpiCard label={isZh ? '超额年化 / IR' : 'Excess Ann. / IR'} value={`${fmtPct(view.backtest.excess.annualized_return)} / ${fmtNum(view.backtest.excess.information_ratio, 2)}`} />
-            <KpiCard label={isZh ? '最大回撤' : 'Max Drawdown'} value={fmtPct(view.backtest.net.max_drawdown)} />
+            <KpiCard label="OOS Rank IC" value={fmtNum(resView.oos.rank_ic_mean)} />
+            <KpiCard label="OOS Rank ICIR" value={fmtNum(resView.oos.rank_icir)} />
+            <KpiCard label={isZh ? 'IC 胜率' : 'IC Win Rate'} value={fmtPct(resView.oos.ic_positive_ratio, 1)} />
+            <KpiCard label={isZh ? '策略累计净收益' : 'Net Total Return'} value={fmtPct(resView.backtest.total_return)} />
+            <KpiCard label={isZh ? '基准累计收益' : 'Benchmark Return'} value={fmtPct(resView.backtest.benchmark_total_return)} />
+            <KpiCard label={isZh ? '净年化收益' : 'Net Ann. Return'} value={fmtPct(resView.backtest.net.annualized_return)} />
+            <KpiCard label={isZh ? '超额年化 / IR' : 'Excess Ann. / IR'} value={`${fmtPct(resView.backtest.excess.annualized_return)} / ${fmtNum(resView.backtest.excess.information_ratio, 2)}`} />
+            <KpiCard label={isZh ? '最大回撤' : 'Max Drawdown'} value={fmtPct(resView.backtest.net.max_drawdown)} />
           </KpiRow>
 
           <Descriptions size="small" bordered column={{ xs: 1, sm: 2, md: 3 }} style={{ marginTop: 12 }}>
             <Descriptions.Item label={isZh ? '独立账本对账' : 'Ledger Reconciliation'}>
               <span className="qa-mono qa-small">
-                fills={view.reconciliation.fills} · max_rel={view.reconciliation.equity_max_rel_diff.toExponential(2)} · lot_violations={view.reconciliation.lot_violations}
+                fills={resView.reconciliation.fills} · max_rel={resView.reconciliation.equity_max_rel_diff.toExponential(2)} · lot_violations={resView.reconciliation.lot_violations}
               </span>
             </Descriptions.Item>
             <Descriptions.Item label={isZh ? '换手与交易成本' : 'Turnover & Cost'}>
               <span className="qa-mono qa-small">
-                {isZh ? '日均换手' : 'Daily turnover'} {fmtPct(view.backtest.turnover_mean)} · {isZh ? '累计费率' : 'Total cost'} {fmtPct(view.backtest.cost_total_ratio)}
+                {isZh ? '日均换手' : 'Daily turnover'} {fmtPct(resView.backtest.turnover_mean)} · {isZh ? '累计费率' : 'Total cost'} {fmtPct(resView.backtest.cost_total_ratio)}
               </span>
             </Descriptions.Item>
             <Descriptions.Item label={isZh ? '样本规模与滚动窗口' : 'Dataset & Windows'}>
               <span className="qa-mono qa-small">
-                {view.dataset.rows.toLocaleString()} rows · Top {view.dataset.universe.size} · {view.windows.length} {isZh ? '窗口' : 'windows'}
+                {resView.dataset.rows.toLocaleString()} rows · Top {resView.dataset.universe.size} · {resView.windows.length} {isZh ? '窗口' : 'windows'}
               </span>
             </Descriptions.Item>
             <Descriptions.Item label={isZh ? '标签与成交规则' : 'Label & Execution'} span={3}>
               <span className="qa-small">
-                <span className="qa-mono">{view.label.expression}</span>（{view.label.semantics}）· {view.execution?.trade_unit ?? '100 raw shares'} · {view.execution?.limit_rule ?? 'board limit'} · {isZh ? '零外网调用' : 'external_calls=0'}
+                <span className="qa-mono">{resView.label.expression}</span>（{resView.label.semantics}）· {resView.execution?.trade_unit ?? '100 raw shares'} · {resView.execution?.limit_rule ?? 'board limit'} · {isZh ? '零外网调用' : 'external_calls=0'}
               </span>
             </Descriptions.Item>
           </Descriptions>
@@ -540,7 +638,7 @@ export function LakeResearchPanel() {
             size="small"
             style={{ marginTop: 12 }}
             pagination={{ pageSize: 10, hideOnSinglePage: true }}
-            dataSource={view.windows}
+            dataSource={resView.windows}
             columns={[
               { title: '#', dataIndex: 'index', width: 52 },
               {
@@ -651,7 +749,13 @@ export function LakeResearchPanel() {
                 render: (_v, row) => (
                   <Space size={10}>
                     {row.status === 'succeeded' && row.result && (
-                      <a className="qa-link" onClick={() => setView(row.result ?? null)}>
+                      <a
+                        className="qa-link"
+                        onClick={() => {
+                          setView({ taskId: row.task_id, result: row.result! })
+                          setDiag(null)
+                        }}
+                      >
                         {t('trainingView')}
                       </a>
                     )}

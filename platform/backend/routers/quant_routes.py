@@ -134,7 +134,7 @@ def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = 
                     return reply(req,status=422,code='STRATEGY_TYPE_MISMATCH')
                 task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,body.engine)
             else:
-                task, created = backtests.submit(db, space, user, idempotency_key, body.strategy_id, body.engine, body.pit_dataset_id)
+                task, created = backtests.submit(db, space, user, idempotency_key, body.strategy_id, body.engine, body.pit_dataset_id, body.lake_config)
         except ValueError as error:
             return reply(req, status=404 if str(error) in ('STRATEGY_MISSING','STRATEGY_VERSION_MISSING') else 409, code=str(error))
         if created: audit(db, req, 'backtest_submit', user, space)
@@ -282,6 +282,22 @@ def cancel_lake_research(req: Request, task_id: UUID, body: Cancel):
         audit(db, req, 'lake_research_cancel', user, space)
         return reply(req, dict(status=outcome), status=202 if outcome in ('cancel_requested', 'pending') else 200)
     return authenticated(req, 'lake_research_cancel', task_handler=cancel, permission='trainings.submit')
+
+@router.post('/api/v1/lake-research/{task_id}/ai-diagnose')
+def ai_diagnose_lake_research(req: Request, task_id: UUID, body: dict | None = None):
+    try:
+        parsed = strategy_ai_draft.DiagnoseRequest.model_validate(body or {})
+    except ValidationError:
+        return reply(req, status=400, code='invalid_input')
+    def run(db, space, user):
+        try:
+            result = strategy_ai_draft.diagnose_lake_research(db, space, user, task_id, parsed)
+        except ValueError as error:
+            code = str(error)
+            return reply(req, status=404 if code == 'LAKE_RESEARCH_MISSING' else 409, code=code)
+        audit(db, req, 'lake_research_ai_diagnose', user, space)
+        return reply(req, result, 200)
+    return authenticated(req, 'lake_research_ai_diagnose', task_handler=run, permission='trainings.submit')
 
 @router.get('/api/v1/models')
 def list_models(req: Request):

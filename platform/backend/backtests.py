@@ -6,8 +6,8 @@ from sqlalchemy import text
 import synthetic_universe
 
 
-def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=None):
-    if engine not in ("baseline", "qlib", "pit"):
+def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=None, lake_config=None):
+    if engine not in ("baseline", "qlib", "pit", "pit_lake"):
         raise ValueError("INVALID_ENGINE")
     row = db.execute(text("""SELECT id,kind,params,provenance FROM strategies WHERE workspace_id=:space AND id=:id"""),
                      dict(space=space, id=strategy_id)).first()
@@ -16,23 +16,42 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
     if pit_dataset_id is not None and engine != 'pit':
         raise ValueError('PIT_DATASET_NOT_ALLOWED')
     if row.kind in ('valuation_value', 'dsl_rules'):
-        if engine != 'pit':
+        if engine not in ('pit', 'pit_lake'):
             raise ValueError('PIT_ENGINE_REQUIRED')
     elif row.kind != 'close_momentum':
         raise ValueError('STRATEGY_VERSION_REQUIRED')
+    norm_lake = None
     if engine == 'pit':
         if pit_dataset_id is None:
             raise ValueError('PIT_DATASET_REQUIRED')
         if db.execute(text('SELECT 1 FROM pit_datasets WHERE workspace_id=:space AND id=:id'),
                       dict(space=space, id=pit_dataset_id)).first() is None:
             raise ValueError('PIT_DATASET_MISSING')
+    elif engine == 'pit_lake':
+        import pit_lake_reference
+        ref = pit_lake_reference.load_manifest()
+        if not ref:
+            raise ValueError('LAKE_REFERENCE_MISSING')
+        raw_cfg = lake_config if isinstance(lake_config, dict) else {}
+        s_date = str(raw_cfg.get('start_date') or ref['first_session'])[:10]
+        e_date = str(raw_cfg.get('end_date') or ref['last_session'])[:10]
+        if s_date > e_date:
+            raise ValueError('INVALID_DATE_RANGE')
+        if s_date < ref['first_session'] or e_date > ref['last_session']:
+            raise ValueError('LAKE_EXPORT_OUT_OF_COVERAGE')
+        syms = [str(s).strip() for s in (raw_cfg.get('symbols') or []) if str(s).strip()]
+        usize = max(1, min(200, int(raw_cfg.get('universe_size') or 30)))
+        norm_lake = dict(start_date=s_date, end_date=e_date, universe_size=usize)
+        if syms:
+            norm_lake['symbols'] = syms
     existing = db.execute(text("""SELECT t.id,b.strategy_id,b.config FROM tasks t JOIN backtests b ON b.task_id=t.id
         WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='backtest'
           AND t.idempotency_key=:key"""), dict(space=space,user=user,key=key)).first()
     if existing:
         expected_dataset = str(pit_dataset_id) if pit_dataset_id is not None else None
         if (str(existing.strategy_id) != str(strategy_id) or existing.config.get('engine','baseline') != engine
-                or existing.config.get('pit_dataset_id') != expected_dataset):
+                or existing.config.get('pit_dataset_id') != expected_dataset
+                or existing.config.get('lake_config') != norm_lake):
             raise ValueError('IDEMPOTENCY_CONFLICT')
         return str(existing.id), False
     if row.provenance:
@@ -41,10 +60,13 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
             raise ValueError('BACKTEST_EVIDENCE_TOO_SHORT')
         if engine == 'qlib' and len(bars) < row.params['window'] + 3:
             raise ValueError('QLIB_EVIDENCE_COVERAGE_UNAVAILABLE')
-    fingerprint = sha256(f"backtest:v2:{engine}:{strategy_id}:{pit_dataset_id or ''}".encode()).hexdigest()
+    lake_part = json.dumps(norm_lake, sort_keys=True) if norm_lake else ''
+    fingerprint = sha256(f"backtest:v2:{engine}:{strategy_id}:{pit_dataset_id or ''}:{lake_part}".encode()).hexdigest()
     config = dict(schema_version=2, engine=engine)
     if pit_dataset_id:
         config['pit_dataset_id'] = str(pit_dataset_id)
+    if norm_lake:
+        config['lake_config'] = norm_lake
     task = db.scalar(text("""INSERT INTO tasks(workspace_id,owner_id,operation,days,input_hash,idempotency_key)
         VALUES (:space,:user,'backtest',NULL,:fingerprint,:key) RETURNING id"""),
         dict(space=space, user=user, key=key, fingerprint=fingerprint))

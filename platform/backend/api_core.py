@@ -424,14 +424,16 @@ def access_report(req,report_id,download=False):
 class BacktestSubmit(BaseModel, extra='forbid'):
     strategy_id: UUID | None = None
     strategy_version_id: UUID | None = None
-    engine: Literal["baseline", "qlib", "pit"] = "baseline"
+    engine: Literal["baseline", "qlib", "pit", "pit_lake"] = "baseline"
     pit_dataset_id: UUID | None = None
+    lake_config: dict | None = None
 
     @model_validator(mode='after')
     def selection(self):
         if (self.strategy_id is None)==(self.strategy_version_id is None): raise ValueError('choose one strategy reference')
         if self.pit_dataset_id is not None and self.engine!='pit': raise ValueError('PIT_DATASET_NOT_ALLOWED')
-        if self.engine=='pit' and self.strategy_version_id is not None: raise ValueError('PIT_ENGINE_STRATEGY_ID_REQUIRED')
+        if self.lake_config is not None and self.engine!='pit_lake': raise ValueError('LAKE_CONFIG_NOT_ALLOWED')
+        if self.engine in ('pit', 'pit_lake') and self.strategy_version_id is not None: raise ValueError('PIT_ENGINE_STRATEGY_ID_REQUIRED')
         return self
 
 class PredictionBacktestSubmit(BaseModel, extra='forbid'):

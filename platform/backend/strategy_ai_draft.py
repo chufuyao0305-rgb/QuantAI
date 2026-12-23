@@ -416,3 +416,199 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
         ),
         engine_mode=body.mode,
     )
+
+
+def _clamp_int(val, low: int, high: int, fallback: int) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, n))
+
+
+def diagnose_lake_research(db, space, user, task_id, body: DiagnoseRequest) -> dict:
+    """AI-assisted diagnosis & parameter tuning for a completed `lake_research` run.
+
+    Anchors strictly on persisted deterministic `result` metrics (OOS IC/ICIR,
+    rolling window stability, turnover/cost drag, and independent ledger reconciliation).
+    Never auto-submits a new run.
+    """
+    row = db.execute(
+        text(
+            "SELECT t.id, t.status, t.result, r.config AS run_config "
+            "FROM tasks t LEFT JOIN lake_research_runs r ON r.task_id=t.id "
+            "WHERE t.id=:id AND t.workspace_id=:space AND t.operation='lake_research'"
+        ),
+        dict(id=task_id, space=space),
+    ).first()
+    if row is None:
+        raise ValueError('LAKE_RESEARCH_MISSING')
+    if row.status != 'succeeded' or not row.result:
+        raise ValueError('LAKE_RESEARCH_NOT_READY')
+
+    res = row.result
+    run_cfg = row.run_config if isinstance(row.run_config, dict) else {}
+    res_cfg = res.get('config') or {}
+    ds = res.get('dataset') or {}
+    oos = res.get('oos') or {}
+    bt = res.get('backtest') or {}
+    bt_net = bt.get('net') or {}
+    bt_exc = bt.get('excess') or {}
+    recon = res.get('reconciliation') or {}
+    windows = res.get('windows') or []
+
+    win_ics = [
+        float(w['oos']['rank_ic_mean'])
+        for w in windows
+        if isinstance(w.get('oos'), dict) and w['oos'].get('rank_ic_mean') is not None
+    ]
+    mid = len(win_ics) // 2
+    early_ic = round(sum(win_ics[:mid]) / mid, 6) if mid > 0 else None
+    late_ic = round(sum(win_ics[mid:]) / (len(win_ics) - mid), 6) if len(win_ics) > mid and mid > 0 else None
+
+    feat_counts: dict[str, int] = {}
+    for w in windows:
+        for tf in (w.get('top_features') or [])[:3]:
+            name = tf.get('feature')
+            if name:
+                feat_counts[name] = feat_counts.get(name, 0) + 1
+    top_features = [k for k, _ in sorted(feat_counts.items(), key=lambda x: (-x[1], x[0]))[:6]]
+
+    observed = dict(
+        oos_rank_ic=oos.get('rank_ic_mean'),
+        oos_rank_icir=oos.get('rank_icir'),
+        ic_positive_ratio=oos.get('ic_positive_ratio'),
+        total_return=bt.get('total_return'),
+        benchmark_total_return=bt.get('benchmark_total_return'),
+        net_annualized_return=bt_net.get('annualized_return'),
+        excess_annualized_return=bt_exc.get('annualized_return'),
+        excess_ir=bt_exc.get('information_ratio'),
+        max_drawdown=bt_net.get('max_drawdown'),
+        turnover_mean=bt.get('turnover_mean'),
+        cost_total_ratio=bt.get('cost_total_ratio'),
+        reconciliation_passed=bool(recon.get('passed')),
+        equity_max_rel_diff=recon.get('equity_max_rel_diff'),
+        lot_violations=int(recon.get('lot_violations') or 0),
+        fills=int(recon.get('fills') or 0),
+        windows_count=len(windows),
+        early_rank_ic=early_ic,
+        late_rank_ic=late_ic,
+        top_features=top_features,
+    )
+
+    current_config = dict(
+        start_date=str(run_cfg.get('start_date') or ds.get('start_date') or ''),
+        end_date=str(run_cfg.get('end_date') or ds.get('end_date') or ''),
+        universe_size=int(run_cfg.get('universe_size') or (ds.get('universe') or {}).get('size') or 1500),
+        train_sessions=int(run_cfg.get('train_sessions') or res_cfg.get('train_sessions') or 250),
+        valid_sessions=int(run_cfg.get('valid_sessions') or res_cfg.get('valid_sessions') or 60),
+        test_sessions=int(run_cfg.get('test_sessions') or res_cfg.get('test_sessions') or 60),
+        topk=int(run_cfg.get('topk') or res_cfg.get('topk') or 50),
+        n_drop=int(run_cfg.get('n_drop') or res_cfg.get('n_drop') or 5),
+        num_boost_round=int(run_cfg.get('num_boost_round') or (res_cfg.get('lgbm') or {}).get('num_boost_round') or 1000),
+    )
+    suggested = dict(current_config)
+    diagnosis: list[dict] = []
+
+    rank_ic = observed['oos_rank_ic']
+    tot_ret = observed['total_return']
+    bench_ret = observed['benchmark_total_return']
+    mdd = observed['max_drawdown']
+    turnover = observed['turnover_mean']
+    cost_ratio = observed['cost_total_ratio']
+
+    if not observed['reconciliation_passed']:
+        diagnosis.append(dict(
+            code='RECONCILIATION_FAILED',
+            severity='high',
+            summary='独立账本重放对账未通过，需先排查撮合价格、复权因子或 100 股整手规则，再评估策略收益。',
+            evidence=f"passed=False, max_rel={observed['equity_max_rel_diff']}, lot_violations={observed['lot_violations']}",
+        ))
+
+    if (
+        rank_ic is not None and float(rank_ic) >= 0.02
+        and tot_ret is not None and bench_ret is not None and float(tot_ret) < float(bench_ret)
+        and ((turnover is not None and float(turnover) >= 0.10) or (cost_ratio is not None and float(cost_ratio) >= 0.08))
+    ):
+        diagnosis.append(dict(
+            code='COST_DRAG_ALPHA',
+            severity='high',
+            summary='样本外 Rank IC 显著为正但净收益跑输基准，高换手带来的双边交易成本吞噬了 Alpha；建议降低每日换出数 N-Drop 并适度扩大持仓 TopK。',
+            evidence=f'rank_ic={rank_ic}, total_return={tot_ret}, benchmark={bench_ret}, turnover_mean={turnover}, cost_total_ratio={cost_ratio}',
+        ))
+        suggested['n_drop'] = max(1, min(suggested['n_drop'] - 2, max(1, suggested['topk'] // 25)))
+        suggested['topk'] = min(150, suggested['topk'] + 20)
+
+    if mdd is not None and abs(float(mdd)) > 0.25:
+        diagnosis.append(dict(
+            code='HIGH_DRAWDOWN',
+            severity='high',
+            summary='组合最大回撤超过 25%，建议增加持仓分散度（提高 TopK）以平滑单一风格回撤。',
+            evidence=f'max_drawdown={mdd}, topk={current_config["topk"]}',
+        ))
+        suggested['topk'] = min(200, max(suggested['topk'], current_config['topk'] + 20))
+
+    if early_ic is not None and late_ic is not None and early_ic > 0.02 and late_ic < early_ic * 0.7:
+        diagnosis.append(dict(
+            code='ALPHA_DECAY',
+            severity='medium',
+            summary='后半段滚动窗口的样本外 Rank IC 较前半段明显衰减，建议适度缩短训练窗口以加快适应风格切换。',
+            evidence=f'early_rank_ic={early_ic}, late_rank_ic={late_ic}',
+        ))
+        suggested['train_sessions'] = max(120, suggested['train_sessions'] - 50)
+
+    if rank_ic is not None and float(rank_ic) < 0.015:
+        diagnosis.append(dict(
+            code='WEAK_OOS_SIGNAL',
+            severity='medium',
+            summary='样本外 Rank IC 偏弱，建议调整流动性池规模或增加训练轮数以提升截面区分度。',
+            evidence=f'rank_ic={rank_ic}, rank_icir={observed["oos_rank_icir"]}',
+        ))
+        suggested['num_boost_round'] = min(2000, suggested['num_boost_round'] + 200)
+
+    if not diagnosis:
+        diagnosis.append(dict(
+            code='HEALTHY_LAKE_RUN',
+            severity='info',
+            summary='样本外信号与独立账本对账均表现健康，可尝试微调 TopK/N-Drop 做换手-超额前沿对比。',
+            evidence=f'rank_ic={rank_ic}, rank_icir={observed["oos_rank_icir"]}, total_return={tot_ret}',
+        ))
+        suggested['n_drop'] = max(1, suggested['n_drop'] - 1)
+
+    if body.mode == 'live':
+        sys_msg = (
+            '你是量化多因子滚动研究诊断专家。严格基于提供的确定性 observed_metrics 分析全市场 Alpha158 滚动训练与 TopK 回测，'
+            '不得编造或修改 observed_metrics。输出 JSON: {"suggested_config": {"universe_size": int, "train_sessions": int, '
+            '"valid_sessions": int, "test_sessions": int, "topk": int, "n_drop": int, "num_boost_round": int}, "diagnosis_note": "..."}。'
+        )
+        raw = _call_deepseek_json(sys_msg, dict(observed_metrics=observed, current_config=current_config, goal=body.goal))
+        if isinstance(raw, dict):
+            sc = raw.get('suggested_config')
+            if isinstance(sc, dict):
+                suggested['universe_size'] = _clamp_int(sc.get('universe_size'), 100, 3000, suggested['universe_size'])
+                suggested['train_sessions'] = _clamp_int(sc.get('train_sessions'), 120, 750, suggested['train_sessions'])
+                suggested['valid_sessions'] = _clamp_int(sc.get('valid_sessions'), 20, 250, suggested['valid_sessions'])
+                suggested['test_sessions'] = _clamp_int(sc.get('test_sessions'), 20, 250, suggested['test_sessions'])
+                suggested['topk'] = _clamp_int(sc.get('topk'), 10, 300, suggested['topk'])
+                suggested['n_drop'] = _clamp_int(sc.get('n_drop'), 1, min(50, suggested['topk'] - 1), suggested['n_drop'])
+                suggested['num_boost_round'] = _clamp_int(sc.get('num_boost_round'), 50, 3000, suggested['num_boost_round'])
+            if raw.get('diagnosis_note'):
+                diagnosis.append(dict(
+                    code='LLM_INSIGHT',
+                    severity='info',
+                    summary=str(raw['diagnosis_note'])[:400],
+                    evidence=f'model={MODEL}',
+                ))
+
+    if suggested['n_drop'] >= suggested['topk']:
+        suggested['n_drop'] = max(1, suggested['topk'] - 1)
+
+    return dict(
+        mode=body.mode,
+        task_id=str(task_id),
+        observed_metrics=observed,
+        diagnosis=diagnosis,
+        suggested_config=suggested,
+        auto_persisted=False,
+        confirmation_required=True,
+    )
