@@ -517,12 +517,8 @@ def aggregate(db,parent):
                 label=valid['evaluation']['label']
                 weight=Decimal(map_config['quant_weight'])
                 raw_ai_score=valid['evaluation'].get('ai_score') if live else None
-                if raw_ai_score is not None:
-                    ai_component=Decimal(str(raw_ai_score))
-                    score_source='ai_score'
-                else:
-                    ai_component=Decimal(map_config[label])
-                    score_source='session_label_mapping'
+                # Legacy payloads carry no ai_score; absence of score_source means label mapping.
+                ai_component=Decimal(str(raw_ai_score)) if raw_ai_score is not None else Decimal(map_config[label])
                 score=weight*Decimal(str(candidate['quant_score']))+(1-weight)*ai_component
                 q_stance=candidate.get('quant_stance') or ('bullish' if candidate['quant_score']>=60.0 else 'bearish' if candidate['quant_score']<=40.0 else 'neutral')
                 a_stance=(valid['evaluation'].get('ai_stance') if live else None) or {'up_session':'bullish','down_session':'bearish','flat_session':'neutral'}[label]
@@ -533,12 +529,12 @@ def aggregate(db,parent):
                 else:
                     divergence='partial'
                 item.update(ai_status='evaluated',reason=None,label=label,quant_stance=q_stance,ai_stance=a_stance,divergence=divergence,
-                            score_source=score_source,
                             joint_score=float(score.quantize(Decimal('0.000001'),rounding=ROUND_HALF_UP)),citations=valid['evaluation']['citations'])
                 if live:
                     item['assessment']=valid['evaluation']['assessment']
                     if raw_ai_score is not None:
                         item['ai_score']=round(float(raw_ai_score),2)
+                        item['score_source']='ai_score'
                     if 'confidence' in valid['evaluation']:
                         item['confidence']=valid['evaluation']['confidence']
                     if 'key_risks' in valid['evaluation']:
