@@ -435,8 +435,9 @@ def diagnose_lake_research(db, space, user, task_id, body: DiagnoseRequest) -> d
     """
     row = db.execute(
         text(
-            "SELECT t.id, t.status, t.result, r.config AS run_config "
-            "FROM tasks t LEFT JOIN lake_research_runs r ON r.task_id=t.id "
+            "SELECT t.id, t.status, tr.payload AS result, r.config AS run_config "
+            "FROM tasks t LEFT JOIN task_results tr ON tr.task_id=t.id "
+            "LEFT JOIN lake_research_runs r ON r.task_id=t.id "
             "WHERE t.id=:id AND t.workspace_id=:space AND t.operation='lake_research'"
         ),
         dict(id=task_id, space=space),
