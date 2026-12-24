@@ -109,6 +109,18 @@ def _offline_draft(prompt: str, name: str | None) -> dict:
         pb_cap = 1.0 if '破净' in text_low else 3.0
         entry_rules.append(dict(indicator='pb_mrq', op='lt', value=pb_cap))
         rationale.append(f'检测到市净率偏好：添加 PB_MRQ < {pb_cap}。')
+    if any(k in text_low for k in ('roe', '净资产收益率', '高盈利', '质量')):
+        roe_floor = _extract_pct(prompt, ('roe', '净资产收益率')) or 0.10
+        entry_rules.append(dict(indicator='roe', op='gt', value=roe_floor))
+        rationale.append(f'检测到盈利质量偏好：添加 ROE > {roe_floor * 100:.1f}% (按公告日 PIT 生效)。')
+    if any(k in text_low for k in ('成长', '利润增长', '盈利增长', '净利同比', 'yoy')):
+        yoy_floor = _extract_pct(prompt, ('增长', '同比', 'yoy')) or 0.10
+        entry_rules.append(dict(indicator='net_profit_yoy', op='gt', value=yoy_floor))
+        rationale.append(f'检测到成长因子偏好：添加净利润同比 > {yoy_floor * 100:.1f}%。')
+    if any(k in text_low for k in ('低负债', '负债率', '稳健财务')):
+        debt_cap = _extract_pct(prompt, ('负债率', '负债')) or 0.60
+        entry_rules.append(dict(indicator='debt_to_assets', op='lt', value=debt_cap))
+        rationale.append(f'检测到财务稳健偏好：添加资产负债率 < {debt_cap * 100:.1f}%。')
 
     # 3. RSI / mean reversion
     if any(k in text_low for k in ('超卖', '反弹', '反转', 'rsi', '均值回归', 'oversold')):

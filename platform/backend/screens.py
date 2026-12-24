@@ -24,7 +24,8 @@ ALLOWED_FACTORS = frozenset({
     "return_1", "return_5", "return_20", "ma_ratio_5_20",
     "volatility_5", "volume_ratio_5", "rsi_14",
     "pe_ttm", "pb_mrq", "ps_ttm", "pcf_ncf_ttm",
-    "net_profit_yoy", "turnover",
+    "roe", "np_margin", "gp_margin", "net_profit_yoy", "debt_to_assets", "cfo_to_np",
+    "turnover",
 })
 
 
@@ -52,7 +53,10 @@ class Screen(BaseModel, extra="forbid"):
     ps_ttm_max: float | None = None
     pcf_ncf_ttm_min: float | None = None
     pcf_ncf_ttm_max: float | None = None
+    roe_min: float | None = None
     net_profit_yoy_min: float | None = None
+    debt_to_assets_max: float | None = None
+    cfo_to_np_min: float | None = None
 
     min_return_5: float | None = None
     max_return_5: float | None = None
@@ -163,7 +167,13 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
             continue
         if not _in_range(row.get("pcf_ncf_ttm"), rules.get("pcf_ncf_ttm_min"), rules.get("pcf_ncf_ttm_max")):
             continue
+        if not _in_range(row.get("roe"), rules.get("roe_min"), None):
+            continue
         if not _in_range(row.get("net_profit_yoy"), rules.get("net_profit_yoy_min"), None):
+            continue
+        if not _in_range(row.get("debt_to_assets"), None, rules.get("debt_to_assets_max")):
+            continue
+        if not _in_range(row.get("cfo_to_np"), rules.get("cfo_to_np_min"), None):
             continue
         if not _in_range(row.get("return_5"), rules.get("min_return_5"), rules.get("max_return_5")):
             continue

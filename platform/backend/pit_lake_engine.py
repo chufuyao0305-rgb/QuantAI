@@ -68,9 +68,13 @@ def _scan_bars_signature(bars_dir: Path) -> tuple[int, int]:
         return (0, 0)
 
 
-def _lake_signature(root: Path) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Combined (bars, valuations) signature so valuation snapshots auto-invalidate caches."""
-    return (_bars_signature(root / "bars"), _bars_signature(root / "valuations"))
+def _lake_signature(root: Path) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
+    """Combined (bars, valuations, fundamentals) signature so updates auto-invalidate caches."""
+    return (
+        _bars_signature(root / "bars"),
+        _bars_signature(root / "valuations"),
+        _bars_signature(root / "fundamentals"),
+    )
 
 
 def _latest_tdx_day(bars_dir: Path) -> date | None:
@@ -438,7 +442,14 @@ def _attach_metadata(
             pb_mrq=_clean_num(val.get("pb_mrq")),
             ps_ttm=_clean_num(val.get("ps_ttm")),
             pcf_ncf_ttm=_clean_num(val.get("pcf_ncf_ttm")),
+            roe=_clean_num(fund.get("roe")),
+            np_margin=_clean_num(fund.get("np_margin")),
+            gp_margin=_clean_num(fund.get("gp_margin")),
             net_profit_yoy=_clean_num(fund.get("net_profit_yoy")),
+            debt_to_assets=_clean_num(fund.get("debt_to_assets")),
+            cfo_to_np=_clean_num(fund.get("cfo_to_np")),
+            fundamental_report_period=fund.get("report_period"),
+            fundamental_disclosed_at=fund.get("disclosed_at"),
             is_st=is_st,
             suspended=suspended,
             listing_date=listing,
@@ -522,11 +533,19 @@ def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: s
 
 
 def _read_latest_fundamentals_pit(fund_dir: Path, as_of_iso: str, instruments: set[str] | None) -> dict[str, dict]:
-    """Compute latest PIT net_profit_yoy strictly respecting `disclosed_at <= as_of_iso`."""
-    if not fund_dir.exists() or not any(fund_dir.glob("*.parquet")):
-        return {}
-    out: dict[str, dict] = {}
+    """Compute latest PIT quarterly fundamentals strictly respecting `disclosed_at <= as_of_iso`.
+
+    Reads partitioned quarterly files (`_q_*.parquet`) via `pit_fundamentals_lake` (DuckDB)
+    and merges any legacy per-instrument `income` Parquet files for full backward compatibility.
+    """
+    import pit_fundamentals_lake
+
+    out: dict[str, dict] = pit_fundamentals_lake.read_latest_pit(as_of_iso, instruments)
+    if not fund_dir.exists():
+        return out
     for p in fund_dir.glob("*.parquet"):
+        if p.name.startswith("_q_"):
+            continue
         try:
             rows = pq.read_table(p).to_pylist()
         except Exception:
@@ -561,12 +580,14 @@ def _read_latest_fundamentals_pit(fund_dir: Path, as_of_iso: str, instruments: s
                 yoy = (float(latest["net_profit"]) - float(prior["net_profit"])) / abs(float(prior["net_profit"]))
         except (ValueError, TypeError):
             yoy = None
-        out[inst] = dict(
-            report_period=latest_rp,
-            disclosed_at=str(latest["disclosed_at"])[:10],
-            net_profit=float(latest["net_profit"]),
-            net_profit_yoy=yoy,
-        )
+        existing = out.get(inst)
+        if existing is None or latest_rp > str(existing.get("report_period") or ""):
+            out[inst] = dict(
+                report_period=latest_rp,
+                disclosed_at=str(latest["disclosed_at"])[:10],
+                net_profit=float(latest["net_profit"]),
+                net_profit_yoy=yoy,
+            )
     return out
 
 

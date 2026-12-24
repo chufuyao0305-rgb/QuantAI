@@ -497,3 +497,47 @@ def sync_benchmark_inputs(req: Request, body: BenchmarkSyncRequest):
         return reply(req, res)
     return authenticated(req, 'benchmark_sync', task_handler=run, permission='pit.manage')
 
+
+@router.get('/api/v1/market/lake/fundamentals/status')
+def read_lake_fundamentals_status(req: Request):
+    import pit_fundamentals_lake
+    def lookup(db, space, user):
+        return reply(req, pit_fundamentals_lake.status())
+    return authenticated(req, 'lake_fundamentals_status', task_handler=lookup, permission='market.read')
+
+
+class FundamentalsSyncRequest(BaseModel, extra="forbid"):
+    start_year: int = Field(default=2022, ge=2018, le=2030)
+    end_year: int = Field(default=2026, ge=2018, le=2030)
+    force: bool = False
+
+
+@router.post('/api/v1/market/lake/fundamentals/sync')
+def sync_lake_fundamentals(req: Request, body: FundamentalsSyncRequest):
+    import pit_fundamentals_lake
+    def run(db, space, user):
+        if body.end_year < body.start_year:
+            return reply(req, status=422, code='invalid')
+        today = date.today()
+        quarters: list[tuple[int, int]] = []
+        for y in range(body.start_year, body.end_year + 1):
+            for q in (1, 2, 3, 4):
+                q_end = date(y, q * 3, 31 if q in (1, 4) else 30)
+                if q_end <= today:
+                    quarters.append((y, q))
+        res = pit_fundamentals_lake.sync_quarters_eastmoney(quarters, force=body.force)
+        audit(db, req, 'pit_lake_sync_fundamentals', user, space)
+        return reply(req, res)
+    return authenticated(req, 'pit_lake_sync_fundamentals', task_handler=run, permission='pit.manage')
+
+
+@router.get('/api/v1/market/lake/fundamentals/{instrument_id}')
+def read_lake_fundamentals_history(req: Request, instrument_id: str, as_of: str | None = None, limit: int = Query(8, ge=1, le=32)):
+    import pit_fundamentals_lake
+    def lookup(db, space, user):
+        eff_as_of = as_of or date.today().isoformat()
+        rows = pit_fundamentals_lake.read_history_pit(instrument_id, eff_as_of, limit=limit)
+        return reply(req, dict(instrument_id=instrument_id, as_of=eff_as_of, items=rows))
+    return authenticated(req, 'lake_fundamentals_read', task_handler=lookup, permission='market.read')
+
+

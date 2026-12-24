@@ -75,7 +75,7 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
             db, space, inst["local_symbol"], max(limit, 8), pit_backtest.load, market=inst.get("market")
         )
     except Exception:
-        return []
+        bundle = {}
     as_of_iso = str(as_of)[:10]
     items = []
     for row in bundle.get("items") or []:
@@ -90,6 +90,41 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
             summary=row.get("summary") or {},
         ))
     items.sort(key=lambda x: (x["disclosed_at"], str(x.get("report_period") or "")), reverse=True)
+    if items:
+        return items[:limit]
+
+    # Fallback: read strictly PIT quarterly statements from the local PIT fundamentals lake (`disclosed_at <= as_of`).
+    try:
+        import pit_fundamentals_lake
+        raw_market = str(inst.get("market") or "").upper()
+        sym = str(inst.get("local_symbol") or "").strip()
+        if raw_market in ("SH", "SSE", "CN_SH", "SHANGHAI"):
+            ex = "SH"
+        elif raw_market in ("SZ", "SZSE", "CN_SZ", "SHENZHEN"):
+            ex = "SZ"
+        elif raw_market in ("BJ", "BSE", "CN_BJ", "BEIJING"):
+            ex = "BJ"
+        elif len(sym) == 6 and sym.isdigit():
+            ex = "SH" if sym.startswith(("60", "68")) else ("SZ" if sym.startswith(("00", "30")) else ("BJ" if sym.startswith(("43", "83", "87", "92")) else ""))
+        else:
+            ex = ""
+        canon = f"CN:{ex}:{sym}" if ex and len(sym) == 6 else str(inst.get("provider_symbol") or sym)
+        lake_rows = pit_fundamentals_lake.read_history_pit(canon, as_of_iso, limit=limit)
+        for r in lake_rows:
+            items.append(dict(
+                kind="quarterly_pit",
+                report_period=r.get("report_period"),
+                disclosed_at=r.get("disclosed_at"),
+                source_dataset_id=f"pit_fundamentals_lake:{r.get('source') or 'unknown'}",
+                summary={
+                    k: round(float(r[k]), 6)
+                    for k in ("roe", "np_margin", "gp_margin", "net_profit", "revenue", "eps_ttm",
+                              "net_profit_yoy", "revenue_yoy", "equity_yoy", "debt_to_assets", "current_ratio", "cfo_to_np")
+                    if r.get(k) is not None
+                },
+            ))
+    except Exception:
+        pass
     return items[:limit]
 
 

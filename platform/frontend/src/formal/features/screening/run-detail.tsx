@@ -29,6 +29,12 @@ type ScreenCandidate = {
   return_20?: number | null
   pe_ttm?: number | null
   pb_mrq?: number | null
+  roe?: number | null
+  net_profit_yoy?: number | null
+  debt_to_assets?: number | null
+  cfo_to_np?: number | null
+  fundamental_report_period?: string | null
+  fundamental_disclosed_at?: string | null
   composite_score?: number
   dataset_version_id?: string
 }
@@ -136,6 +142,10 @@ export function ScreenRunDetailPage() {
                             { title: '20D Ret', dataIndex: 'return_20', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '—') },
                             { title: 'PE_TTM', dataIndex: 'pe_ttm', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? v.toFixed(2) : '—') },
                             { title: 'PB_MRQ', dataIndex: 'pb_mrq', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? v.toFixed(2) : '—') },
+                            { title: 'ROE', dataIndex: 'roe', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? `${(v * 100).toFixed(2)}%` : '—') },
+                            { title: 'YoY NI', dataIndex: 'net_profit_yoy', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? `${(v * 100).toFixed(1)}%` : '—') },
+                            { title: 'Debt/Asset', dataIndex: 'debt_to_assets', align: 'right', render: (v?: number | null) => (v !== null && v !== undefined ? `${(v * 100).toFixed(1)}%` : '—') },
+                            { title: 'PIT PubDate', dataIndex: 'fundamental_disclosed_at', render: (v?: string | null) => v ?? '—' },
                           ]
                         : [
                             {

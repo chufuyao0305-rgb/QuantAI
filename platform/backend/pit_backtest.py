@@ -231,12 +231,16 @@ def load_from_lake(
         universe_rule = "explicit_symbols"
     else:
         universe_rule = "pit_monthly_trailing_amount"
+    import pit_fundamentals_lake
+    fundamentals = pit_fundamentals_lake.read_range_pit(end.isoformat(), set(universe))
+
     manifest = dict(
         source="pit_lake_tdx",
         start_date=start.isoformat(),
         end_date=end.isoformat(),
         instrument_count=len(universe),
         valuation_source="pit_lake_snapshot_val" if val_by_key else "pit_lake_status_intervals",
+        fundamentals_source="pit_fundamentals_lake" if fundamentals else None,
         restrictions=list(ref.get("restrictions") or ["scraped_public_unlicensed", "personal_only"]),
         reference_built_at=ref.get("built_at"),
         universe_rule=universe_rule,
@@ -244,7 +248,7 @@ def load_from_lake(
     )
     return dict(
         bars=bars,
-        fundamentals=[],
+        fundamentals=fundamentals,
         valuations=valuations,
         universe=universe,
         delisting=delisting,
@@ -471,19 +475,44 @@ def _to_number(value):
 
 
 def fundamental_growth(dataset, as_of):
-    """Disclosure-aligned net-profit (jlr) YoY growth, only rows with disclosed_at <= as_of."""
+    """Disclosure-aligned net-profit YoY growth, only rows with disclosed_at <= as_of.
+
+    Supports both legacy per-snapshot `kind == 'income'` payload rows and flat
+    `pit_fundamentals_lake` rows (which directly carry `net_profit_yoy` / `net_profit`).
+    """
     records = []
-    for row in dataset["fundamentals"]:
-        if row["kind"] != "income":
-            continue
-        payload = json.loads(row["payload"])
-        jlr = _to_number(payload.get("jlr"))
-        if jlr is None:
-            continue
-        records.append(dict(instrument=row["instrument"],
-                            report_period=date.fromisoformat(row["report_period"]),
-                            disclosed_at=date.fromisoformat(row["disclosed_at"]),
-                            jlr=jlr))
+    for row in dataset.get("fundamentals") or []:
+        if "kind" in row:
+            if row.get("kind") != "income":
+                continue
+            payload = json.loads(row["payload"])
+            jlr = _to_number(payload.get("jlr"))
+            if jlr is None:
+                continue
+            records.append(dict(
+                instrument=row["instrument"],
+                report_period=date.fromisoformat(str(row["report_period"])[:10]),
+                disclosed_at=date.fromisoformat(str(row["disclosed_at"])[:10]),
+                jlr=jlr,
+                direct_yoy=None,
+            ))
+        else:
+            inst = row.get("instrument") or row.get("instrument_id")
+            rp = row.get("report_period")
+            pub = row.get("disclosed_at")
+            if not (inst and rp and pub):
+                continue
+            direct_yoy = _to_number(row.get("net_profit_yoy"))
+            jlr = _to_number(row.get("net_profit"))
+            if direct_yoy is None and jlr is None:
+                continue
+            records.append(dict(
+                instrument=inst,
+                report_period=date.fromisoformat(str(rp)[:10]),
+                disclosed_at=date.fromisoformat(str(pub)[:10]),
+                jlr=jlr,
+                direct_yoy=direct_yoy,
+            ))
     records.sort(key=lambda r: (r["instrument"], r["report_period"], r["disclosed_at"]))
 
     latest = {}
@@ -496,10 +525,16 @@ def fundamental_growth(dataset, as_of):
 
     growth = {}
     for instrument, cur in latest.items():
+        if cur["direct_yoy"] is not None:
+            growth[instrument] = round(cur["direct_yoy"], 6)
+            continue
+        if cur["jlr"] is None:
+            growth[instrument] = None
+            continue
         prior_period = date(cur["report_period"].year - 1, cur["report_period"].month, cur["report_period"].day)
         prior_candidates = [r for r in records
                             if r["instrument"] == instrument and r["report_period"] == prior_period
-                            and r["disclosed_at"] <= as_of]
+                            and r["disclosed_at"] <= as_of and r["jlr"] is not None]
         prior = prior_candidates[-1] if prior_candidates else None
         if prior is None or prior["jlr"] == 0:
             growth[instrument] = None

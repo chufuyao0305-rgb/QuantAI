@@ -17,8 +17,15 @@ INDICATORS = (
     "volume_ratio_5",
     "pe_ttm",
     "pb_mrq",
+    "roe",
+    "net_profit_yoy",
+    "debt_to_assets",
+    "cfo_to_np",
 )
-RANK_INDICATORS = ("return_5", "return_20", "ma_ratio_5_20", "rsi_14", "pe_ttm", "pb_mrq")
+RANK_INDICATORS = (
+    "return_5", "return_20", "ma_ratio_5_20", "rsi_14",
+    "pe_ttm", "pb_mrq", "roe", "net_profit_yoy", "debt_to_assets", "cfo_to_np",
+)
 OPS = ("gt", "gte", "lt", "lte")
 
 
@@ -26,6 +33,7 @@ class DslCondition(BaseModel, extra="forbid"):
     indicator: Literal[
         "return_1", "return_5", "return_20", "ma_ratio_5_20",
         "rsi_14", "volatility_5", "volume_ratio_5", "pe_ttm", "pb_mrq",
+        "roe", "net_profit_yoy", "debt_to_assets", "cfo_to_np",
     ]
     op: Literal["gt", "gte", "lt", "lte"]
     value: float
@@ -42,7 +50,10 @@ class DslParams(BaseModel, extra="forbid"):
     entry_logic: Literal["all", "any"] = "all"
     entry_rules: list[DslCondition] = Field(min_length=1, max_length=8)
     exit_rules: list[DslCondition] = Field(default_factory=list, max_length=8)
-    rank_by: Literal["return_5", "return_20", "ma_ratio_5_20", "rsi_14", "pe_ttm", "pb_mrq"] = "return_5"
+    rank_by: Literal[
+        "return_5", "return_20", "ma_ratio_5_20", "rsi_14",
+        "pe_ttm", "pb_mrq", "roe", "net_profit_yoy", "debt_to_assets", "cfo_to_np",
+    ] = "return_5"
     rank_order: Literal["desc", "asc"] = "desc"
     top_n: int = Field(default=3, ge=1, le=20, strict=True)
     hold_days: int = Field(default=5, ge=1, le=60, strict=True)
@@ -70,7 +81,11 @@ def _compare(lhs: float | None, op: str, rhs: float) -> bool:
     return False
 
 
-def _compute_symbol_indicators(series: list[dict], valuations_by_date: dict[str, dict]) -> list[dict]:
+def _compute_symbol_indicators(
+    series: list[dict],
+    valuations_by_date: dict[str, dict],
+    fundamentals_events: list[dict] | None = None,
+) -> list[dict]:
     """Precompute strictly causal per-session indicator dicts for a single instrument."""
     n = len(series)
     closes = [r["close"] for r in series]
@@ -86,11 +101,32 @@ def _compute_symbol_indicators(series: list[dict], valuations_by_date: dict[str,
     val_ptr = 0
     latest_val: dict = {}
 
+    # Track strictly PIT quarterly fundamentals by `disclosed_at <= dt` (restatement-safe).
+    sorted_fund = sorted(
+        [f for f in (fundamentals_events or []) if f.get("disclosed_at") and f.get("report_period")],
+        key=lambda f: (str(f["disclosed_at"])[:10], str(f["report_period"])[:10]),
+    )
+    fund_ptr = 0
+    visible_by_rp: dict[str, dict] = {}
+    latest_fund: dict = {}
+
     for i, row in enumerate(series):
         dt = row["date"]
         while val_ptr < len(sorted_val_dates) and sorted_val_dates[val_ptr] <= dt:
             latest_val = valuations_by_date[sorted_val_dates[val_ptr]]
             val_ptr += 1
+
+        fund_dirty = False
+        while fund_ptr < len(sorted_fund) and str(sorted_fund[fund_ptr]["disclosed_at"])[:10] <= dt:
+            ev = sorted_fund[fund_ptr]
+            rp = str(ev["report_period"])[:10]
+            prev = visible_by_rp.get(rp)
+            if prev is None or str(ev["disclosed_at"])[:10] >= str(prev["disclosed_at"])[:10]:
+                visible_by_rp[rp] = ev
+                fund_dirty = True
+            fund_ptr += 1
+        if fund_dirty and visible_by_rp:
+            latest_fund = visible_by_rp[max(visible_by_rp.keys())]
 
         ind: dict[str, float | None] = {k: None for k in INDICATORS}
         ind["return_1"] = ret1[i]
@@ -134,6 +170,16 @@ def _compute_symbol_indicators(series: list[dict], valuations_by_date: dict[str,
                         ind[vf] = fv
                 except (ValueError, TypeError):
                     pass
+
+        for ff in ("roe", "net_profit_yoy", "debt_to_assets", "cfo_to_np"):
+            raw_f = latest_fund.get(ff)
+            if raw_f is not None:
+                try:
+                    fv = float(raw_f)
+                    if math.isfinite(fv):
+                        ind[ff] = fv
+                except (ValueError, TypeError):
+                    pass
         out.append(ind)
     return out
 
@@ -167,8 +213,14 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
         if sym in val_map and dt:
             val_map[sym][dt] = v
 
+    fund_map: dict[str, list[dict]] = {sym: [] for sym in ordered_symbols}
+    for f in dataset.get("fundamentals") or []:
+        sym = f.get("instrument") or f.get("instrument_id")
+        if sym in fund_map and f.get("disclosed_at") and f.get("report_period"):
+            fund_map[sym].append(f)
+
     indicators_by_sym = {
-        sym: _compute_symbol_indicators(by_instrument[sym], val_map[sym])
+        sym: _compute_symbol_indicators(by_instrument[sym], val_map[sym], fund_map[sym])
         for sym in ordered_symbols
     }
     by_day = {

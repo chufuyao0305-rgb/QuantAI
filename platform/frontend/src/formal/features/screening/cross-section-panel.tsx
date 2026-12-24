@@ -16,7 +16,12 @@ const FACTOR_OPTIONS = [
   { value: 'pe_ttm', zh: '市盈率 PE_TTM (低优填负权重)', en: 'PE_TTM (negative = lower better)' },
   { value: 'pb_mrq', zh: '市净率 PB_MRQ (低优填负权重)', en: 'PB_MRQ (negative = lower better)' },
   { value: 'ps_ttm', zh: '市销率 PS_TTM', en: 'PS_TTM' },
-  { value: 'net_profit_yoy', zh: '净利润同比 (net_profit_yoy)', en: 'Net Profit YoY' },
+  { value: 'roe', zh: '净资产收益率 ROE (PIT季报)', en: 'ROE (PIT Quarterly)' },
+  { value: 'net_profit_yoy', zh: '净利润同比 (PIT季报)', en: 'Net Profit YoY (PIT)' },
+  { value: 'debt_to_assets', zh: '资产负债率 (低优填负权重)', en: 'Debt/Assets (negative = lower better)' },
+  { value: 'cfo_to_np', zh: '经营现金流/净利润 (盈利质量)', en: 'CFO/Net Profit' },
+  { value: 'np_margin', zh: '销售净利率 (np_margin)', en: 'Net Profit Margin' },
+  { value: 'gp_margin', zh: '毛利率 (gp_margin)', en: 'Gross Margin' },
   { value: 'volume_ratio_5', zh: '5日量比 (volume_ratio_5)', en: '5D Volume Ratio' },
   { value: 'ma_ratio_5_20', zh: '均线偏离 MA5/MA20', en: 'MA5/MA20 Ratio' },
   { value: 'volatility_5', zh: '5日波动率 (低波填负权重)', en: '5D Volatility (negative = low vol)' },
@@ -35,12 +40,13 @@ const PRESETS: Record<string, { zh: string; en: string; weights: { factor: strin
     ],
   },
   growth_quality: {
-    zh: '成长质量',
-    en: 'Growth Quality',
+    zh: '质量价值 (低PE+高ROE)',
+    en: 'Quality Value (PE + ROE)',
     weights: [
-      { factor: 'net_profit_yoy', weight: 0.5 },
-      { factor: 'volatility_5', weight: -0.2 },
-      { factor: 'ma_ratio_5_20', weight: 0.3 },
+      { factor: 'pe_ttm', weight: -0.35 },
+      { factor: 'roe', weight: 0.35 },
+      { factor: 'net_profit_yoy', weight: 0.2 },
+      { factor: 'debt_to_assets', weight: -0.1 },
     ],
   },
   mean_reversion: {
@@ -69,7 +75,9 @@ export function CrossSectionScreenPanel({ onSubmitted }: { onSubmitted: () => vo
   const [peMin, setPeMin] = useState<number | null>(0)
   const [peMax, setPeMax] = useState<number | null>(40)
   const [pbMax, setPbMax] = useState<number | null>(null)
+  const [roeMin, setRoeMin] = useState<number | null>(null)
   const [yoyMin, setYoyMin] = useState<number | null>(null)
+  const [debtMax, setDebtMax] = useState<number | null>(null)
   const [ret20Min, setRet20Min] = useState<number | null>(null)
   const [volRatioMin, setVolRatioMin] = useState<number | null>(null)
 
@@ -88,7 +96,7 @@ export function CrossSectionScreenPanel({ onSubmitted }: { onSubmitted: () => vo
 
   useEffect(() => {
     submitKey.current = crypto.randomUUID()
-  }, [source, pitDatasetId, asOf, exchanges.join(','), excludeSt, excludeSuspended, peMin, peMax, pbMax, yoyMin, ret20Min, volRatioMin, standardize, topN, JSON.stringify(weights)])
+  }, [source, pitDatasetId, asOf, exchanges.join(','), excludeSt, excludeSuspended, peMin, peMax, pbMax, roeMin, yoyMin, debtMax, ret20Min, volRatioMin, standardize, topN, JSON.stringify(weights)])
 
   function applyPreset(key: string) {
     const preset = PRESETS[key]
@@ -135,7 +143,9 @@ export function CrossSectionScreenPanel({ onSubmitted }: { onSubmitted: () => vo
       if (peMin !== null) payload.pe_ttm_min = peMin
       if (peMax !== null) payload.pe_ttm_max = peMax
       if (pbMax !== null) payload.pb_mrq_max = pbMax
+      if (roeMin !== null) payload.roe_min = roeMin
       if (yoyMin !== null) payload.net_profit_yoy_min = yoyMin
+      if (debtMax !== null) payload.debt_to_assets_max = debtMax
       if (ret20Min !== null) payload.min_return_20 = ret20Min
       if (volRatioMin !== null) payload.min_volume_ratio_5 = volRatioMin
 
@@ -216,27 +226,35 @@ export function CrossSectionScreenPanel({ onSubmitted }: { onSubmitted: () => vo
       </Row>
 
       <Row gutter={[12, 12]} style={{ marginTop: 12 }}>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>PE_TTM ≥</div>
           <InputNumber style={{ width: '100%' }} value={peMin} onChange={setPeMin} placeholder="0" disabled={busy} />
         </Col>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>PE_TTM ≤</div>
           <InputNumber style={{ width: '100%' }} value={peMax} onChange={setPeMax} placeholder="40" disabled={busy} />
         </Col>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>PB_MRQ ≤</div>
           <InputNumber style={{ width: '100%' }} value={pbMax} onChange={setPbMax} placeholder="5.0" disabled={busy} />
         </Col>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
+          <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? 'ROE ≥ (PIT)' : 'ROE ≥ (PIT)'}</div>
+          <InputNumber style={{ width: '100%' }} step={0.02} value={roeMin} onChange={setRoeMin} placeholder="0.10" disabled={busy} />
+        </Col>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? '净利同比 ≥' : 'Net Profit YoY ≥'}</div>
           <InputNumber style={{ width: '100%' }} step={0.05} value={yoyMin} onChange={setYoyMin} placeholder="0.10" disabled={busy} />
         </Col>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
+          <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? '资产负债率 ≤' : 'Debt/Assets ≤'}</div>
+          <InputNumber style={{ width: '100%' }} step={0.05} value={debtMax} onChange={setDebtMax} placeholder="0.60" disabled={busy} />
+        </Col>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? '20日动量 ≥' : '20D Return ≥'}</div>
           <InputNumber style={{ width: '100%' }} step={0.02} value={ret20Min} onChange={setRet20Min} placeholder="-0.10" disabled={busy} />
         </Col>
-        <Col xs={12} md={4}>
+        <Col xs={12} md={3}>
           <div className="qa-small qa-dim" style={{ marginBottom: 4 }}>{zh ? '5日量比 ≥' : '5D Vol Ratio ≥'}</div>
           <InputNumber style={{ width: '100%' }} step={0.1} value={volRatioMin} onChange={setVolRatioMin} placeholder="1.0" disabled={busy} />
         </Col>
