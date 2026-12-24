@@ -425,14 +425,55 @@ def test_pit_real_ashare_paper_account_limit_up_stamp_duty_and_portfolio_rebalan
     bar_001 = next(b for b in current['bars'] if b['instrument_id'] == 'CN:SZ:000001')
     assert bar_001['buy_blocked'] is True and not step2['result']['fills']
 
-    # Session 2 -> 3 (2024-01-05): T+1 now satisfied -> sell CN:SH:600519 (hfq price=103.0, qty=400 -> notional 41200)
-    # Commission = max(5, 41200 * 0.0003) = 12.36; Stamp duty (0.05%) = 20.60; Total fee = 32.96!
-    assert order(client, acct, instrument='CN:SH:600519', side='sell', quantity=400, limit_price='100', tif='DAY').status_code == 201
+    # Session 2 -> 3 (2024-01-05): T+1 now satisfied -> sell CN:SH:600519
+    # Window-rebased hfq starts at nominal 50.0 (factor=2.0 constant in window -> session 3 open=51.5)
+    assert order(client, acct, instrument='CN:SH:600519', side='sell', quantity=400, limit_price='50', tif='DAY').status_code == 201
     current, step3 = advance(client, acct)
     sell_fill = step3['result']['fills'][0]
     assert sell_fill['instrument'] == 'CN:SH:600519' and sell_fill['side'] == 'sell'
+    assert D(sell_fill['price']) == D('51.500000')
     expected_notional = D(sell_fill['price']) * sell_fill['quantity']
     expected_fee = (max(D('5'), expected_notional * D('0.0003')) + expected_notional * D('0.0005')).quantize(D('.000001'))
     assert D(sell_fill['fee']) == expected_fee
     # Full cryptographic audit passes on read
     assert read(client, acct)['can_advance'] is False
+
+
+def test_pit_paper_rebases_hfq_to_first_session_nominal_and_preserves_ex_div_continuity(client):
+    """High cumulative historical hfq factors (e.g., 10x) must rebase to nominal CNY on session 0
+    while keeping in-window ex-dividend/split transitions smooth and lookahead-free."""
+    from datetime import date
+    import pit_data
+
+    space, _ = sign_in(client)
+    rule = post(client, 'paper-rules', dict(name='CN Rebase Rule', fee_rate='0.0003', minimum_fee='5', participation='0.25')).json()['data']
+
+    # Day 1: raw=40.0, hfq factor=10.0 (unrebased hfq=400 -> 40k/lot; rebased=40.0 -> 4k/lot)
+    # Day 2: 2-for-1 split + 2% real gain -> raw=20.4, hfq factor=20.0 -> rebased=40.8 (+2.0%, no false -49% crash)
+    bars = [
+        dict(instrument='CN:SH:600036', date='2024-01-02', open=40.0, high=40.5, low=39.5, close=40.0, volume_shares=50000, amount_cny=2000000.0, available_at='2024-01-02T15:00:00+08:00'),
+        dict(instrument='CN:SH:600036', date='2024-01-03', open=20.4, high=20.6, low=20.2, close=20.4, volume_shares=100000, amount_cny=2040000.0, available_at='2024-01-03T15:00:00+08:00'),
+    ]
+    factors = {
+        'CN:SH:600036': dict(hfq=[dict(date='2024-01-03', factor=20.0), dict(date='2024-01-02', factor=10.0)], qfq=[]),
+    }
+    prepared = pit_data.build(
+        bars, [], [dict(instrument_id='CN:SH:600036', listing_date=date(2002, 4, 9))],
+        date(2024, 1, 2), date(2024, 1, 3), factors, requests_used=1,
+    )
+    with engine.begin() as db:
+        pit_id = pit_data.store(db, space, prepared)
+
+    res = post(client, 'paper-accounts', dict(name='Rebased HFQ Paper', rule_id=rule['id'], initial_cash='20000', pit_dataset_id=pit_id))
+    assert res.status_code == 201
+    acct = res.json()['data']
+    assert acct['price_basis'] == 'hfq'
+    # Session 0 trades at nominal 40.0 -> 20,000 CNY can afford 400 shares (4 lots), impossible under unrebased 400/sh!
+    bar0 = acct['bars'][0]
+    assert bar0['close'] == 40.0
+    assert order(client, acct, instrument='CN:SH:600036', side='buy', quantity=400, limit_price='42', tif='DAY').status_code == 201
+    current, step1 = advance(client, acct)
+    assert len(step1['result']['fills']) == 1
+    assert D(step1['result']['fills'][0]['price']) == D('40.800000')
+    pos = next(p for p in current['positions'] if p['instrument'] == 'CN:SH:600036')
+    assert pos['quantity'] == 400 and D(pos['market_value']) == D('16320.000000')

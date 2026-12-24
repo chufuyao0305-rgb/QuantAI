@@ -69,16 +69,29 @@ def _build_pit_snapshot(db,space,pit_dataset_id,max_sessions=None):
     for sym in symbols:
         inst_map=by_inst[sym]
         first_day=min(inst_map.keys())
-        prev_close=float(inst_map[first_day]['close'])
-        prev_raw_close=float(inst_map[first_day].get('raw_close',prev_close))
+        first_bar=inst_map[first_day]
+        # Causal window rebase for hfq: divide by the first session's hfq factor so session 0 trades
+        # at nominal CNY (100-share lot affordability matches real A-share cash) while subsequent
+        # in-window corporate actions remain smooth and lookahead-free.
+        rebase_div=1.0
+        if price_basis=='hfq':
+            raw_f=float(first_bar.get('adj_factor') or 0.0)
+            if raw_f>0:
+                rebase_div=raw_f
+            else:
+                fc=float(first_bar['close']); frc=float(first_bar.get('raw_close',fc))
+                if fc>0 and frc>0:
+                    rebase_div=fc/frc
+        prev_close=float(first_bar['close'])/rebase_div
+        prev_raw_close=float(first_bar.get('raw_close',first_bar['close']))
         seen_first=False
         for day in all_dates:
             raw_bar=inst_map.get(day)
             if raw_bar is not None:
-                c=round(float(raw_bar['close']),4)
-                o=round(float(raw_bar['open']),4)
-                h=round(float(raw_bar['high']),4)
-                l=round(float(raw_bar['low']),4)
+                c=round(float(raw_bar['close'])/rebase_div,4)
+                o=round(float(raw_bar['open'])/rebase_div,4)
+                h=round(float(raw_bar['high'])/rebase_div,4)
+                l=round(float(raw_bar['low'])/rebase_div,4)
                 raw_open=float(raw_bar.get('raw_open',o))
                 raw_close=float(raw_bar.get('raw_close',c))
                 vol=max(100,int(raw_bar.get('volume') or raw_bar.get('volume_shares') or 0))
@@ -96,7 +109,8 @@ def _build_pit_snapshot(db,space,pit_dataset_id,max_sessions=None):
                 bars.append(dict(instrument_id=sym,date=day,open=p,high=p,low=p,close=p,volume=0,
                                  suspended=True,buy_blocked=True,sell_blocked=True))
     return dict(version='paper-pit-cn-v1',synthetic=False,pit_dataset_id=str(pit_dataset_id),
-                price_basis=price_basis,dates=all_dates,bars=bars,limitations=REAL_PIT_LIMITATIONS)
+                price_basis=price_basis,hfq_base='first_session_nominal' if price_basis=='hfq' else None,
+                dates=all_dates,bars=bars,limitations=REAL_PIT_LIMITATIONS)
 
 
 class Rule(BaseModel,extra='forbid'):
