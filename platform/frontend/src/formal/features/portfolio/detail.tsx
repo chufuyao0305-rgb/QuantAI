@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLoad, Loadable, Panel, KpiCard, KpiRow } from '../../kit'
 import { FormalPage, Guard } from '../../components'
-import { Space, Descriptions, Alert, Table, Tag, Select } from 'antd'
+import { Space, Descriptions, Alert, Table, Tag, Select, InputNumber } from 'antd'
 import { Link, useParams } from 'react-router-dom'
 import { BackLink, short, term } from '../shared'
 
@@ -82,6 +82,51 @@ type PortfolioAttribution = {
   } | null
 }
 
+type PortfolioRisk = {
+  sessions: number
+  weight_source: string
+  metrics: {
+    annual_return: number | null
+    annual_volatility: number | null
+    sharpe: number | null
+    max_drawdown: number | null
+    var_95_1d: number | null
+    cvar_95_1d: number | null
+    hhi: number | null
+    effective_n: number | null
+    diversification_ratio: number | null
+  }
+  industry_exposure?: {
+    status: string
+    as_of: string | null
+    classified_weight: number
+    hhi_industry: number | null
+    items: { l1_code: string; l1_name: string; weight: number; symbols: string[] }[]
+  } | null
+  risk_contributions: {
+    instrument: string
+    weight: number
+    annual_volatility: number
+    risk_contribution_pct: number
+  }[]
+}
+
+type OptimizeSide = {
+  weights: Record<string, number>
+  annual_volatility: number
+  risk_contributions: Record<string, number>
+  max_weight: number
+}
+
+type PortfolioOptimize = {
+  method: 'risk_parity' | 'min_variance'
+  sessions: number
+  symbols: string[]
+  max_weight_limit: number | null
+  current: OptimizeSide
+  proposed: OptimizeSide
+}
+
 const BENCHMARK_OPTIONS = [
   { value: '000300', label: '000300 · 沪深300' },
   { value: '000905', label: '000905 · 中证500' },
@@ -95,14 +140,25 @@ function pct(v: number | null | undefined, digits = 2): string {
   return `${sign}${(v * 100).toFixed(digits)}%`
 }
 
+function pctPlain(v: number | null | undefined, digits = 2): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return '—'
+  return `${(v * 100).toFixed(digits)}%`
+}
+
 function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
   const { tn, tf, t } = useLabels()
   const { i18n } = useTranslation()
   const zh = i18n.language !== 'en'
   const [benchmark, setBenchmark] = useState('000300')
+  const [optMethod, setOptMethod] = useState<'risk_parity' | 'min_variance'>('risk_parity')
+  const [optMaxWeight, setOptMaxWeight] = useState<number>(0.5)
   const detail = useLoad<Portfolio>('portfolios/' + portfolioId)
   const targets = useLoad<{ items: PortfolioTarget[] }>('portfolios/' + portfolioId + '/targets')
   const plans = useLoad<{ items: RebalancePlan[] }>('portfolios/' + portfolioId + '/plans')
+  const risk = useLoad<PortfolioRisk>('portfolios/' + portfolioId + '/risk')
+  const optimize = useLoad<PortfolioOptimize>(
+    `portfolios/${portfolioId}/optimize?method=${optMethod}&max_weight=${optMaxWeight}`,
+  )
   const attribution = useLoad<PortfolioAttribution>(
     `portfolios/${portfolioId}/attribution?benchmark=${benchmark}&fetch=false`,
   )
@@ -149,6 +205,196 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
               )}
             </Loadable>
           </Panel>
+        <Panel title={zh ? '组合风险敞口与行业集中度' : 'Portfolio Risk & Industry Exposure'} testId="portfolio-risk">
+          {risk.error === 'PORTFOLIO_HISTORY_TOO_SHORT' || risk.error === 'PORTFOLIO_NO_TARGETS' ? (
+            <Alert
+              type="info"
+              showIcon
+              message={zh ? `暂无法计算风险指标（${risk.error}）` : `Risk metrics unavailable (${risk.error})`}
+              description={
+                zh
+                  ? '请确保组合已配置目标权重且关联模拟账户的 PIT 数据集包含足够的历史交易日。'
+                  : 'Ensure the portfolio has target weights and sufficient PIT history sessions.'
+              }
+            />
+          ) : (
+            <Loadable loading={risk.loading} error={risk.error} reload={risk.reload}>
+              {risk.data && (
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <KpiRow>
+                    <KpiCard
+                      label={zh ? '年化波动率' : 'Annual Volatility'}
+                      value={pctPlain(risk.data.metrics.annual_volatility)}
+                      foot={`${zh ? '最大回撤' : 'Max DD'} ${pct(risk.data.metrics.max_drawdown)}`}
+                      testId="risk-annual-vol"
+                    />
+                    <KpiCard
+                      label={zh ? '1日 VaR (95%)' : '1D VaR (95%)'}
+                      value={pctPlain(risk.data.metrics.var_95_1d)}
+                      foot={`CVaR95 ${pctPlain(risk.data.metrics.cvar_95_1d)}`}
+                    />
+                    <KpiCard
+                      label={zh ? '申万行业 HHI' : 'SW Industry HHI'}
+                      value={
+                        risk.data.industry_exposure?.hhi_industry != null
+                          ? risk.data.industry_exposure.hhi_industry.toFixed(4)
+                          : '—'
+                      }
+                      foot={
+                        risk.data.industry_exposure
+                          ? `${zh ? '已分类覆盖' : 'Classified'} ${pctPlain(risk.data.industry_exposure.classified_weight, 1)}`
+                          : undefined
+                      }
+                    />
+                    <KpiCard
+                      label={zh ? '分散化比率' : 'Diversification Ratio'}
+                      value={
+                        risk.data.metrics.diversification_ratio != null
+                          ? risk.data.metrics.diversification_ratio.toFixed(2)
+                          : '—'
+                      }
+                      foot={`${zh ? '有效持股数' : 'Eff N'} ${risk.data.metrics.effective_n?.toFixed(2) ?? '—'} · ${risk.data.sessions}${zh ? ' 交易日' : ' sessions'}`}
+                    />
+                  </KpiRow>
+                  {risk.data.industry_exposure && risk.data.industry_exposure.items.length > 0 && (
+                    <Table<{ l1_code: string; l1_name: string; weight: number; symbols: string[] }>
+                      className="qa-table"
+                      rowKey="l1_code"
+                      size="small"
+                      pagination={false}
+                      dataSource={risk.data.industry_exposure.items}
+                      columns={[
+                        { title: zh ? '申万一级行业' : 'SW L1 Industry', dataIndex: 'l1_name' },
+                        { title: zh ? '行业权重' : 'Weight', dataIndex: 'weight', align: 'right', render: (v: number) => pctPlain(v) },
+                        { title: zh ? '成分股' : 'Symbols', dataIndex: 'symbols', render: (s: string[]) => s.join(', ') },
+                      ]}
+                    />
+                  )}
+                  <Table<{ instrument: string; weight: number; annual_volatility: number; risk_contribution_pct: number }>
+                    className="qa-table"
+                    rowKey="instrument"
+                    size="small"
+                    pagination={false}
+                    dataSource={risk.data.risk_contributions}
+                    columns={[
+                      { title: zh ? '证券代码' : 'Instrument', dataIndex: 'instrument' },
+                      { title: zh ? '当前权重' : 'Weight', dataIndex: 'weight', align: 'right', render: (v: number) => pctPlain(v) },
+                      { title: zh ? '个股年化波动率' : 'Asset Vol', dataIndex: 'annual_volatility', align: 'right', render: (v: number) => pctPlain(v) },
+                      { title: zh ? '风险贡献占比' : 'Risk Contrib', dataIndex: 'risk_contribution_pct', align: 'right', render: (v: number) => pctPlain(v) },
+                    ]}
+                  />
+                </Space>
+              )}
+            </Loadable>
+          )}
+        </Panel>
+        <Panel
+          title={zh ? '组合权重优化测算' : 'Portfolio Weight Optimization'}
+          extra={
+            <Space size="small">
+              <Select<'risk_parity' | 'min_variance'>
+                size="small"
+                value={optMethod}
+                onChange={setOptMethod}
+                style={{ width: 150 }}
+                aria-label={zh ? '优化方法' : 'Optimization method'}
+                options={[
+                  { value: 'risk_parity', label: zh ? '风险平价 (RP)' : 'Risk Parity' },
+                  { value: 'min_variance', label: zh ? '最小方差 (MinVar)' : 'Min Variance' },
+                ]}
+              />
+              {optMethod === 'min_variance' && (
+                <InputNumber
+                  size="small"
+                  min={0.25}
+                  max={1}
+                  step={0.05}
+                  value={optMaxWeight}
+                  onChange={(v) => {
+                    if (typeof v === 'number' && v >= 0.25 && v <= 1) setOptMaxWeight(v)
+                  }}
+                  style={{ width: 92 }}
+                  addonBefore={zh ? '上限' : 'Cap'}
+                  aria-label={zh ? '单股权重上限' : 'Max weight cap'}
+                />
+              )}
+            </Space>
+          }
+          testId="portfolio-optimize"
+        >
+          {optimize.error === 'PORTFOLIO_HISTORY_TOO_SHORT' ? (
+            <Alert
+              type="info"
+              showIcon
+              message={zh ? '历史交易日不足，暂无法进行协方差权重优化（PORTFOLIO_HISTORY_TOO_SHORT）' : 'Insufficient history for covariance optimization (PORTFOLIO_HISTORY_TOO_SHORT)'}
+              description={
+                zh
+                  ? '协方差矩阵估计需要较长的历史交易日窗口（如 20+ 交易日）；较短窗口的组合可先参考上方风险敞口与下方 Brinson 归因。'
+                  : 'Covariance optimization requires a longer historical trading window (20+ sessions).'
+              }
+            />
+          ) : (
+            <Loadable loading={optimize.loading} error={optimize.error} reload={optimize.reload}>
+              {optimize.data && (
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <KpiRow>
+                    <KpiCard
+                      label={zh ? '当前年化波动率' : 'Current Volatility'}
+                      value={pctPlain(optimize.data.current.annual_volatility)}
+                    />
+                    <KpiCard
+                      label={zh ? '优化后年化波动率' : 'Optimized Volatility'}
+                      value={pctPlain(optimize.data.proposed.annual_volatility)}
+                      testId="optimize-proposed-vol"
+                    />
+                    <KpiCard
+                      label={zh ? '波动率变化' : 'Volatility Delta'}
+                      value={pct(optimize.data.proposed.annual_volatility - optimize.data.current.annual_volatility)}
+                    />
+                    <KpiCard
+                      label={zh ? '样本窗口' : 'Sample Window'}
+                      value={`${optimize.data.sessions}${zh ? ' 交易日' : ' sessions'}`}
+                      foot={optMethod === 'risk_parity' ? (zh ? '目标：等风险贡献' : 'Target: Equal Risk') : `${zh ? '单股上限' : 'Cap'} ${pctPlain(optMaxWeight, 0)}`}
+                    />
+                  </KpiRow>
+                  <Table<{
+                    symbol: string
+                    curW: number
+                    propW: number
+                    deltaW: number
+                    curRC: number
+                    propRC: number
+                  }>
+                    className="qa-table"
+                    rowKey="symbol"
+                    size="small"
+                    pagination={false}
+                    dataSource={optimize.data.symbols.map((symbol) => {
+                      const curW = optimize.data!.current.weights[symbol] ?? 0
+                      const propW = optimize.data!.proposed.weights[symbol] ?? 0
+                      return {
+                        symbol,
+                        curW,
+                        propW,
+                        deltaW: propW - curW,
+                        curRC: optimize.data!.current.risk_contributions[symbol] ?? 0,
+                        propRC: optimize.data!.proposed.risk_contributions[symbol] ?? 0,
+                      }
+                    })}
+                    columns={[
+                      { title: zh ? '证券代码' : 'Symbol', dataIndex: 'symbol' },
+                      { title: zh ? '当前权重' : 'Current Wt', dataIndex: 'curW', align: 'right', render: (v: number) => pctPlain(v) },
+                      { title: zh ? '建议权重' : 'Proposed Wt', dataIndex: 'propW', align: 'right', render: (v: number) => pctPlain(v) },
+                      { title: zh ? '权重调整' : 'Delta', dataIndex: 'deltaW', align: 'right', render: (v: number) => pct(v) },
+                      { title: zh ? '当前风险贡献' : 'Current RC', dataIndex: 'curRC', align: 'right', render: (v: number) => pctPlain(v) },
+                      { title: zh ? '优化后风险贡献' : 'Proposed RC', dataIndex: 'propRC', align: 'right', render: (v: number) => pctPlain(v) },
+                    ]}
+                  />
+                </Space>
+              )}
+            </Loadable>
+          )}
+        </Panel>
         <Panel
           title={zh ? '基准对比与 Brinson 行业归因' : 'Benchmark & Brinson Sector Attribution'}
           extra={
