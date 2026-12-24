@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Alert, Button, Input, Select, Switch, Table } from 'antd'
+import { Alert, Button, Input, Select, Space, Switch, Table, Tag } from 'antd'
+import { ThunderboltOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
@@ -7,7 +8,32 @@ import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
 import { fmtCnTime } from '../shared'
 
-type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'news_import' | 'alert_evaluate'
+type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'daily_signal_push' | 'news_import' | 'alert_evaluate'
+type SignalItem = {
+  instrument_id: string
+  name: string
+  industry?: string | null
+  score: number
+  close?: number | null
+  pe_ttm?: number | null
+  roe?: number | null
+  debt_to_assets?: number | null
+  fundamental_disclosed_at?: string | null
+}
+type SignalDigest = {
+  id: string
+  as_of: string
+  strategy_id: string | null
+  strategy_name: string
+  strategy_kind: string
+  universe_size: number
+  top_n: number
+  signals: SignalItem[]
+  added: string[]
+  dropped: string[]
+  webhook_results: { webhook_id: string; name?: string; channel: string; ok: boolean; detail: string }[]
+  created_at: string | null
+}
 type Schedule = {
   kind: ScheduleKind
   days: number
@@ -34,10 +60,33 @@ export function TaskSchedulesPage() {
   const { api, onExpired } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules', 'audit.summary')
   const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts', 'paper.manage')
+  const digests = useLoad<{ items: SignalDigest[] }>('signals/daily?limit=10', 'strategies.read')
   const [saving, setSaving] = useState<string>()
+  const [runningSignals, setRunningSignals] = useState(false)
+  const [signalNotice, setSignalNotice] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
   const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
+
+  async function triggerDailySignals() {
+    setRunningSignals(true)
+    setSignalNotice(undefined)
+    try {
+      const res = await api<{ count: number; digests: SignalDigest[] }>('signals/daily/run', {
+        top_n: 10,
+        universe_size: 200,
+        run_deployments: true,
+        push_webhook: true,
+      }, undefined, 'POST')
+      setSignalNotice(`已生成 ${res.count} 份盘后 PIT 策略信号摘要（并完成启用的 Webhook 推送）`)
+      digests.reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setError(true)
+    } finally {
+      setRunningSignals(false)
+    }
+  }
 
   const scheduleLabel = (row: Schedule) => t('completion.schedule.' + row.kind)
 
@@ -187,6 +236,47 @@ export function TaskSchedulesPage() {
                         </div>
                       )
                     }
+                    if (row.kind === 'daily_signal_push') {
+                      const topN = Number(params.top_n ?? 10)
+                      const usize = Number(params.universe_size ?? 300)
+                      const pushWh = params.push_webhook !== false
+                      return (
+                        <div className="formal-toolbar">
+                          <span className="qa-small">Top</span>
+                          <Input
+                            style={{ width: 64 }}
+                            type="number"
+                            min={1}
+                            max={50}
+                            disabled={saving !== undefined}
+                            aria-label="daily-signal-top-n"
+                            value={topN}
+                            onChange={(e) => setParam(row, 'top_n', Number(e.target.value) || 10)}
+                          />
+                          <span className="qa-small">池</span>
+                          <Input
+                            style={{ width: 78 }}
+                            type="number"
+                            min={30}
+                            max={1500}
+                            disabled={saving !== undefined}
+                            aria-label="daily-signal-universe"
+                            value={usize}
+                            onChange={(e) => setParam(row, 'universe_size', Number(e.target.value) || 300)}
+                          />
+                          <Switch
+                            size="small"
+                            checked={pushWh}
+                            disabled={saving !== undefined}
+                            onChange={(v) => setParam(row, 'push_webhook', v)}
+                          />
+                          <span className="qa-small">Webhook</span>
+                          <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
+                            {t('completion.scheduleSaveParams')}
+                          </Button>
+                        </div>
+                      )
+                    }
                     return <span className="qa-dim">—</span>
                   },
                 },
@@ -259,6 +349,93 @@ export function TaskSchedulesPage() {
                       onChange={(enabled) => void save(row, { enabled })}
                     />
                   ),
+                },
+              ]}
+            />
+          </Loadable>
+        </Panel>
+
+        <Panel
+          title="盘后自动策略信号日报（PIT 数据湖 · Webhook 推送）"
+          testId="daily-signal-digests"
+          extra={
+            <Space size={8}>
+              <Link to="/alerts/notifications">配置 Webhook 通道</Link>
+              <Button
+                type="primary"
+                size="small"
+                icon={<ThunderboltOutlined />}
+                loading={runningSignals}
+                onClick={() => void triggerDailySignals()}
+              >
+                立即生成今日信号并推送
+              </Button>
+            </Space>
+          }
+        >
+          {signalNotice && <Alert type="success" showIcon message={signalNotice} style={{ marginBottom: 12 }} />}
+          <Loadable {...digests}>
+            <Table<SignalDigest>
+              size="small"
+              rowKey="id"
+              pagination={{ pageSize: 5 }}
+              dataSource={digests.data?.items ?? []}
+              columns={[
+                { title: '基准收盘日', dataIndex: 'as_of', width: 110 },
+                {
+                  title: '策略名称',
+                  render: (_, r) => (
+                    <Space size={6}>
+                      <span>{r.strategy_name}</span>
+                      <Tag>{r.strategy_kind}</Tag>
+                    </Space>
+                  ),
+                },
+                {
+                  title: 'Top 入选标的 (PIT 零前瞻)',
+                  render: (_, r) => (
+                    <Space size={[4, 4]} wrap>
+                      {(r.signals ?? []).slice(0, 6).map((s) => (
+                        <Tag key={s.instrument_id} color="blue">
+                          {s.instrument_id.replace('CN:', '')} {s.name}
+                          {s.roe != null ? ` · ROE ${(s.roe * 100).toFixed(1)}%` : ''}
+                          {s.pe_ttm != null ? ` · PE ${s.pe_ttm.toFixed(1)}` : ''}
+                        </Tag>
+                      ))}
+                      {(r.signals ?? []).length === 0 && <span className="qa-dim">无满足条件标的</span>}
+                    </Space>
+                  ),
+                },
+                {
+                  title: '调仓变动',
+                  width: 150,
+                  render: (_, r) => (
+                    <Space size={4} wrap>
+                      {r.added?.length > 0 && <Tag color="green">+{r.added.length} 新入选</Tag>}
+                      {r.dropped?.length > 0 && <Tag color="orange">-{r.dropped.length} 移出</Tag>}
+                      {!r.added?.length && !r.dropped?.length && <span className="qa-dim">首次/无变动</span>}
+                    </Space>
+                  ),
+                },
+                {
+                  title: 'Webhook 推送',
+                  width: 150,
+                  render: (_, r) => {
+                    const wh = r.webhook_results ?? []
+                    if (!wh.length) return <span className="qa-dim">未配置启用的通道</span>
+                    const okCount = wh.filter((w) => w.ok).length
+                    return (
+                      <Tag color={okCount === wh.length ? 'green' : 'red'}>
+                        {okCount}/{wh.length} 送达
+                      </Tag>
+                    )
+                  },
+                },
+                {
+                  title: '生成时间',
+                  dataIndex: 'created_at',
+                  width: 170,
+                  render: (v: string | null) => fmtCnTime(v),
                 },
               ]}
             />

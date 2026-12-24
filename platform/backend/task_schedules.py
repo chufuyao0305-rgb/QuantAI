@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push")
 ALERT_RULE_LIMIT = 10
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
@@ -43,6 +43,7 @@ def catalog():
     return [
         dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
         dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905", "000016", "000852"])),
+        dict(kind="daily_signal_push", days=0, params=dict(strategy_ids=[], top_n=10, universe_size=300, run_deployments=True, push_webhook=True)),
         dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
         dict(kind="alert_evaluate", days=0, params={}),
     ]
@@ -124,6 +125,36 @@ def validate_params(kind, params, *, enabled, days=None):
         if not isinstance(codes, list) or not 1 <= len(codes) <= 4 or any(c not in allowed_idx for c in codes):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(index_codes=list(dict.fromkeys(codes))), 0
+    if kind == "daily_signal_push":
+        allowed_keys = {"strategy_ids", "top_n", "universe_size", "run_deployments", "push_webhook"}
+        if set(params) - allowed_keys:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        raw_sids = params.get("strategy_ids", [])
+        if not isinstance(raw_sids, list) or len(raw_sids) > 5:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        cleaned_sids = []
+        for s in raw_sids:
+            try:
+                cleaned_sids.append(str(UUID(str(s))))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError("SCHEDULE_PARAMS_INVALID")
+        top_n = params.get("top_n", 10)
+        usize = params.get("universe_size", 300)
+        run_dep = params.get("run_deployments", True)
+        push_wh = params.get("push_webhook", True)
+        if type(top_n) is not int or not 1 <= top_n <= 50:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        if type(usize) is not int or not 30 <= usize <= 1500:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        if type(run_dep) is not bool or type(push_wh) is not bool:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(
+            strategy_ids=list(dict.fromkeys(cleaned_sids)),
+            top_n=top_n,
+            universe_size=usize,
+            run_deployments=run_dep,
+            push_webhook=push_wh,
+        ), 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -195,6 +226,7 @@ def permission_for(kind):
         "alert_evaluate": "alerts.manage",
         "market_lake_sync": "pit.manage",
         "benchmark_sync": "pit.manage",
+        "daily_signal_push": "strategies.manage",
     }[kind]
 
 
@@ -262,7 +294,7 @@ def _enqueue_online(db, space, user, key, provider_code):
     return task
 
 
-EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync"})
+EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push"})
 
 
 def _run_external_sync(kind, params):
@@ -398,8 +430,32 @@ def _dispatch_rows(db, *, defer_external: bool = False):
         elif kind == "alert_evaluate":
             task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
             last_outcome = outcome
+        elif kind == "daily_signal_push":
+            import daily_signals
+            try:
+                sids = [UUID(x) for x in (params.get("strategy_ids") or [])] or None
+                out = daily_signals.run_pipeline(
+                    db, space, user,
+                    strategy_ids=sids,
+                    top_n=int(params.get("top_n", 10)),
+                    universe_size=int(params.get("universe_size", 300)),
+                    run_deployments=bool(params.get("run_deployments", True)),
+                    push_webhook=bool(params.get("push_webhook", True)),
+                )
+                ran_ok = True
+                wh_ok = sum(1 for d in out["digests"] for w in d.get("webhook_results") or [] if w.get("ok"))
+                last_outcome = f"digests:{out['count']}:deps:{len(out['deployments_triggered'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                last_outcome = f"failed:{str(exc)[:120]}"
         elif kind in EXTERNAL_SYNC_KINDS:
             ran_ok, last_outcome = _run_external_sync(kind, params)
+            if not ran_ok:
+                try:
+                    import alert_webhooks
+                    alert_webhooks.dispatch_schedule_alert(db, space, kind, last_outcome)
+                except Exception:
+                    pass
         if kind not in ("alert_evaluate", *EXTERNAL_SYNC_KINDS):
             last_outcome = "submitted" if task is not None else "not_submitted"
         submitted_flag = ran_ok if kind in EXTERNAL_SYNC_KINDS else (task is not None)
@@ -423,7 +479,27 @@ def dispatch_due_nonblocking(db_engine):
     with db_engine.begin() as db:
         deferred = _dispatch_rows(db, defer_external=True)
     for space, user, kind, days, params in deferred:
-        ran_ok, outcome = _run_external_sync(kind, params)
+        if kind == "daily_signal_push":
+            import daily_signals
+            try:
+                with db_engine.begin() as db:
+                    sids = [UUID(x) for x in (params.get("strategy_ids") or [])] or None
+                    out = daily_signals.run_pipeline(
+                        db, space, user,
+                        strategy_ids=sids,
+                        top_n=int(params.get("top_n", 10)),
+                        universe_size=int(params.get("universe_size", 300)),
+                        run_deployments=bool(params.get("run_deployments", True)),
+                        push_webhook=bool(params.get("push_webhook", True)),
+                    )
+                    ran_ok = True
+                    wh_ok = sum(1 for d in out["digests"] for w in d.get("webhook_results") or [] if w.get("ok"))
+                    outcome = f"digests:{out['count']}:deps:{len(out['deployments_triggered'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                outcome = f"failed:{str(exc)[:120]}"
+        else:
+            ran_ok, outcome = _run_external_sync(kind, params)
         with db_engine.begin() as db:
             db.execute(text("""
                 UPDATE login_summary_schedules
@@ -431,3 +507,9 @@ def dispatch_due_nonblocking(db_engine):
                     last_outcome=:outcome
                 WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
             """), dict(space=space, user=user, kind=kind, days=days, submitted=ran_ok, outcome=outcome))
+            if not ran_ok:
+                try:
+                    import alert_webhooks
+                    alert_webhooks.dispatch_schedule_alert(db, space, kind, outcome)
+                except Exception:
+                    pass

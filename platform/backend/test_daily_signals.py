@@ -1,0 +1,159 @@
+"""Unit tests for Stage E2: daily post-close PIT strategy signal pipeline & webhook digests."""
+from __future__ import annotations
+
+from datetime import date, timedelta
+import hashlib
+import hmac
+import json
+from uuid import uuid4
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+import alert_webhooks
+import daily_signals
+import pit_fundamentals_lake
+import pit_lake
+import pit_lake_engine
+import task_schedules
+
+
+def _build_mini_lake(tmp_path):
+    """Build a tiny 2-stock PIT lake (bars + valuations + fundamentals) for signal testing."""
+    days = [date(2025, 10, d) for d in range(1, 31) if date(2025, 10, d).weekday() < 5] + [
+        date(2025, 11, d) for d in range(1, 20) if date(2025, 11, d).weekday() < 5
+    ]
+    for inst, name, base_p, pe, pb, roe_val, debt_val, pub in [
+        ("CN:SH:600519", "贵州茅台", 1500.0, 20.0, 6.0, 0.2464, 0.1281, "2025-10-30"),
+        ("CN:SZ:000001", "平安银行", 12.0, 5.5, 0.55, 0.0828, 0.9102, "2025-10-25"),
+    ]:
+        bars, vals = [], []
+        p = base_p
+        for d in days:
+            p = round(p * 1.003, 2)
+            bars.append(dict(
+                instrument_id=inst, date=d.isoformat(),
+                open=p, high=round(p * 1.01, 2), low=round(p * 0.99, 2), close=p,
+                volume=100000, amount=round(p * 100000, 2),
+            ))
+            vals.append(dict(
+                instrument_id=inst, date=d.isoformat(), close=p,
+                pe_ttm=pe, pb_mrq=pb, ps_ttm=2.0, pcf_ncf_ttm=10.0,
+                is_st=False, tradestatus="1",
+            ))
+        pit_lake.merge_bars(inst, bars, days[0], days[-1])
+        pit_lake.merge_valuations(inst, vals, days[0], days[-1], basic=dict(name=name, ipo_date=date(2005, 1, 1)))
+        pit_fundamentals_lake.save_quarter_rows(2025, 3, [
+            dict(
+                instrument_id=inst, report_period="2025-09-30", disclosed_at=pub,
+                source="test", roe=roe_val, debt_to_assets=debt_val,
+                net_profit_yoy=0.0625 if roe_val > 0.1 else -0.035, cfo_to_np=0.59,
+            )
+        ], merge=True)
+    pit_lake_engine.invalidate_cross_section_cache()
+    return days[-1].isoformat()
+
+
+def test_evaluate_strategy_on_lake_dsl_valuation_and_momentum(tmp_path, monkeypatch):
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path))
+    as_of = _build_mini_lake(tmp_path)
+
+    # 1) Quality-value DSL strategy (PE < 25 AND ROE > 0.15 AND Debt/Assets < 0.50) -> only 600519 passes
+    dsl_strat = dict(
+        id=str(uuid4()),
+        name="QualityValue-DSL",
+        kind="dsl_rules",
+        params=dict(
+            entry_logic="all",
+            entry_rules=[
+                dict(indicator="pe_ttm", op="lt", value=25.0),
+                dict(indicator="roe", op="gt", value=0.15),
+                dict(indicator="debt_to_assets", op="lt", value=0.50),
+            ],
+            exit_rules=[],
+            rank_by="roe",
+            rank_order="desc",
+            top_n=10,
+            hold_days=20,
+        ),
+    )
+    res_dsl = daily_signals.evaluate_strategy_on_lake(dsl_strat, as_of=as_of, universe_size=50, top_n=10)
+    assert res_dsl["as_of"] == as_of
+    assert [s["instrument_id"] for s in res_dsl["signals"]] == ["CN:SH:600519"]
+    assert abs(res_dsl["signals"][0]["roe"] - 0.2464) < 1e-5
+    assert abs(res_dsl["signals"][0]["debt_to_assets"] - 0.1281) < 1e-5
+
+    # 2) Valuation strategy (lowest PE) -> 000001 ranks #1 (PE 5.5 < 20.0)
+    val_strat = dict(id=str(uuid4()), name="LowPE", kind="valuation_value", params=dict(field="pe_ttm", top_n=5, hold_days=10))
+    res_val = daily_signals.evaluate_strategy_on_lake(val_strat, as_of=as_of, universe_size=50, top_n=5)
+    assert res_val["signals"][0]["instrument_id"] == "CN:SZ:000001"
+    assert res_val["signals"][1]["instrument_id"] == "CN:SH:600519"
+
+    # 3) Momentum strategy -> both rising, ranked by return desc
+    mom_strat = dict(id=str(uuid4()), name="Mom5", kind="close_momentum", params=dict(window=5))
+    res_mom = daily_signals.evaluate_strategy_on_lake(mom_strat, as_of=as_of, universe_size=50, top_n=5)
+    assert len(res_mom["signals"]) == 2
+
+
+def test_webhook_digest_and_schedule_alert_formatting_and_hmac():
+    digest = dict(
+        as_of="2026-12-23",
+        strategy_name="E1-QualityValue",
+        universe_size=300,
+        signals=[
+            dict(instrument_id="CN:SH:600519", name="贵州茅台", industry="食品饮料", pe_ttm=20.0, roe=0.2464, score=0.2464),
+        ],
+        added=["CN:SH:600519"],
+        dropped=["CN:SZ:000001"],
+        deployments_triggered=[dict(name="Paper-Auto", status="ok", orders=2)],
+    )
+    wecom = alert_webhooks.format_digest_payload("wecom", digest)
+    assert wecom["msgtype"] == "markdown"
+    assert "贵州茅台" in wecom["markdown"]["content"]
+    assert "ROE 24.6%" in wecom["markdown"]["content"]
+    assert "新入选: CN:SH:600519" in wecom["markdown"]["content"]
+
+    feishu = alert_webhooks.format_digest_payload("feishu", digest)
+    assert feishu["msgtype"] == "text"
+    assert "E1-QualityValue" in feishu["content"]["text"]
+
+    generic = alert_webhooks.format_digest_payload("generic", digest)
+    assert generic["event"] == "quantai.daily_signal.digest"
+
+    sched_alert = alert_webhooks.format_schedule_alert_payload("wecom", "market_lake_sync", "failed:timeout")
+    assert "market_lake_sync" in sched_alert["markdown"]["content"]
+    assert "failed:timeout" in sched_alert["markdown"]["content"]
+
+    # Verify HMAC signature header when posting via mock opener
+    captured = {}
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def _opener(req, timeout=5.0):
+        captured["body"] = req.data
+        captured["sig"] = req.headers.get("X-quantai-signature") or req.headers.get("X-QuantAI-Signature")
+        return _FakeResp()
+
+    ok, detail = alert_webhooks._post_json(
+        "https://93.184.216.34/hook", generic, secret="my-secret", opener=_opener
+    )
+    assert ok and detail == "HTTP 200"
+    expected = "sha256=" + hmac.new(b"my-secret", captured["body"], hashlib.sha256).hexdigest()
+    assert captured["sig"] == expected
+
+
+def test_task_schedules_validate_daily_signal_push():
+    cleaned, days = task_schedules.validate_params(
+        "daily_signal_push",
+        dict(strategy_ids=[str(uuid4())], top_n=15, universe_size=200, run_deployments=True, push_webhook=False),
+        enabled=True,
+    )
+    assert days == 0
+    assert cleaned["top_n"] == 15
+    assert cleaned["universe_size"] == 200
+    assert cleaned["push_webhook"] is False
+    assert "daily_signal_push" in [s["kind"] for s in task_schedules.catalog()]
+    assert task_schedules.permission_for("daily_signal_push") == "strategies.manage"

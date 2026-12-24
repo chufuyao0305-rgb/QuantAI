@@ -194,3 +194,36 @@ def delete_alert_webhook(req: Request, webhook_id: UUID):
 def test_alert_webhook(req: Request, webhook_id: UUID):
     import alert_webhooks
     return _webhook_response(req, lambda db, s, u: (alert_webhooks.send_test(db, s, webhook_id), 200), write=True)
+
+
+@router.get('/api/v1/signals/daily')
+def list_daily_signals(req: Request, limit: int = Query(20, ge=1, le=100)):
+    import daily_signals
+    def lookup(db, space, user):
+        return reply(req, dict(items=daily_signals.list_digests(db, space, limit=limit)))
+    return authenticated(req, 'daily_signals_list', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/signals/daily/run')
+def run_daily_signals(req: Request, body: dict | None = None):
+    import daily_signals
+    try:
+        parsed = daily_signals.DailySignalRunRequest(**(body or {}))
+    except Exception:
+        return reply(req, status=422, code='INVALID_SIGNAL_REQUEST')
+    def execute(db, space, user):
+        try:
+            res = daily_signals.run_pipeline(
+                db, space, user,
+                strategy_ids=parsed.strategy_ids,
+                top_n=parsed.top_n,
+                universe_size=parsed.universe_size,
+                as_of=parsed.as_of,
+                run_deployments=parsed.run_deployments,
+                push_webhook=parsed.push_webhook,
+            )
+        except ValueError as err:
+            return reply(req, status=409, code=str(err))
+        audit(db, req, 'daily_signals_run', user, space)
+        return reply(req, res, 200)
+    return authenticated(req, 'daily_signals_run', task_handler=execute, permission='strategies.manage')

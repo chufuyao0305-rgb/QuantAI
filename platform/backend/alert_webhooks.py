@@ -290,3 +290,111 @@ def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
         )
         outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
     return outcomes
+
+
+def format_digest_payload(channel: str, digest: dict) -> dict:
+    """Format a daily post-close strategy signal digest for WeCom, Feishu, or Generic JSON."""
+    title = f"[QuantAI 盘后策略信号] {digest.get('strategy_name', 'Strategy')} ({digest.get('as_of', '')})"
+    signals = digest.get("signals") or []
+    added = digest.get("added") or []
+    dropped = digest.get("dropped") or []
+    deps = digest.get("deployments_triggered") or []
+    lines = [
+        f"**{title}**" if channel == "wecom" else title,
+        f"基准收盘日: {digest.get('as_of', '')} | 样本池: {digest.get('universe_size', 0)} 只 | 入选: {len(signals)} 只",
+    ]
+    for idx, s in enumerate(signals[:10], 1):
+        pe = f"PE {s['pe_ttm']:.1f}" if s.get("pe_ttm") is not None else "PE —"
+        roe = f"ROE {s['roe']*100:.1f}%" if s.get("roe") is not None else "ROE —"
+        ind = f"[{s['industry']}]" if s.get("industry") else ""
+        lines.append(f"{idx}. {s.get('instrument_id')} {s.get('name', '')} {ind} | {pe} | {roe} | 分 {s.get('score')}")
+    if not signals:
+        lines.append("当日无满足入场条件的候选标的。")
+    if added:
+        lines.append(f"新入选: {', '.join(added[:8])}")
+    if dropped:
+        lines.append(f"移出: {', '.join(dropped[:8])}")
+    if deps:
+        dep_summary = ", ".join(f"{d.get('name')}:{d.get('status')}({d.get('orders', 0)}单)" for d in deps[:5])
+        lines.append(f"自动模拟盘: {dep_summary}")
+    lines.append("声明: 仅作量化引擎自动化研究信号参考，不构成投资建议。")
+    if channel == "wecom":
+        return {"msgtype": "markdown", "markdown": {"content": "\n> ".join(lines)}}
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.daily_signal.digest", **digest}
+
+
+def dispatch_digest(db, space, digest: dict, *, opener=None) -> list[dict]:
+    """Best-effort fan-out of a post-close daily strategy signal digest to enabled webhooks."""
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url, format_digest_payload(row.channel, digest), row.secret, opener=opener
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Digest webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("""
+                UPDATE alert_webhooks
+                SET last_status=:st, last_error=:err, last_sent_at=now()
+                WHERE id=:id
+            """),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+
+
+def format_schedule_alert_payload(channel: str, kind: str, outcome: str) -> dict:
+    title = f"[QuantAI 调度健康告警] {kind} 执行异常"
+    now_iso = datetime.now(UTC).isoformat()
+    lines = [
+        f"**{title}**" if channel == "wecom" else title,
+        f"任务类型: {kind}",
+        f"结果详情: {outcome}",
+        f"时间(UTC): {now_iso}",
+    ]
+    if channel == "wecom":
+        return {"msgtype": "markdown", "markdown": {"content": "\n> ".join(lines)}}
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.schedule.failed", "kind": kind, "outcome": outcome, "observed_at": now_iso}
+
+
+def dispatch_schedule_alert(db, space, kind: str, outcome: str, *, opener=None) -> list[dict]:
+    """Notify enabled workspace webhooks when a production scheduled sync fails."""
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url, format_schedule_alert_payload(row.channel, kind, outcome), row.secret, opener=opener
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Schedule alert webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("""
+                UPDATE alert_webhooks
+                SET last_status=:st, last_error=:err, last_sent_at=now()
+                WHERE id=:id
+            """),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+
