@@ -298,6 +298,38 @@ def test_run_valuation_requires_rows():
         assert str(error) == "PIT_VALUATIONS_REQUIRED"
 
 
+def test_lake_valuations_carry_trading_status_for_valuation_strategy(tmp_path, monkeypatch):
+    # Regression: lake rows lacked `trading`, so valuation_as_of skipped every instrument and no order was ever placed.
+    import pit_lake
+    import pit_lake_reference
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    # December sessions decide January membership, so December rows are required for a non-empty universe.
+    days = ["2024-12-02", "2024-12-03", "2025-01-02", "2025-01-03", "2025-01-06"]
+    for day in days:
+        ymd = day.replace("-", "")
+        bars = [
+            dict(instrument_id="CN:SH:600519", date=day, name="贵州茅台", prev_close=20.0,
+                 open=20.0, high=20.2, low=19.8, close=20.0, volume=100000.0, amount=2_000_000.0),
+            dict(instrument_id="CN:SZ:000001", date=day, name="平安银行", prev_close=15.0,
+                 open=15.0, high=15.2, low=14.8, close=15.0, volume=200000.0, amount=3_000_000.0),
+        ]
+        pit_lake._write_parquet(pit_lake.lake_root() / "bars" / f"_tdx_day_{ymd}.parquet", bars)
+        snapshot = [
+            dict(instrument_id="CN:SH:600519", date=day, close=20.0, pe_ttm=30.0, pb_mrq=9.0,
+                 is_st=False, tradestatus="1", source="baostock_public"),
+            dict(instrument_id="CN:SZ:000001", date=day, close=15.0, pe_ttm=5.0, pb_mrq=0.6,
+                 is_st=False, tradestatus="0", source="baostock_public"),
+        ]
+        pit_lake._write_parquet(pit_lake.lake_root() / "valuations" / f"_snapshot_val_{ymd}.parquet", snapshot)
+    pit_lake_reference.build()
+
+    dataset = pit_backtest.load_from_lake("2025-01-02", days[-1], universe_size=2)
+    scores = pit_backtest.valuation_as_of(dataset, date(2025, 1, 6), "pe_ttm")
+    assert scores["CN:SH:600519"] == 30.0, "trading instrument with valid PE must be ranked"
+    assert scores["CN:SZ:000001"] is None, "halted instrument must not be ranked"
+
+
 def test_dsl_backtest_directly_on_pit_lake_reference_tables(tmp_path, monkeypatch):
     import pit_lake
     import pit_lake_reference

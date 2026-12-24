@@ -3,6 +3,7 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
 from uuid import UUID
 
 from celery import Celery
@@ -81,6 +82,20 @@ def heartbeat(stop, task, attempt, token, connection):
                     return
         except SQLAlchemyError:
             return  # Coordinator reclaims the lease if the database stays down.
+
+
+@contextmanager
+def renewing(task, attempt, token, connection):
+    """Keep the lease alive while the caller computes outside any row-locking transaction."""
+    stop = threading.Event()
+    renew = threading.Thread(target=heartbeat, daemon=True,
+                             args=(stop, task, attempt, token, connection))
+    renew.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        renew.join()
 
 
 def summarize(task, attempt, token):
@@ -271,8 +286,13 @@ def execute(self, task_id, attempt):
                 config = db.execute(text("SELECT t.workspace_id,b.strategy_id,b.config,s.params,s.provenance FROM backtests b JOIN strategies s ON s.id=b.strategy_id JOIN tasks t ON t.id=b.task_id WHERE b.task_id=:id"), dict(id=task)).one()
             if config.config.get('engine') in ('pit', 'pit_lake'):
                 import pit_backtest
+                # Compute outside the finish transaction: a long valuation run used to exceed the
+                # 30s lease while `finish` held the task row, and the lease monitor marked it lost.
+                with engine.connect() as compute:
+                    with renewing(task, attempt, token, compute.connection.driver_connection):
+                        payload = pit_backtest.result(compute, task)
                 with engine.begin() as db:
-                    tasks.finish(db, task, attempt, token, publish=lambda: pit_backtest.result(db, task))
+                    tasks.finish(db, task, attempt, token, result=payload)
             elif config.config.get('engine') == 'qlib':
                 from engines.qlib_process import run
                 def check_live():

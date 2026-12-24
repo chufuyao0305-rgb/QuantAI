@@ -194,14 +194,16 @@ def load_from_lake(
         try:
             vglob = str(val_dir / "_snapshot_val_*.parquet").replace("\\", "/")
             vrows = vcon.execute(f"""
-                SELECT instrument_id, CAST(date AS VARCHAR), pe_ttm, pb_mrq
+                SELECT instrument_id, CAST(date AS VARCHAR), pe_ttm, pb_mrq, tradestatus
                 FROM read_parquet('{vglob}', union_by_name=true)
                 WHERE CAST(date AS DATE) <= DATE '{end}'
             """).fetchall()
             selected_set = set(universe)
-            for inst_id, vdate, pe, pb in vrows:
+            for inst_id, vdate, pe, pb, tradestatus in vrows:
                 if inst_id in selected_set:
-                    val_by_key[(inst_id, str(vdate)[:10])] = dict(pe_ttm=pe, pb_mrq=pb)
+                    # Snapshot tradestatus: '1' trading, '0' halted (valuation_as_of skips non-trading rows).
+                    val_by_key[(inst_id, str(vdate)[:10])] = dict(
+                        pe_ttm=pe, pb_mrq=pb, trading=str(tradestatus) == "1")
         except Exception:
             pass
         finally:
@@ -216,6 +218,7 @@ def load_from_lake(
                 instrument=inst_id,
                 date=d,
                 is_st=is_st,
+                trading=bool(v and v["trading"]),
                 pe_ttm=v["pe_ttm"] if v else None,
                 pb_mrq=v["pb_mrq"] if v else None,
             ))

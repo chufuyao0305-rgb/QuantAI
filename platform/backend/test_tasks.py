@@ -404,6 +404,25 @@ def test_manual_summary_retry(client):
     assert client.post('/api/v1/tasks/'+str(uuid4())+'/retries',json=dict(expected_attempt=1)).status_code == 404
 
 
+def test_renewing_extends_lease_during_outside_transaction_compute(client):
+    task = new_task(client)
+    with engine.begin() as db:
+        token = tasks.claim(db, task, 1, "renew-test")
+        claimed_until = db.scalar(text("SELECT lease_until FROM task_attempts WHERE task_id=:id AND attempt=1"),
+                                  dict(id=task))
+    with engine.connect() as compute:
+        with worker.renewing(task, 1, token, compute.connection.driver_connection):
+            time.sleep(2.5)  # heartbeat interval is 2s; the renewal must have moved the lease forward
+            with engine.begin() as db:
+                renewed_until = db.scalar(text("SELECT lease_until FROM task_attempts WHERE task_id=:id AND attempt=1"),
+                                          dict(id=task))
+                assert tasks.live(db, task, 1, token)
+    assert renewed_until > claimed_until
+    with engine.begin() as db:
+        assert tasks.finish(db, task, 1, token, dict(logins=1, accounts=1))
+    assert client.get("/api/v1/tasks/" + task).json()["data"]["status"] == "succeeded"
+
+
 def test_task_list_filters(client):
     task = new_task(client)
     space = client.get('/api/v1/auth/me').json()['data']['workspace_id']
