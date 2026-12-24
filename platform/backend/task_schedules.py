@@ -11,6 +11,7 @@ import tasks
 
 KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push")
 ALERT_RULE_LIMIT = 10
+ALERT_ACCOUNT_LIMIT = 20
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
 CODE_PATTERN = re.compile(r"^(?:(?:60|68)[0-9]{4}[.]SH|(?:00|30)[0-9]{4}[.]SZ)$")
@@ -98,17 +99,20 @@ def validate_params(kind, params, *, enabled, days=None):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(codes=list(codes), lookback_days=lookback), 0
     if kind == "alert_evaluate":
-        if set(params) - {"account_id"}:
+        # account_ids empty/absent = every paper account of this user that has rules (default).
+        # Legacy single account_id is still accepted and normalised to a one-item list.
+        if set(params) - {"account_ids", "account_id"}:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        account = params.get("account_id")
-        if account is None:
-            if enabled:
-                raise ValueError("SCHEDULE_PARAMS_INVALID")
-            return {}, 0
+        if "account_id" in params and "account_ids" in params:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        raw = params.get("account_ids", [params["account_id"]] if params.get("account_id") is not None else [])
+        if not isinstance(raw, list) or len(raw) > ALERT_ACCOUNT_LIMIT:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
         try:
-            return dict(account_id=str(UUID(str(account)))), 0
+            ids = [str(UUID(str(x))) for x in raw]
         except (ValueError, TypeError, AttributeError):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(account_ids=list(dict.fromkeys(ids))), 0
     if kind == "market_lake_sync":
         if set(params) - {"lookback_days", "refresh_meta"}:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
@@ -211,8 +215,9 @@ def set_kind(db, space, user, kind, enabled, utc_minute=None, iso_weekday=None, 
     cleaned, resolved_days = validate_params(kind, params or {}, enabled=enabled, days=days)
     if kind == "alert_evaluate" and enabled:
         import paper
-        # Only an account owned by this user in this workspace may be scheduled (raises PAPER_ACCOUNT_MISSING).
-        paper.read(db, space, user, UUID(cleaned["account_id"]))
+        # Only accounts owned by this user in this workspace may be scheduled (raises PAPER_ACCOUNT_MISSING).
+        for account_id in cleaned.get("account_ids", []):
+            paper.read(db, space, user, UUID(account_id))
     _upsert(db, space, user, kind, resolved_days, enabled, cleaned, utc_minute, iso_weekday)
 
 
@@ -268,6 +273,42 @@ def _evaluate_alerts(db, space, user, key, account_id):
     except ValueError as error:
         return None, f"failed:{error}"
     return task, f"submitted:{min(len(rules), ALERT_RULE_LIMIT)}" + (":RULE_LIMIT" if truncated else "")
+
+
+def _alert_accounts(db, space, user, params) -> list[str]:
+    """Explicit account_ids when given; otherwise every account of this user that has an enabled rule."""
+    explicit = params.get("account_ids")
+    if not explicit and params.get("account_id"):
+        explicit = [params["account_id"]]
+    if explicit:
+        return [str(x) for x in explicit][:ALERT_ACCOUNT_LIMIT]
+    rows = db.execute(text("""
+        SELECT DISTINCT f.account_id FROM alert_rules f
+        WHERE f.workspace_id=:space AND f.owner_id=:user AND f.enabled
+        ORDER BY f.account_id
+        LIMIT :limit
+    """), dict(space=space, user=user, limit=ALERT_ACCOUNT_LIMIT)).all()
+    return [str(row.account_id) for row in rows]
+
+
+def _evaluate_all_accounts(db, space, user, key, account_ids):
+    """Evaluate each account independently; every account gets its own idempotency key."""
+    if not account_ids:
+        return None, "skipped:NO_ACTIVE_RULES"
+    first_task, outcomes = None, []
+    for account_id in account_ids:
+        account_key = uuid5(NAMESPACE_URL, f"{key}:{account_id}")
+        task, outcome = _evaluate_alerts(db, space, user, account_key, account_id)
+        outcomes.append(outcome)
+        if task is not None and first_task is None:
+            first_task = task
+    if len(outcomes) == 1:
+        return first_task, outcomes[0]
+    submitted = [o for o in outcomes if o.startswith("submitted:")]
+    if submitted:
+        total = sum(int(o.split(":")[1]) for o in submitted)
+        return first_task, f"submitted:{total}:accounts:{len(submitted)}"
+    return None, outcomes[0]
 
 
 def _enqueue_online(db, space, user, key, provider_code):
@@ -428,8 +469,9 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                 except (ValueError, OSError):
                     task = None
         elif kind == "alert_evaluate":
-            task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
-            last_outcome = outcome
+            task, last_outcome = _evaluate_all_accounts(
+                db, space, user, key, _alert_accounts(db, space, user, params)
+            )
         elif kind == "daily_signal_push":
             import daily_signals
             try:

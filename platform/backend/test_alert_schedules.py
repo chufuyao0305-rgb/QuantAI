@@ -118,17 +118,82 @@ def test_rule_count_is_bounded_per_tick(client):
     assert schedule_row(client)['last_outcome'] == 'submitted:10:RULE_LIMIT'
 
 
-def test_schedule_save_requires_an_owned_account_and_valid_params(client):
+def test_schedule_save_requires_owned_accounts_and_valid_params(client):
     space, a = paper_setup(client)
-    # Enabling needs an account; a disabled slot may be saved without one.
-    assert client.put(SCHEDULE, json=dict(enabled=True, params={})).status_code == 422
+    # Empty params = all accounts with enabled rules (default); no account is required.
+    assert client.put(SCHEDULE, json=dict(enabled=True, params={})).status_code == 200
+    assert schedule_row(client)['params'] == dict(account_ids=[])
     assert client.put(SCHEDULE, json=dict(enabled=False, params={})).status_code == 200
     assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id='not-a-uuid'))).status_code == 422
+    assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_ids=['not-a-uuid']))).status_code == 422
     assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id=a['id'], extra=1))).status_code == 422
-    missing = client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_id=str(uuid4()))))
+    assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_ids=[a['id']] * 21))).status_code == 422
+    missing = client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_ids=[str(uuid4())])))
     assert missing.status_code == 422 and missing.json()['error']['code'] == 'PAPER_ACCOUNT_MISSING'
     assert schedule(client, a['id']).status_code == 200
-    assert schedule_row(client)['params'] == dict(account_id=a['id'])
+    assert schedule_row(client)['params'] == dict(account_ids=[a['id']])
+
+
+def second_account(client, a):
+    from test_paper import post as paper_post
+    rule_row = paper_post(client, 'paper-rules', dict(name='Second synthetic rules')).json()['data']
+    response = paper_post(client, 'paper-accounts', dict(name='Second virtual', rule_id=rule_row['id'], initial_cash='100000'))
+    assert response.status_code == 201, response.text
+    return response.json()['data']
+
+
+def evaluated_account(client, identifier):
+    return client.get('/api/v1/alert-evaluations/' + identifier).json()['data']['account']['id']
+
+
+def test_default_schedule_evaluates_every_account_with_enabled_rules(client):
+    space, a = paper_setup(client)
+    b = second_account(client, a)
+    rule(client, a)
+    rule(client, b, name='Second account rule')
+    # Default (no account list): both accounts are evaluated, each with its own evaluation task.
+    assert client.put(SCHEDULE, json=dict(enabled=True, params={})).status_code == 200
+    make_due(space)
+    dispatch()
+    ids = evaluation_ids(space)
+    assert len(ids) == 2
+    for identifier in ids:
+        worker.execute.run(identifier, 1)
+    accounts = sorted(evaluated_account(client, identifier) for identifier in ids)
+    assert accounts == sorted([a['id'], b['id']])
+    assert schedule_row(client)['last_outcome'] == 'submitted:2:accounts:2'
+    assert len(alerts(client)) == 2
+
+
+def test_explicit_account_list_limits_the_evaluation(client):
+    space, a = paper_setup(client)
+    b = second_account(client, a)
+    rule(client, a)
+    rule(client, b, name='Second account rule')
+    assert client.put(SCHEDULE, json=dict(enabled=True, params=dict(account_ids=[b['id']]))).status_code == 200
+    make_due(space)
+    dispatch()
+    ids = evaluation_ids(space)
+    assert len(ids) == 1
+    worker.execute.run(ids[0], 1)
+    assert evaluated_account(client, ids[0]) == b['id']
+
+
+def test_legacy_single_account_row_still_dispatches(client):
+    space, a = paper_setup(client)
+    rule(client, a)
+    assert schedule(client, a['id']).status_code == 200
+    # Rows saved before this change stored {"account_id": ...}; they must keep dispatching.
+    with engine.begin() as db:
+        db.execute(text("""UPDATE login_summary_schedules
+            SET params = jsonb_build_object('account_id', CAST(:acc AS text))
+            WHERE workspace_id=:space AND kind='alert_evaluate'"""), dict(acc=a['id'], space=space))
+    make_due(space)
+    dispatch()
+    ids = evaluation_ids(space)
+    assert len(ids) == 1
+    worker.execute.run(ids[0], 1)
+    assert evaluated_account(client, ids[0]) == a['id']
 
 
 def test_researcher_permitted_schedule_dispatches_and_viewer_is_blocked(client):

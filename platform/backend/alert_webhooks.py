@@ -292,34 +292,110 @@ def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
     return outcomes
 
 
+def _short_code(instrument_id: str | None) -> str:
+    raw = str(instrument_id or "").strip()
+    if raw.startswith(("CN:SH:", "CN:SZ:", "CN:BJ:")):
+        return raw.split(":", 2)[2]
+    return raw
+
+
+def _clean_industry(value: str | None) -> str:
+    ind = str(value or "").strip()
+    if not ind or ind.upper() in ("UNKNOWN", "N/A", "NONE", "NULL", "未知", "-"):
+        return ""
+    return ind
+
+
 def format_digest_payload(channel: str, digest: dict) -> dict:
     """Format a daily post-close strategy signal digest for WeCom, Feishu, or Generic JSON."""
-    title = f"[QuantAI 盘后策略信号] {digest.get('strategy_name', 'Strategy')} ({digest.get('as_of', '')})"
+    strategy_name = digest.get("strategy_name", "Strategy")
+    as_of = digest.get("as_of", "")
+    universe_size = digest.get("universe_size", 0)
     signals = digest.get("signals") or []
     added = digest.get("added") or []
     dropped = digest.get("dropped") or []
     deps = digest.get("deployments_triggered") or []
+    name_by_id = {
+        str(s.get("instrument_id")): str(s.get("name") or "").strip()
+        for s in signals
+        if s.get("instrument_id")
+    }
+
+    def _fmt_item(inst_id: str) -> str:
+        code = _short_code(inst_id)
+        nm = name_by_id.get(str(inst_id), "")
+        return f"{code} {nm}".strip()
+
+    if channel == "wecom":
+        parts = [
+            f"### QuantAI 盘后策略信号 · {as_of}",
+            f"**策略**：{strategy_name}",
+            f"<font color=\"comment\">样本池 {universe_size} 只 · 入选 {len(signals)} 只</font>",
+        ]
+        if signals:
+            rows = []
+            for idx, s in enumerate(signals[:10], 1):
+                code = _short_code(s.get("instrument_id"))
+                name = str(s.get("name") or "").strip()
+                ind = _clean_industry(s.get("industry"))
+                ind_tag = f" `{ind}`" if ind else ""
+                metrics = []
+                if s.get("close") is not None:
+                    metrics.append(f"收 ¥{float(s['close']):.2f}")
+                if s.get("pe_ttm") is not None:
+                    metrics.append(f"PE {float(s['pe_ttm']):.1f}")
+                if s.get("roe") is not None:
+                    metrics.append(f"ROE {float(s['roe']) * 100:.1f}%")
+                score = s.get("score")
+                roe_val = s.get("roe")
+                if score is not None and (roe_val is None or abs(float(score) - float(roe_val)) > 1e-3):
+                    metrics.append(f"评分 {float(score):.2f}")
+                rows.append(f"> {idx}. **{code} {name}**{ind_tag}　{' · '.join(metrics)}")
+            parts.append("\n".join(rows))
+        else:
+            parts.append("> 当日无满足入场条件的候选标的。")
+
+        changes = []
+        if added:
+            changes.append(f"<font color=\"info\">+ 新入选</font>：{'、'.join(_fmt_item(x) for x in added[:8])}")
+        if dropped:
+            changes.append(f"<font color=\"warning\">- 移出</font>：{'、'.join(_fmt_item(x) for x in dropped[:8])}")
+        if changes:
+            parts.append("\n".join(changes))
+        if deps:
+            dep_summary = "、".join(f"{d.get('name')}({d.get('status')}/{d.get('orders', 0)}单)" for d in deps[:5])
+            parts.append(f"**自动模拟盘**：{dep_summary}")
+        parts.append("<font color=\"comment\">注：仅作量化引擎自动化研究信号参考，不构成投资建议。</font>")
+        return {"msgtype": "markdown", "markdown": {"content": "\n\n".join(parts)}}
+
+    title = f"[QuantAI 盘后策略信号] {strategy_name} ({as_of})"
     lines = [
-        f"**{title}**" if channel == "wecom" else title,
-        f"基准收盘日: {digest.get('as_of', '')} | 样本池: {digest.get('universe_size', 0)} 只 | 入选: {len(signals)} 只",
+        title,
+        f"基准收盘日: {as_of} | 样本池: {universe_size} 只 | 入选: {len(signals)} 只",
     ]
     for idx, s in enumerate(signals[:10], 1):
-        pe = f"PE {s['pe_ttm']:.1f}" if s.get("pe_ttm") is not None else "PE —"
-        roe = f"ROE {s['roe']*100:.1f}%" if s.get("roe") is not None else "ROE —"
-        ind = f"[{s['industry']}]" if s.get("industry") else ""
-        lines.append(f"{idx}. {s.get('instrument_id')} {s.get('name', '')} {ind} | {pe} | {roe} | 分 {s.get('score')}")
+        code = _short_code(s.get("instrument_id"))
+        name = str(s.get("name") or "").strip()
+        ind = _clean_industry(s.get("industry"))
+        ind_tag = f" [{ind}]" if ind else ""
+        metrics = []
+        if s.get("close") is not None:
+            metrics.append(f"收 ¥{float(s['close']):.2f}")
+        if s.get("pe_ttm") is not None:
+            metrics.append(f"PE {float(s['pe_ttm']):.1f}")
+        if s.get("roe") is not None:
+            metrics.append(f"ROE {float(s['roe']) * 100:.1f}%")
+        lines.append(f"{idx}. {code} {name}{ind_tag} | {' | '.join(metrics)}")
     if not signals:
         lines.append("当日无满足入场条件的候选标的。")
     if added:
-        lines.append(f"新入选: {', '.join(added[:8])}")
+        lines.append(f"新入选: {', '.join(_fmt_item(x) for x in added[:8])}")
     if dropped:
-        lines.append(f"移出: {', '.join(dropped[:8])}")
+        lines.append(f"移出: {', '.join(_fmt_item(x) for x in dropped[:8])}")
     if deps:
         dep_summary = ", ".join(f"{d.get('name')}:{d.get('status')}({d.get('orders', 0)}单)" for d in deps[:5])
         lines.append(f"自动模拟盘: {dep_summary}")
-    lines.append("声明: 仅作量化引擎自动化研究信号参考，不构成投资建议。")
-    if channel == "wecom":
-        return {"msgtype": "markdown", "markdown": {"content": "\n> ".join(lines)}}
+    lines.append("注: 仅作量化引擎自动化研究信号参考，不构成投资建议。")
     if channel == "feishu":
         return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
     return {"event": "quantai.daily_signal.digest", **digest}

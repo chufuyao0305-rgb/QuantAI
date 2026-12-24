@@ -126,6 +126,7 @@ def test_schedule_list_includes_new_kinds(client):
         ('benchmark_sync', 0),
         ('news_import', 0),
         ('alert_evaluate', 0),
+        ('daily_signal_push', 0),
     }
 
 

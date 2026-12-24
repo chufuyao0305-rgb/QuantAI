@@ -59,7 +59,7 @@ export function TaskSchedulesPage() {
   const { t, i18n } = useTranslation('formal')
   const { api, onExpired } = useFormal()
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules', 'audit.summary')
-  const accounts = useLoad<{ items: { id: string; name: string; valid: boolean }[] }>('paper-accounts', 'paper.manage')
+  const accounts = useLoad<{ items: { id: string; name: string; integrity_valid: boolean }[] }>('paper-accounts', 'paper.manage')
   const digests = useLoad<{ items: SignalDigest[] }>('signals/daily?limit=10', 'strategies.read')
   const [saving, setSaving] = useState<string>()
   const [runningSignals, setRunningSignals] = useState(false)
@@ -209,26 +209,28 @@ export function TaskSchedulesPage() {
                       )
                     }
                     if (row.kind === 'alert_evaluate') {
-                      const accountId = typeof params.account_id === 'string' ? params.account_id : undefined
+                      const selected: string[] = Array.isArray(params.account_ids)
+                        ? (params.account_ids as string[])
+                        : typeof params.account_id === 'string'
+                          ? [params.account_id]
+                          : []
                       return (
                         <div>
                           <div className="formal-toolbar">
                             <Select
-                              style={{ width: 200 }}
-                              value={accountId}
+                              mode="multiple"
+                              allowClear
+                              style={{ minWidth: 260 }}
+                              value={selected}
                               placeholder={t('completion.alertAccountPick')}
                               disabled={saving !== undefined}
                               aria-label={t('completion.alertAccount')}
-                              onChange={(value) => setParam(row, 'account_id', value)}
+                              onChange={(value: string[]) => setParam(row, 'account_ids', value)}
                               options={(accounts.data?.items ?? [])
-                                .filter((item) => item.valid)
+                                .filter((item) => item.integrity_valid)
                                 .map((item) => ({ value: item.id, label: item.name }))}
                             />
-                            <Button
-                              size="small"
-                              disabled={saving !== undefined || !accountId}
-                              onClick={() => void save(row, { params })}
-                            >
+                            <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params: { account_ids: selected } })}>
                               {t('completion.scheduleSaveParams')}
                             </Button>
                           </div>

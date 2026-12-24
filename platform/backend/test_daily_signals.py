@@ -101,7 +101,8 @@ def test_webhook_digest_and_schedule_alert_formatting_and_hmac():
         strategy_name="E1-QualityValue",
         universe_size=300,
         signals=[
-            dict(instrument_id="CN:SH:600519", name="贵州茅台", industry="食品饮料", pe_ttm=20.0, roe=0.2464, score=0.2464),
+            dict(instrument_id="CN:SH:600519", name="贵州茅台", industry="食品饮料", pe_ttm=20.0, roe=0.2464, score=0.2464, close=1580.5),
+            dict(instrument_id="CN:SZ:300502", name="新易盛", industry="UNKNOWN", pe_ttm=15.6, roe=0.4922, score=0.4922),
         ],
         added=["CN:SH:600519"],
         dropped=["CN:SZ:000001"],
@@ -109,9 +110,13 @@ def test_webhook_digest_and_schedule_alert_formatting_and_hmac():
     )
     wecom = alert_webhooks.format_digest_payload("wecom", digest)
     assert wecom["msgtype"] == "markdown"
-    assert "贵州茅台" in wecom["markdown"]["content"]
-    assert "ROE 24.6%" in wecom["markdown"]["content"]
-    assert "新入选: CN:SH:600519" in wecom["markdown"]["content"]
+    content = wecom["markdown"]["content"]
+    assert "600519 贵州茅台" in content
+    assert "ROE 24.6%" in content
+    assert "收 ¥1580.50" in content
+    assert "UNKNOWN" not in content
+    assert "+ 新入选" in content and "600519 贵州茅台" in content
+    assert "- 移出" in content and "000001" in content
 
     feishu = alert_webhooks.format_digest_payload("feishu", digest)
     assert feishu["msgtype"] == "text"
