@@ -35,11 +35,11 @@ test('prototype alignment: formal pages and original reference routes', async ({
   await expect(panel(page, 'workflow-catalog').getByTestId('workflow-item-offline-evidence-v1')).toContainText('当前默认')
 
   await open(page, '/tasks/schedules')
-  const fixture = panel(page, 'task-schedule-list').getByRole('switch', { name: '导入本地合成行情' })
-  await fixture.click()
-  await expect(fixture).toBeChecked()
-  await fixture.click()
-  await expect(fixture).not.toBeChecked()
+  const benchmark = panel(page, 'task-schedule-list').getByRole('switch', { name: '中证基准成分与申万行业同步' })
+  await benchmark.click()
+  await expect(benchmark).toBeChecked()
+  await benchmark.click()
+  await expect(benchmark).not.toBeChecked()
   const schedule = panel(page, 'task-schedule-list').getByRole('switch').first()
   const time = panel(page, 'task-schedule-list').locator('input[type=time]').first()
   await time.fill('09:13')
@@ -49,7 +49,7 @@ test('prototype alignment: formal pages and original reference routes', async ({
     return (await response.json()).data?.items[0]?.utc_minute
   }).toBe(553)
 
-  await pick(page, '执行周期 · 近 1 天登录统计', '星期三')
+  await pick(page, '执行周期 · 全市场 PIT 行情与估值湖同步', '星期三')
   await expect.poll(async () => {
     const response = await context.request.get('/api/v1/task-schedules')
     return (await response.json()).data?.items[0]?.iso_weekday

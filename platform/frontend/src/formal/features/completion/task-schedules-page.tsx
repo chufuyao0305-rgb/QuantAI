@@ -7,7 +7,7 @@ import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
 import { fmtCnTime } from '../shared'
 
-type ScheduleKind = 'login_summary' | 'fixture_import' | 'news_import' | 'online_sync' | 'pit_prepare' | 'alert_evaluate'
+type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'news_import' | 'alert_evaluate'
 type Schedule = {
   kind: ScheduleKind
   days: number
@@ -39,10 +39,7 @@ export function TaskSchedulesPage() {
   const [error, setError] = useState(false)
   const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
 
-  const scheduleLabel = (row: Schedule) => {
-    if (row.kind === 'login_summary') return t('completion.summary', { days: row.days })
-    return t('completion.schedule.' + row.kind)
-  }
+  const scheduleLabel = (row: Schedule) => t('completion.schedule.' + row.kind)
 
   const outcomeLabel = (outcome: string | null) => {
     if (!outcome) return t('completion.outcome.none')
@@ -76,7 +73,6 @@ export function TaskSchedulesPage() {
         utc_minute: patch.utc_minute ?? row.utc_minute,
         iso_weekday: patch.iso_weekday ?? row.iso_weekday,
         params,
-        ...(row.kind === 'login_summary' ? { days: row.days } : {}),
       }
       schedules.setData(await api('task-schedules/by-kind/' + row.kind, body, undefined, 'PUT'))
       setDrafts((current) => {
@@ -156,61 +152,6 @@ export function TaskSchedulesPage() {
                             aria-label={t('completion.schedule.newsLimit')}
                             value={Number(params.limit ?? 20)}
                             onChange={(e) => setParam(row, 'limit', Number(e.target.value) || 20)}
-                          />
-                          <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
-                            {t('completion.scheduleSaveParams')}
-                          </Button>
-                        </div>
-                      )
-                    }
-                    if (row.kind === 'online_sync') {
-                      return (
-                        <div className="formal-toolbar">
-                          <Input
-                            style={{ width: 140 }}
-                            placeholder="000001.SZ"
-                            disabled={saving !== undefined}
-                            aria-label={t('completion.schedule.onlineCode')}
-                            value={String(params.provider_code ?? '')}
-                            onChange={(e) =>
-                              setParam(row, 'provider_code', e.target.value.trim().toUpperCase() || undefined)
-                            }
-                          />
-                          <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
-                            {t('completion.scheduleSaveParams')}
-                          </Button>
-                        </div>
-                      )
-                    }
-                    if (row.kind === 'pit_prepare') {
-                      return (
-                        <div className="formal-toolbar">
-                          <Input
-                            style={{ width: 180 }}
-                            placeholder="000001.SZ,600519.SH"
-                            disabled={saving !== undefined}
-                            aria-label={t('completion.schedule.pitCodes')}
-                            value={Array.isArray(params.codes) ? (params.codes as string[]).join(',') : ''}
-                            onChange={(e) =>
-                              setParam(
-                                row,
-                                'codes',
-                                e.target.value
-                                  .split(/[\s,，]+/)
-                                  .map((s) => s.trim().toUpperCase())
-                                  .filter(Boolean),
-                              )
-                            }
-                          />
-                          <Input
-                            style={{ width: 90 }}
-                            type="number"
-                            min={7}
-                            max={365}
-                            disabled={saving !== undefined}
-                            aria-label={t('completion.schedule.pitLookback')}
-                            value={Number(params.lookback_days ?? 45)}
-                            onChange={(e) => setParam(row, 'lookback_days', Number(e.target.value) || 45)}
                           />
                           <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
                             {t('completion.scheduleSaveParams')}

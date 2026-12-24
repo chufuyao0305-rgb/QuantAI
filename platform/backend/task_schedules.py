@@ -39,18 +39,12 @@ def _serialize(row):
 
 
 def catalog():
-    """Fixed schedule slots shown to every owner (enabled state comes from the table)."""
+    """Core production schedule slots shown to every owner (enabled state comes from the table)."""
     return [
-        dict(kind="login_summary", days=1, params={}),
-        dict(kind="login_summary", days=7, params={}),
-        dict(kind="login_summary", days=30, params={}),
-        dict(kind="fixture_import", days=0, params={}),
-        dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
-        dict(kind="online_sync", days=0, params={}),
-        dict(kind="pit_prepare", days=0, params=dict(codes=["000001.SZ"], lookback_days=45)),
-        dict(kind="alert_evaluate", days=0, params={}),
         dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
-        dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905"])),
+        dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905", "000016", "000852"])),
+        dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
+        dict(kind="alert_evaluate", days=0, params={}),
     ]
 
 

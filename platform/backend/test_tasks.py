@@ -76,10 +76,14 @@ def test_daily_schedule_dispatches_once_and_remains_private(client):
             SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
             WHERE t.workspace_id=:space AND t.operation='login_summary' AND t.days=7
         """), dict(space=space)) == 1
-    summary = next(row for row in client.get(schedule).json()["data"]["items"] if row["days"] == 7)
-    assert summary["last_run_at"] and summary["next_run_at"] > summary["last_run_at"]
-    assert summary["utc_minute"] == 553 and summary["next_run_at"][11:16] == "09:13"
-    assert summary["iso_weekday"] == 3 and datetime.fromisoformat(summary["next_run_at"]).isoweekday() == 3
+    with engine.connect() as db:
+        row = db.execute(text("""
+            SELECT last_run_at, next_run_at, utc_minute, iso_weekday
+            FROM login_summary_schedules WHERE workspace_id=:space AND kind='login_summary' AND days=7
+        """), dict(space=space)).mappings().one()
+    assert row["last_run_at"] and row["next_run_at"] > row["last_run_at"]
+    assert row["utc_minute"] == 553 and row["next_run_at"].isoformat()[11:16] == "09:13"
+    assert row["iso_weekday"] == 3 and row["next_run_at"].isoweekday() == 3
     client.post("/api/v1/auth/workspace", json={"workspace_id": other})
     assert client.get(schedule).status_code == 403
     assert client.put(schedule + "/7", json={"enabled": False}).status_code == 403
@@ -117,8 +121,12 @@ def test_schedule_list_includes_new_kinds(client):
     sign_in(client)
     items = client.get('/api/v1/task-schedules').json()['data']['items']
     kinds = {(row['kind'], row['days']) for row in items}
-    assert ('login_summary', 7) in kinds and ('fixture_import', 0) in kinds
-    assert ('news_import', 0) in kinds and ('online_sync', 0) in kinds and ('pit_prepare', 0) in kinds
+    assert kinds == {
+        ('market_lake_sync', 0),
+        ('benchmark_sync', 0),
+        ('news_import', 0),
+        ('alert_evaluate', 0),
+    }
 
 
 def test_news_import_schedule_dispatches_once(client):
