@@ -2,8 +2,9 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useLoad, Loadable, Panel, KpiCard, KpiRow } from '../../kit'
 import { FormalPage, Guard } from '../../components'
-import { Space, Descriptions, Alert, Table, Tag, Select, InputNumber } from 'antd'
-import { Link, useParams } from 'react-router-dom'
+import { useFormal } from '../../context'
+import { Space, Descriptions, Alert, Table, Tag, Select, InputNumber, Button } from 'antd'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { BackLink, short, term } from '../shared'
 
 function useLabels() {
@@ -148,10 +149,14 @@ function pctPlain(v: number | null | undefined, digits = 2): string {
 function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
   const { tn, tf, t } = useLabels()
   const { i18n } = useTranslation()
+  const { api, onExpired } = useFormal()
+  const navigate = useNavigate()
   const zh = i18n.language !== 'en'
   const [benchmark, setBenchmark] = useState('000300')
   const [optMethod, setOptMethod] = useState<'risk_parity' | 'min_variance'>('risk_parity')
   const [optMaxWeight, setOptMaxWeight] = useState<number>(0.5)
+  const [applyingOpt, setApplyingOpt] = useState(false)
+  const [applyFeedback, setApplyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null)
   const detail = useLoad<Portfolio>('portfolios/' + portfolioId)
   const targets = useLoad<{ items: PortfolioTarget[] }>('portfolios/' + portfolioId + '/targets')
   const plans = useLoad<{ items: RebalancePlan[] }>('portfolios/' + portfolioId + '/plans')
@@ -163,6 +168,68 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
     `portfolios/${portfolioId}/attribution?benchmark=${benchmark}&fetch=false`,
   )
   const latest = targets.data?.items.find((t) => t.version?.id === detail.data?.latest_target_id) ?? targets.data?.items[0]
+
+  async function applyOptimizedWeights() {
+    if (!optimize.data || applyingOpt) return
+    setApplyingOpt(true)
+    setApplyFeedback(null)
+    try {
+      const weights: Record<string, string> = {}
+      let sum = 0
+      let maxW = 0
+      for (const sym of optimize.data.symbols) {
+        const raw = optimize.data.proposed.weights[sym] ?? 0
+        const floored = Math.floor(raw * 10000) / 10000
+        if (floored > 0) {
+          weights[sym] = floored.toFixed(4)
+          sum += floored
+          if (floored > maxW) maxW = floored
+        }
+      }
+      if (Object.keys(weights).length === 0 || sum > 1) {
+        throw new Error('INVALID_WEIGHTS')
+      }
+      const prevMax = Number(latest?.version?.config.max_weight ?? 0.6)
+      const cap = Math.min(1, Math.max(prevMax, Math.ceil(maxW * 10000) / 10000, 0.5))
+      const body = {
+        parent_version_id: latest?.id ?? null,
+        weights,
+        max_weight: cap.toFixed(4),
+        max_turnover: latest?.version?.config.max_turnover ?? '1',
+        source_draft_id: null,
+        excluded_instruments: [],
+        acknowledge_cross_dataset: false,
+      }
+      const idemKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`
+      const created = await api<{ ordinal?: number; id?: string }>('portfolios/' + portfolioId + '/targets', body, idemKey)
+      detail.reload()
+      targets.reload()
+      risk.reload()
+      optimize.reload()
+      attribution.reload()
+      setApplyFeedback({
+        type: 'success',
+        text: zh
+          ? `已保存为新目标权重版本${created.ordinal ? ` (v${created.ordinal})` : ''}，可直接前往再平衡生成模拟委托。`
+          : `Saved as a new target weight version${created.ordinal ? ` (v${created.ordinal})` : ''}. Ready to rebalance.`,
+      })
+    } catch (reason) {
+      if (reason === 'expired') {
+        onExpired()
+        return
+      }
+      const code = typeof reason === 'string' ? reason : 'apply_failed'
+      setApplyFeedback({
+        type: 'error',
+        text: zh ? `应用优化权重失败（${code}），请检查权重约束后重试。` : `Failed to apply weights (${code}).`,
+      })
+    } finally {
+      setApplyingOpt(false)
+    }
+  }
 
   return (
     <FormalPage
@@ -318,10 +385,39 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
                   aria-label={zh ? '单股权重上限' : 'Max weight cap'}
                 />
               )}
+              <Button
+                type="primary"
+                size="small"
+                loading={applyingOpt}
+                disabled={!optimize.data || optimize.loading}
+                onClick={() => void applyOptimizedWeights()}
+                data-testid="apply-optimized-weights"
+              >
+                {zh ? '应用为新目标权重' : 'Apply as New Target'}
+              </Button>
             </Space>
           }
           testId="portfolio-optimize"
         >
+          {applyFeedback && (
+            <Alert
+              type={applyFeedback.type}
+              showIcon
+              message={applyFeedback.text}
+              style={{ marginBottom: 12 }}
+              action={
+                applyFeedback.type === 'success' ? (
+                  <Button
+                    size="small"
+                    type="link"
+                    onClick={() => navigate('/portfolios/' + portfolioId + '/rebalance')}
+                  >
+                    {zh ? '去再平衡 →' : 'Rebalance →'}
+                  </Button>
+                ) : undefined
+              }
+            />
+          )}
           {optimize.error === 'PORTFOLIO_HISTORY_TOO_SHORT' ? (
             <Alert
               type="info"

@@ -26,6 +26,7 @@ type StrategyVersion = {
 export function StrategyDetailPage() {
   const { strategyId = '' } = useParams()
   const { tn, tf, t } = useLabels()
+  const { i18n } = useTranslation()
   const navigate = useNavigate()
   const list = useLoad<{ items: Strategy[] }>('strategies')
   const versions = useLoad<{ items: StrategyVersion[] }>(strategyId ? 'strategies/' + strategyId + '/versions' : null)
@@ -60,7 +61,15 @@ export function StrategyDetailPage() {
               <Descriptions column={2} size="small" bordered>
                 <Descriptions.Item label={t('strategyName')}>{strategy.name}</Descriptions.Item>
                 <Descriptions.Item label={t('strategyKind')}>{strategy.kind}</Descriptions.Item>
-                <Descriptions.Item label={t('strategyWindow')}>
+                <Descriptions.Item
+                  label={
+                    strategy.kind === 'close_momentum'
+                      ? t('strategyWindow')
+                      : i18n.language === 'en'
+                        ? 'Parameters'
+                        : '策略参数'
+                  }
+                >
                   {String(strategy.params.window ?? JSON.stringify(strategy.params))}
                 </Descriptions.Item>
                 <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(strategy.created_at)}</Descriptions.Item>
