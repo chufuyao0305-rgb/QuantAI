@@ -89,3 +89,78 @@ def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client):
     worker.execute.run(bt2_task, 1)
     bt2_detail = client.get(f'/api/v1/tasks/{bt2_task}').json()['data']
     assert bt2_detail['status'] == 'succeeded', bt2_detail
+
+
+def test_diagnose_backtest_unwraps_dict_standard_metrics_and_handles_turnover_and_defensive(monkeypatch):
+    """Ensure diagnose_backtest unwraps `{value: ...}` standard_metrics without TypeError."""
+    import strategy_ai_draft
+    import tasks as tasks_mod
+
+    fake_result = dict(
+        metrics=dict(return_rate=-0.1163, orders=246, sessions=484),
+        benchmark=dict(total_return=-0.4108),
+        reconciliation=dict(passed=True, equity_max_rel_diff=4.7e-10),
+        standard_metrics=dict(
+            values=dict(
+                annual_return=dict(value=-0.0624, status='ok'),
+                volatility=dict(value=0.1440, status='ok'),
+                max_drawdown=dict(value=0.1501, status='ok'),
+                sharpe=dict(value=-0.38, status='ok'),
+                turnover_total=dict(value=8.33, status='ok'),
+                total_fees=dict(value=1557.56, status='ok'),
+            )
+        ),
+        strategy=dict(id='s1', name='Val-PE-N20-H20', kind='valuation_value', params=dict(field='pe_ttm', top_n=20, hold_days=20)),
+        blocked_orders=[],
+    )
+    monkeypatch.setattr(
+        tasks_mod,
+        'read',
+        lambda db, space, user, tid: [dict(id=str(tid), operation='backtest', status='succeeded', result=fake_result)],
+    )
+    out = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't1', strategy_ai_draft.DiagnoseRequest(mode='offline'))
+    obs = out['observed_metrics']
+    assert abs(obs['max_drawdown'] - 0.1501) < 1e-6
+    assert abs(obs['sharpe_ratio'] - (-0.38)) < 1e-6
+    assert abs(obs['excess_return'] - 0.2945) < 1e-4
+    codes = {d['code'] for d in out['diagnosis']}
+    assert 'DEFENSIVE_OUTPERFORMANCE' in codes
+    assert 'NEGATIVE_RETURN' not in codes
+    assert out['suggested_draft']['validation']['valid'] is True
+
+    # High-turnover / fee-drag momentum case
+    fake_mom = dict(
+        metrics=dict(return_rate=-0.8444, orders=2577, sessions=484),
+        benchmark=dict(total_return=-0.4108),
+        reconciliation=dict(passed=True, equity_max_rel_diff=3.25e-9),
+        standard_metrics=dict(
+            values=dict(
+                max_drawdown=dict(value=0.8662, status='ok'),
+                sharpe=dict(value=-2.34, status='ok'),
+                turnover_total=dict(value=947.89, status='ok'),
+                total_fees=dict(value=37674.56, status='ok'),
+            )
+        ),
+        strategy=dict(id='s2', name='Mom-W3', kind='close_momentum', params=dict(window=3)),
+        blocked_orders=[],
+    )
+    monkeypatch.setattr(
+        tasks_mod,
+        'read',
+        lambda db, space, user, tid: [dict(id=str(tid), operation='backtest', status='succeeded', result=fake_mom)],
+    )
+    out2 = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't2', strategy_ai_draft.DiagnoseRequest(mode='offline'))
+    codes2 = {d['code'] for d in out2['diagnosis']}
+    assert 'HIGH_TURNOVER' in codes2
+    assert 'UNDERPERFORM_BENCHMARK' in codes2
+    assert out2['suggested_draft']['params']['hold_days'] >= 20
+
+
+def test_joint_divergence_stats_endpoint_and_forward_return():
+    import joint_screens
+    ser = [('2025-01-02', 10.0), ('2025-01-03', 10.2), ('2025-01-06', 10.5),
+           ('2025-01-07', 10.4), ('2025-01-08', 10.8), ('2025-01-09', 11.0)]
+    assert joint_screens._forward_return(ser, '2025-01-02', 5) == 0.1
+    assert joint_screens._forward_return(ser, '2025-01-02', 20) is None
+    assert joint_screens._forward_return(ser, '2025-01-01', 5) is None
+

@@ -4,7 +4,7 @@ import { useFormal } from '../../context'
 import { useLoad, Loadable, KpiRow, KpiCard, Panel } from '../../kit'
 import { useEffect, useState } from 'react'
 import { FormalPage, Guard } from '../../components'
-import { Button, Alert, Table, Space } from 'antd'
+import { Button, Alert, Table, Space, Input, Radio, Tag, Descriptions } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { BackLink, short, term } from '../shared'
 
@@ -70,18 +70,42 @@ export function BacktestDetailPage() {
   const view = detail.data?.result
   const m = view?.metrics
   const [diagBusy, setDiagBusy] = useState(false)
+  const [diagMode, setDiagMode] = useState<'offline' | 'live'>('offline')
+  const [diagGoal, setDiagGoal] = useState('')
   const [diagError, setDiagError] = useState('')
   const [diag, setDiag] = useState<{
+    engine_mode?: string
+    observed_metrics?: {
+      return_rate?: number | null
+      annual_return?: number | null
+      volatility?: number | null
+      max_drawdown?: number | null
+      sharpe_ratio?: number | null
+      turnover_total?: number | null
+      total_fees?: number | null
+      fee_to_initial_ratio?: number | null
+      benchmark_total_return?: number | null
+      excess_return?: number | null
+      orders?: number
+      sessions?: number
+      reconciliation_passed?: boolean | null
+    }
     diagnosis: { code: string; severity: string; summary: string; evidence: string }[]
     suggested_draft: { name: string; kind: string; params: Record<string, unknown> }
+    usage?: { inputTokens?: number; outputTokens?: number } | null
+    actual_amount?: string | null
   } | null>(null)
 
-  async function runDiagnose() {
+  async function runDiagnose(modeOverride?: 'offline' | 'live') {
     if (!backtestId) return
+    const targetMode = modeOverride ?? diagMode
+    setDiagMode(targetMode)
     setDiagBusy(true)
     setDiagError('')
     try {
-      const res = await api(`backtests/${backtestId}/ai-diagnose`, { mode: 'offline' })
+      const payload: Record<string, unknown> = { mode: targetMode }
+      if (diagGoal.trim()) payload.goal = diagGoal.trim()
+      const res = await api(`backtests/${backtestId}/ai-diagnose`, payload)
       setDiag(res as typeof diag)
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -301,35 +325,103 @@ export function BacktestDetailPage() {
                     )}
                     <pre className="formal-pre">{JSON.stringify({ result_sha256: detail.data?.result_sha256, reproducible: detail.data?.reproducible, reason: detail.data?.reason, strategy: view.strategy }, null, 2)}</pre>
                   </Panel>
-                  {(diagError || diag) && (
-                    <Panel title="AI 回测诊断与优化策略草稿（人工确认落库）" testId="backtest-ai-diagnose-panel">
-                      {diagError && <Alert type="error" showIcon message={term(t, diagError)} />}
-                      {diag && (
-                        <>
-                          {diag.diagnosis.map((item, idx) => (
-                            <Alert
-                              key={idx}
-                              type={item.severity === 'high' ? 'warning' : 'info'}
-                              showIcon
-                              style={{ marginBottom: 8 }}
-                              message={`${item.summary}（依据：${item.evidence}）`}
-                            />
-                          ))}
-                          <pre className="formal-pre">{JSON.stringify(diag.suggested_draft, null, 2)}</pre>
-                          {can('strategies.manage') && (
-                            <Space>
-                              <Button type="primary" disabled={diagBusy} onClick={() => void confirmOptimizedDraft()}>
-                                确认保存优化策略并重新回测
-                              </Button>
-                              <Button disabled={diagBusy} onClick={() => setDiag(null)}>
-                                放弃建议
-                              </Button>
-                            </Space>
-                          )}
-                        </>
-                      )}
-                    </Panel>
-                  )}
+                  <Panel
+                    title={isZh ? 'AI 回测复盘诊断与策略优化草稿（闭环 B · 人工确认落库）' : 'AI Backtest Diagnosis & Draft'}
+                    testId="backtest-ai-diagnose-panel"
+                  >
+                    <Space wrap style={{ marginBottom: 12 }}>
+                      <Radio.Group
+                        size="small"
+                        value={diagMode}
+                        onChange={(e) => setDiagMode(e.target.value)}
+                        disabled={diagBusy}
+                      >
+                        <Radio.Button value="offline">{isZh ? '确定性规则诊断（免费）' : 'Deterministic (Free)'}</Radio.Button>
+                        <Radio.Button value="live">{isZh ? 'DeepSeek 实网深度复盘' : 'DeepSeek Live Review'}</Radio.Button>
+                      </Radio.Group>
+                      <Input
+                        size="small"
+                        style={{ width: 280 }}
+                        value={diagGoal}
+                        disabled={diagBusy}
+                        onChange={(e) => setDiagGoal(e.target.value)}
+                        placeholder={isZh ? '可选优化目标，如：降低换手与手续费 / 控制熊市回撤' : 'Optional goal (e.g. lower turnover / drawdown)'}
+                      />
+                      <Button size="small" type="primary" loading={diagBusy} onClick={() => void runDiagnose()}>
+                        {diagMode === 'live'
+                          ? (isZh ? '运行 DeepSeek 复盘' : 'Run Live Review')
+                          : (isZh ? '运行规则诊断' : 'Run Diagnosis')}
+                      </Button>
+                    </Space>
+                    {diagError && <Alert type="error" showIcon style={{ marginBottom: 10 }} message={term(t, diagError)} />}
+                    {diag && (
+                      <>
+                        {diag.observed_metrics && (
+                          <Descriptions size="small" bordered column={4} style={{ marginBottom: 12 }}>
+                            <Descriptions.Item label={isZh ? '策略收益' : 'Return'}>
+                              {diag.observed_metrics.return_rate != null ? `${(diag.observed_metrics.return_rate * 100).toFixed(2)}%` : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '基准收益' : 'Benchmark'}>
+                              {diag.observed_metrics.benchmark_total_return != null
+                                ? `${(diag.observed_metrics.benchmark_total_return * 100).toFixed(2)}%`
+                                : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '超额收益' : 'Excess'}>
+                              {diag.observed_metrics.excess_return != null
+                                ? `${(diag.observed_metrics.excess_return * 100 >= 0 ? '+' : '')}${(diag.observed_metrics.excess_return * 100).toFixed(2)}%`
+                                : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '最大回撤' : 'Max DD'}>
+                              {diag.observed_metrics.max_drawdown != null ? `${(diag.observed_metrics.max_drawdown * 100).toFixed(2)}%` : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '夏普比率' : 'Sharpe'}>
+                              {diag.observed_metrics.sharpe_ratio != null ? diag.observed_metrics.sharpe_ratio.toFixed(2) : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '总换手' : 'Turnover'}>
+                              {diag.observed_metrics.turnover_total != null ? `${diag.observed_metrics.turnover_total.toFixed(2)}x` : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '累计手续费' : 'Fees'}>
+                              {diag.observed_metrics.total_fees != null ? `${diag.observed_metrics.total_fees.toFixed(2)} CNY` : '—'}
+                            </Descriptions.Item>
+                            <Descriptions.Item label={isZh ? '复盘模式' : 'Mode'}>
+                              <Tag color={diag.engine_mode === 'live' ? 'blue' : 'default'}>
+                                {diag.engine_mode === 'live' ? 'DeepSeek Live' : 'Offline Rules'}
+                              </Tag>
+                              {diag.actual_amount && <span className="qa-mono qa-small"> {diag.actual_amount} CNY</span>}
+                            </Descriptions.Item>
+                          </Descriptions>
+                        )}
+                        {diag.diagnosis.map((item, idx) => (
+                          <Alert
+                            key={idx}
+                            type={item.code === 'LLM_INSIGHT' ? 'success' : item.severity === 'high' ? 'error' : item.severity === 'medium' ? 'warning' : 'info'}
+                            showIcon
+                            style={{ marginBottom: 8 }}
+                            message={
+                              <span>
+                                <Tag color={item.code === 'LLM_INSIGHT' ? 'purple' : item.severity === 'high' ? 'red' : item.severity === 'medium' ? 'orange' : 'blue'}>
+                                  {item.code}
+                                </Tag>
+                                {item.summary}
+                              </span>
+                            }
+                            description={<span className="qa-mono qa-small">{isZh ? '确定性依据：' : 'Evidence: '}{item.evidence}</span>}
+                          />
+                        ))}
+                        <pre className="formal-pre">{JSON.stringify(diag.suggested_draft, null, 2)}</pre>
+                        {can('strategies.manage') && (
+                          <Space>
+                            <Button type="primary" disabled={diagBusy} onClick={() => void confirmOptimizedDraft()}>
+                              {isZh ? '确认保存优化策略并重新回测' : 'Confirm & Save Optimized Strategy'}
+                            </Button>
+                            <Button disabled={diagBusy} onClick={() => setDiag(null)}>
+                              {isZh ? '放弃建议' : 'Discard'}
+                            </Button>
+                          </Space>
+                        )}
+                      </>
+                    )}
+                  </Panel>
                 </>
               )}
             </>

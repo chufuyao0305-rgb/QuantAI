@@ -26,6 +26,13 @@ def list_joint_lake_sources(req: Request):
         return reply(req,dict(items=joint_screens.lake_sources(db,space)))
     return authenticated(req,'joint_lake_sources_read',task_handler=lookup,permission='joint.manage')
 
+@router.get('/api/v1/joint-screens/divergence-stats')
+def read_joint_divergence_stats(req: Request,mode: str=Query('deepseek_live'),limit: int=Query(30,ge=1,le=50)):
+    def lookup(db,space,user):
+        try: return reply(req,joint_screens.divergence_stats(db,space,user,mode=mode,limit=limit))
+        except ValueError as error: return joint_error(req,error)
+    return authenticated(req,'joint_divergence_stats_read',task_handler=lookup,permission='joint.manage')
+
 @router.post('/api/v1/joint-screens/precheck')
 def joint_precheck(req: Request,body: joint_screens.Input):
     def check(db,space,user):

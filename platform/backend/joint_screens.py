@@ -483,7 +483,12 @@ def reconcile(db,batch_size=100):
             continue
         policy=budgets.lock(db,p.workspace_id)
         limit=max(1,int(policy.concurrency or 1)) if policy else 1
-        in_flight=sum(1 for c in pending if c.status!='queued' or c.in_outbox)
+        in_flight=int(db.scalar(text(
+            "SELECT count(*) FROM tasks t "
+            "WHERE t.workspace_id=:space AND t.operation IN ('research_run','joint_evaluate') "
+            "AND t.status NOT IN ('succeeded','failed','cancelled') "
+            "AND (t.status!='queued' OR EXISTS(SELECT 1 FROM outbox o WHERE o.task_id=t.id AND o.attempt=t.attempt))"
+        ),dict(space=p.workspace_id)) or 0)
         for c in pending:
             if in_flight>=limit: break
             if c.status=='queued' and not c.in_outbox:
@@ -637,3 +642,198 @@ def read_draft(db,space,user,identifier):
     if digest(row.payload)!=row.sha256 or digest(read(db,space,user,row.parent_id)['result'])!=row.payload['report_sha256']:
         raise ValueError('JOINT_DRAFT_INTEGRITY_FAILED')
     return row.payload
+
+
+def _load_lake_hfq_series(instruments: set[str], min_as_of: date, max_as_of: date) -> tuple[bool, dict[str, list[tuple[str, float]]]]:
+    """Load PIT-lake HFQ close series `[min_as_of - 10d, max_as_of + 45d]` for ex-post forward return evaluation."""
+    if not instruments:
+        return False, {}
+    try:
+        import duckdb
+        import pit_lake_reference
+        ref = pit_lake_reference.load_manifest()
+        if not ref:
+            return False, {}
+        first_s = date.fromisoformat(ref['first_session'])
+        last_s = date.fromisoformat(ref['last_session'])
+        q_start = max(first_s, min_as_of - timedelta(days=10))
+        q_end = min(last_s, max_as_of + timedelta(days=45))
+        if q_start > q_end:
+            return False, {}
+        day_glob = pit_lake_reference._day_glob()
+        events_path = str(pit_lake_reference.reference_dir() / 'adj_events.parquet').replace('\\', '/')
+        con = duckdb.connect()
+        try:
+            con.execute('CREATE TEMP TABLE sel(inst VARCHAR)')
+            con.executemany('INSERT INTO sel VALUES (?)', [(s,) for s in sorted(instruments)])
+            rows = con.execute(f"""
+                SELECT d.instrument_id, CAST(d.date AS VARCHAR) AS date,
+                       d.close * coalesce(e.hfq_factor, 1.0) AS adj_close
+                FROM (
+                    SELECT instrument_id, CAST(date AS DATE) AS date, close
+                    FROM read_parquet('{day_glob}', union_by_name=true)
+                    WHERE CAST(date AS DATE) BETWEEN DATE '{q_start}' AND DATE '{q_end}'
+                      AND close > 0
+                ) d
+                JOIN sel ON sel.inst = d.instrument_id
+                ASOF LEFT JOIN read_parquet('{events_path}') e
+                  ON d.instrument_id = e.instrument_id AND d.date >= e.ex_date
+                ORDER BY d.instrument_id, d.date
+            """).fetchall()
+        finally:
+            con.close()
+        series: dict[str, list[tuple[str, float]]] = {}
+        for inst, d_iso, adj_c in rows:
+            if adj_c is not None and adj_c > 0:
+                series.setdefault(str(inst), []).append((str(d_iso)[:10], float(adj_c)))
+        return True, series
+    except Exception:
+        return False, {}
+
+
+def _forward_return(series: list[tuple[str, float]], as_of_iso: str, horizon: int) -> float | None:
+    if not series:
+        return None
+    base_idx = None
+    for idx, (d_iso, _) in enumerate(series):
+        if d_iso <= as_of_iso:
+            base_idx = idx
+        else:
+            break
+    if base_idx is None:
+        return None
+    target_idx = base_idx + horizon
+    if target_idx >= len(series):
+        return None
+    p0 = series[base_idx][1]
+    pt = series[target_idx][1]
+    if p0 <= 0 or pt <= 0:
+        return None
+    return round(pt / p0 - 1.0, 6)
+
+
+def divergence_stats(db, space, user, mode: str = 'deepseek_live', limit: int = 30) -> dict:
+    """Aggregate cross-section consensus/divergence samples and compute ex-post PIT-lake forward returns."""
+    if mode not in ('deepseek_live', 'offline_contract', 'all'):
+        raise ValueError('JOINT_INVALID_MODE')
+    rows = db.execute(
+        text(
+            "SELECT t.id, t.created_at, r.payload, r.sha256 "
+            "FROM tasks t JOIN joint_runs j ON j.task_id=t.id "
+            "JOIN task_results r ON r.task_id=t.id "
+            "WHERE t.workspace_id=:space AND t.owner_id=:user AND t.status='succeeded' "
+            "ORDER BY t.created_at DESC, t.id DESC LIMIT :limit"
+        ),
+        dict(space=space, user=user, limit=max(1, min(50, int(limit)))),
+    ).all()
+
+    samples: list[dict] = []
+    run_ids: set[str] = set()
+    as_of_dates: set[date] = set()
+    real_instruments: set[str] = set()
+
+    for r in rows:
+        payload = r.payload
+        if not isinstance(payload, dict) or digest(payload) != r.sha256:
+            continue
+        run_mode = payload.get('mode') or 'offline_contract'
+        if mode != 'all' and run_mode != mode:
+            continue
+        as_of_iso = str(payload.get('as_of') or '')[:10]
+        try:
+            as_of_d = date.fromisoformat(as_of_iso)
+        except ValueError:
+            continue
+        cands = [c for c in (payload.get('candidates') or []) if isinstance(c, dict) and c.get('ai_status') == 'evaluated']
+        if not cands:
+            continue
+        run_ids.add(str(r.id))
+        as_of_dates.add(as_of_d)
+        for c in cands:
+            inst = _canonical_instrument(str(c.get('instrument') or ''))
+            if inst and not inst.startswith('SYNTH_'):
+                real_instruments.add(inst)
+            div = c.get('divergence') or 'partial'
+            if div not in ('aligned', 'partial', 'divergent'):
+                div = 'partial'
+            samples.append(dict(
+                task_id=str(r.id),
+                mode=run_mode,
+                as_of=as_of_iso,
+                instrument=inst,
+                quant_rank=c.get('quant_rank'),
+                joint_rank=c.get('joint_rank'),
+                quant_score=c.get('quant_score'),
+                ai_score=c.get('ai_score'),
+                joint_score=c.get('joint_score'),
+                quant_stance=c.get('quant_stance'),
+                ai_stance=c.get('ai_stance'),
+                divergence=div,
+                confidence=c.get('confidence'),
+                fwd_5d=None,
+                fwd_20d=None,
+            ))
+
+    lake_available = False
+    if real_instruments and as_of_dates:
+        lake_available, series_map = _load_lake_hfq_series(real_instruments, min(as_of_dates), max(as_of_dates))
+        if lake_available:
+            for s in samples:
+                ser = series_map.get(s['instrument'])
+                if ser:
+                    s['fwd_5d'] = _forward_return(ser, s['as_of'], 5)
+                    s['fwd_20d'] = _forward_return(ser, s['as_of'], 20)
+
+    def _avg(vals: list[float]) -> float | None:
+        return round(sum(vals) / len(vals), 6) if vals else None
+
+    def _win(vals: list[float]) -> float | None:
+        return round(sum(1 for v in vals if v > 0) / len(vals), 4) if vals else None
+
+    def _summarize(bucket: list[dict], key: str) -> dict:
+        q_scores = [float(x['quant_score']) for x in bucket if isinstance(x.get('quant_score'), (int, float))]
+        a_scores = [float(x['ai_score']) for x in bucket if isinstance(x.get('ai_score'), (int, float))]
+        j_scores = [float(x['joint_score']) for x in bucket if isinstance(x.get('joint_score'), (int, float))]
+        r5 = [float(x['fwd_5d']) for x in bucket if isinstance(x.get('fwd_5d'), (int, float))]
+        r20 = [float(x['fwd_20d']) for x in bucket if isinstance(x.get('fwd_20d'), (int, float))]
+        return dict(
+            group=key,
+            count=len(bucket),
+            avg_quant_score=_avg(q_scores),
+            avg_ai_score=_avg(a_scores),
+            avg_joint_score=_avg(j_scores),
+            eval_5d_count=len(r5),
+            avg_fwd_5d=_avg(r5),
+            win_rate_5d=_win(r5),
+            eval_20d_count=len(r20),
+            avg_fwd_20d=_avg(r20),
+            win_rate_20d=_win(r20),
+        )
+
+    groups = [
+        _summarize([s for s in samples if s['divergence'] == k], k)
+        for k in ('aligned', 'partial', 'divergent')
+    ]
+    overall = _summarize(samples, 'overall')
+
+    # Compare ex-post performance of top-3 by quant_rank vs top-3 by joint_rank across runs
+    q_top = [s for s in samples if isinstance(s.get('quant_rank'), int) and s['quant_rank'] <= 3]
+    j_top = [s for s in samples if isinstance(s.get('joint_rank'), int) and s['joint_rank'] <= 3]
+    rank_comparison = dict(
+        quant_top3=_summarize(q_top, 'quant_top3'),
+        joint_top3=_summarize(j_top, 'joint_top3'),
+    )
+
+    return dict(
+        mode=mode,
+        runs_count=len(run_ids),
+        as_of_dates=sorted({d.isoformat() for d in as_of_dates}),
+        sample_count=len(samples),
+        lake_available=lake_available,
+        groups=groups,
+        overall=overall,
+        rank_comparison=rank_comparison,
+        samples=samples[:120],
+        methodology='ex_post_pit_lake_hfq_close_forward_5d_20d_not_investment_advice',
+    )
+

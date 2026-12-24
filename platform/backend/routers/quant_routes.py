@@ -97,10 +97,10 @@ def ai_draft_strategy(req: Request, body: dict):
         return reply(req, status=422, code='INVALID_DRAFT_REQUEST')
     def draft(db, space, user):
         try:
-            result = strategy_ai_draft.generate_draft(parsed)
+            result = strategy_ai_draft.generate_draft(parsed, db=db)
         except ValueError as error:
             code = str(error)
-            status = 409 if code == 'DEEPSEEK_DISABLED' else 422
+            status = 409 if code in ('DEEPSEEK_DISABLED', 'LIVE_MODEL_BUDGET_EXCEEDED') else 422
             return reply(req, status=status, code=code)
         audit(db, req, 'strategy_ai_draft', user, space)
         return reply(req, result, 200)

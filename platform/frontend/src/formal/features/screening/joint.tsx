@@ -5,6 +5,7 @@ import { KpiCard, KpiRow } from '../../kit'
 import { term } from '../shared'
 import { useJointController } from './joint-controller'
 import { JointMappingPanel } from './joint-mapping-panel'
+import { JointDivergenceStatsPanel } from './joint-divergence-panel'
 import { JointDetailModal, JointDraftModal } from './joint-modals'
 import { JointSubmitPanel } from './joint-submit-panel'
 import { JointDraftsPanel, JointRunsPanel } from './joint-tables'
@@ -124,6 +125,7 @@ export function JointScreensPage() {
           onLoadMore={c.loadMoreDrafts}
           onOpenDraft={c.openDraft}
         />
+        <JointDivergenceStatsPanel />
         {c.view && (
           <JointDetailModal
             view={c.view}

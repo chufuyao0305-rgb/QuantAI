@@ -479,7 +479,7 @@ def access_comparison(req,identifier,download=False):
 
 def joint_error(req,error):
     code=str(error)
-    status=404 if code.endswith('_MISSING') else 422 if code.startswith('BUDGET_') or code in ('JOINT_AS_OF_MISMATCH','JOINT_DRAFT_SELECTION_INVALID') else 409
+    status=404 if code.endswith('_MISSING') else 422 if code.startswith('BUDGET_') or code in ('JOINT_AS_OF_MISMATCH','JOINT_DRAFT_SELECTION_INVALID','JOINT_INVALID_MODE') else 409
     return reply(req,status=status,code=code)
 
 def access_joint_screen(req,identifier,download=False):

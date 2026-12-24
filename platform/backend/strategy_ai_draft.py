@@ -8,17 +8,35 @@ Safety guarantees:
 - Backtest diagnosis always anchors on deterministic, unmodified `observed_metrics` from
   persisted backtest task results.
 """
+from decimal import Decimal
 import json
 import os
 import re
 from typing import Literal
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
+import live_model_budget
 import strategy_dsl
 from live_model_budget import MODEL
+
+DIAGNOSE_INPUT_LIMIT = 8192
+DIAGNOSE_OUTPUT_LIMIT = 1024
+
+
+def _unwrap_metric(val) -> float | None:
+    if isinstance(val, dict):
+        val = val.get('value')
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
 
 
 class DraftRequest(BaseModel, extra='forbid'):
@@ -165,18 +183,21 @@ def _offline_draft(prompt: str, name: str | None) -> dict:
     )
 
 
-def _call_deepseek_json(system_prompt: str, user_payload: dict) -> dict:
+def _call_deepseek_json(system_prompt: str, user_payload: dict, db=None) -> tuple[dict, dict | None, str | None]:
     token = os.environ.get('DEEPSEEK_API_KEY')
     if os.environ.get('QUANTAI_LIVE_MODELS_ENABLED') != '1' or not token:
         raise ValueError('DEEPSEEK_DISABLED')
+    call_id = uuid4() if db is not None else None
+    if db is not None and call_id is not None:
+        live_model_budget.reserve(db, call_id, DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT)
     try:
-        with httpx.Client(timeout=25, follow_redirects=False, trust_env=False) as client:
+        with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as client:
             response = client.post(
                 'https://api.deepseek.com/chat/completions',
                 headers={'Authorization': f'Bearer {token}'},
                 json=dict(
                     model=MODEL,
-                    max_tokens=1024,
+                    max_tokens=DIAGNOSE_OUTPUT_LIMIT,
                     response_format={'type': 'json_object'},
                     thinking={'type': 'disabled'},
                     messages=[
@@ -186,16 +207,43 @@ def _call_deepseek_json(system_prompt: str, user_payload: dict) -> dict:
                 ),
             )
             response.raise_for_status()
-            content = response.json()['choices'][0]['message']['content']
-            return json.loads(content)
+            payload = response.json()
+            content = payload['choices'][0]['message']['content']
+            parsed = json.loads(content)
+            raw_usage = payload.get('usage') if isinstance(payload, dict) else None
+            usage = None
+            actual_cost = None
+            if isinstance(raw_usage, dict):
+                in_tok = raw_usage.get('prompt_tokens')
+                out_tok = raw_usage.get('completion_tokens')
+                if isinstance(in_tok, int) and isinstance(out_tok, int) and in_tok > 0 and out_tok > 0:
+                    usage = dict(inputTokens=in_tok, outputTokens=out_tok)
+            if db is not None and call_id is not None:
+                if usage is not None:
+                    actual_cost = live_model_budget.settle(db, call_id, usage, DIAGNOSE_OUTPUT_LIMIT)
+                else:
+                    actual_cost = str(live_model_budget.maximum_cost(DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT))
+            elif usage is not None:
+                actual_cost = str(live_model_budget.peak_cost(usage['inputTokens'], usage['outputTokens']))
+            return parsed, usage, actual_cost
     except httpx.HTTPStatusError as exc:
+        if db is not None and call_id is not None:
+            live_model_budget.release(db, call_id)
         code = {
             401: 'DEEPSEEK_KEY_REJECTED',
             402: 'DEEPSEEK_BALANCE_REQUIRED',
             429: 'DEEPSEEK_RATE_LIMITED',
         }.get(exc.response.status_code, 'DEEPSEEK_FAILED')
         raise ValueError(code) from None
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+    except ValueError as exc:
+        if db is not None and call_id is not None:
+            live_model_budget.release(db, call_id)
+        if str(exc) in ('LIVE_MODEL_BUDGET_EXCEEDED', 'LIVE_MODEL_INVALID_USAGE'):
+            raise
+        raise ValueError('AI_DRAFT_INVALID') from None
+    except (httpx.HTTPError, KeyError, IndexError, TypeError):
+        if db is not None and call_id is not None:
+            live_model_budget.release(db, call_id)
         raise ValueError('AI_DRAFT_INVALID') from None
 
 
@@ -218,7 +266,7 @@ def _sanitize_dsl_params(raw: dict) -> dict:
     return cleaned
 
 
-def generate_draft(body: DraftRequest) -> dict:
+def generate_draft(body: DraftRequest, db=None) -> dict:
     if body.mode == 'offline':
         return _offline_draft(body.prompt, body.name)
     sys_msg = (
@@ -231,7 +279,7 @@ def generate_draft(body: DraftRequest) -> dict:
         f'仅允许指标 {list(strategy_dsl.INDICATORS)}，排序指标 {list(strategy_dsl.RANK_INDICATORS)}，'
         f'操作符 {list(strategy_dsl.OPS)}。禁止输出任何代码或额外字段。'
     )
-    raw = _call_deepseek_json(sys_msg, dict(prompt=body.prompt, preferred_name=body.name))
+    raw, usage, actual_amount = _call_deepseek_json(sys_msg, dict(prompt=body.prompt, preferred_name=body.name), db=db)
     if not isinstance(raw, dict) or not isinstance(raw.get('params'), dict):
         raise ValueError('AI_DRAFT_INVALID')
     try:
@@ -249,6 +297,8 @@ def generate_draft(body: DraftRequest) -> dict:
         requires_confirmation=True,
         engine_mode='live',
         prompt=body.prompt,
+        usage=usage,
+        actual_amount=actual_amount,
     )
 
 
@@ -260,17 +310,19 @@ def _base_dsl_from_strategy(strategy: dict) -> dict:
     if kind == 'valuation_value':
         field = params.get('field', 'pe_ttm')
         ind = field if field in ('pe_ttm', 'pb_mrq') else 'pe_ttm'
+        top_n = max(1, min(20, int(params.get('top_n', 3))))
+        max_w = round(min(0.5, max(0.05, round(1.5 / max(top_n, 2), 2))), 2)
         return strategy_dsl.validate_params(dict(
             entry_logic='all',
             entry_rules=[dict(indicator=ind, op='gt', value=0.0)],
             exit_rules=[],
             rank_by=ind,
             rank_order='asc',
-            top_n=int(params.get('top_n', 3)),
-            hold_days=int(params.get('hold_days', 5)),
+            top_n=top_n,
+            hold_days=max(1, min(60, int(params.get('hold_days', 5)))),
             stop_loss_pct=None,
             take_profit_pct=None,
-            max_position_weight=0.5,
+            max_position_weight=max_w,
         ))
     return strategy_dsl.validate_params(dict(
         entry_logic='all',
@@ -298,17 +350,50 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
     res = item['result']
     metrics = res.get('metrics') or {}
     std = ((res.get('standard_metrics') or {}).get('values')) or {}
+    bench = res.get('benchmark') or {}
+    recon = res.get('reconciliation') or {}
     strategy = res.get('strategy') or {}
     blocked = res.get('blocked_orders') or []
 
+    ret = _unwrap_metric(metrics.get('return_rate'))
+    if ret is None:
+        ret = _unwrap_metric(std.get('total_return'))
+    mdd = _unwrap_metric(std.get('max_drawdown'))
+    sharpe = _unwrap_metric(std.get('sharpe'))
+    if sharpe is None:
+        sharpe = _unwrap_metric(std.get('sharpe_ratio'))
+    win_rate = _unwrap_metric(std.get('win_rate'))
+    ann_ret = _unwrap_metric(std.get('annual_return'))
+    vol = _unwrap_metric(std.get('volatility'))
+    turnover_total = _unwrap_metric(std.get('turnover_total'))
+    total_fees = _unwrap_metric(std.get('total_fees'))
+    bench_ret = _unwrap_metric(metrics.get('benchmark_total_return'))
+    if bench_ret is None:
+        bench_ret = _unwrap_metric(bench.get('total_return'))
+    excess_ret = _unwrap_metric(metrics.get('excess_return'))
+    if excess_ret is None and ret is not None and bench_ret is not None:
+        excess_ret = round(ret - bench_ret, 6)
+    initial_cash = _unwrap_metric(metrics.get('initial_cash')) or _unwrap_metric((res.get('execution') or {}).get('initial_cash')) or 100000.0
+    fee_ratio = round(total_fees / initial_cash, 6) if (total_fees is not None and initial_cash > 0) else None
+    recon_passed = recon.get('passed') if isinstance(recon, dict) and 'passed' in recon else None
+
     observed = dict(
         return_rate=metrics.get('return_rate'),
-        max_drawdown=std.get('max_drawdown'),
-        sharpe_ratio=std.get('sharpe_ratio'),
-        win_rate=std.get('win_rate'),
+        annual_return=ann_ret,
+        volatility=vol,
+        max_drawdown=mdd,
+        sharpe_ratio=sharpe,
+        win_rate=win_rate,
+        turnover_total=turnover_total,
+        total_fees=total_fees,
+        fee_to_initial_ratio=fee_ratio,
+        benchmark_total_return=bench_ret,
+        excess_return=excess_ret,
         orders=int(metrics.get('orders') or 0),
         sessions=int(metrics.get('sessions') or 0),
         blocked_orders=len(blocked),
+        reconciliation_passed=recon_passed,
+        equity_max_rel_diff=recon.get('equity_max_rel_diff') if isinstance(recon, dict) else None,
         strategy_id=strategy.get('id'),
         strategy_name=strategy.get('name') or 'Strategy',
         strategy_kind=strategy.get('kind') or 'unknown',
@@ -318,10 +403,16 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
     tuned = json.loads(json.dumps(base))
     diagnosis: list[dict] = []
 
-    mdd = observed['max_drawdown']
-    ret = observed['return_rate']
     orders = observed['orders']
     sessions = max(1, observed['sessions'])
+
+    if recon_passed is False:
+        diagnosis.append(dict(
+            code='RECONCILIATION_FAILED',
+            severity='high',
+            summary='独立账本对账未通过，需优先排查成交价、复权因子与整手/T+1约束，再评估收益指标。',
+            evidence=f"passed=False, equity_max_rel_diff={observed['equity_max_rel_diff']}",
+        ))
 
     if orders == 0:
         diagnosis.append(dict(
@@ -333,34 +424,56 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
         tuned['entry_logic'] = 'any'
         tuned['entry_rules'] = [dict(indicator='return_5', op='gt', value=-0.02)]
     else:
-        if mdd is not None and float(mdd) > 0.12:
+        if (fee_ratio is not None and fee_ratio >= 0.05) or (turnover_total is not None and turnover_total >= 30.0) or orders > sessions * 0.6:
+            fee_ev = f'orders={orders}, sessions={sessions}'
+            if turnover_total is not None:
+                fee_ev += f', turnover={turnover_total:.2f}x'
+            if total_fees is not None and fee_ratio is not None:
+                fee_ev += f', fees={total_fees:.2f} ({fee_ratio * 100:.2f}% of capital)'
+            diagnosis.append(dict(
+                code='HIGH_TURNOVER',
+                severity='high' if (fee_ratio is not None and fee_ratio >= 0.10) else 'medium',
+                summary='交易换手与手续费磨损显著，A 股双边佣金与印花税严重侵蚀净值；建议显著延长持有周期（如 15–20 个交易日）以降低换手。',
+                evidence=fee_ev,
+            ))
+            tuned['hold_days'] = min(60, max(int(tuned['hold_days']) + 5, 20 if (fee_ratio or 0) >= 0.10 else int(tuned['hold_days']) + 5))
+        if mdd is not None and abs(mdd) > 0.12:
             diagnosis.append(dict(
                 code='HIGH_DRAWDOWN',
                 severity='high',
                 summary='最大回撤偏高，建议启用或收紧止损并降低单票集中度。',
-                evidence=f'max_drawdown={mdd}',
+                evidence=f'max_drawdown={mdd:.4f}',
             ))
             tuned['stop_loss_pct'] = min(tuned.get('stop_loss_pct') or 0.08, 0.08)
             tuned['max_position_weight'] = round(min(float(tuned.get('max_position_weight', 0.5)), 0.35), 2)
-        if ret is not None and float(ret) < 0:
+        if excess_ret is not None and excess_ret < -0.05:
             diagnosis.append(dict(
-                code='NEGATIVE_RETURN',
+                code='UNDERPERFORM_BENCHMARK',
                 severity='high',
-                summary='区间收益为负，建议增加均线多头趋势过滤以回避下行阶段。',
-                evidence=f'return_rate={ret}',
+                summary='策略大幅跑输等权/指数基准，建议增加趋势或估值过滤，并避免在弱势行情中高频换手。',
+                evidence=f'return_rate={ret:.4f}, benchmark={bench_ret:.4f}, excess={excess_ret:+.4f}',
             ))
             if not any(r['indicator'] == 'ma_ratio_5_20' for r in tuned['entry_rules']) and len(tuned['entry_rules']) < 8:
                 tuned['entry_rules'].append(dict(indicator='ma_ratio_5_20', op='gt', value=0.0))
+        elif ret is not None and ret < 0:
+            if excess_ret is not None and excess_ret > 0.05:
+                diagnosis.append(dict(
+                    code='DEFENSIVE_OUTPERFORMANCE',
+                    severity='info',
+                    summary='区间绝对收益为负但显著跑赢下行基准，体现出防御抗跌特征；可增加趋势止损保护以进一步收窄下行回撤。',
+                    evidence=f'return_rate={ret:.4f}, benchmark={bench_ret:.4f}, excess={excess_ret:+.4f}',
+                ))
+            else:
+                diagnosis.append(dict(
+                    code='NEGATIVE_RETURN',
+                    severity='high',
+                    summary='区间收益为负，建议增加均线多头趋势过滤以回避下行阶段。',
+                    evidence=f'return_rate={ret:.4f}',
+                ))
+                if not any(r['indicator'] == 'ma_ratio_5_20' for r in tuned['entry_rules']) and len(tuned['entry_rules']) < 8:
+                    tuned['entry_rules'].append(dict(indicator='ma_ratio_5_20', op='gt', value=0.0))
             if tuned.get('stop_loss_pct') is None:
                 tuned['stop_loss_pct'] = 0.08
-        if orders > sessions * 0.6:
-            diagnosis.append(dict(
-                code='HIGH_TURNOVER',
-                severity='medium',
-                summary='交易频率偏高，手续费与滑点磨损明显，建议适当延长持有周期。',
-                evidence=f'orders={orders}, sessions={sessions}',
-            ))
-            tuned['hold_days'] = min(60, int(tuned['hold_days']) + 5)
         if observed['blocked_orders'] > 0:
             diagnosis.append(dict(
                 code='LIMIT_BLOCKED_ORDERS',
@@ -376,7 +489,7 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
         diagnosis.append(dict(
             code='HEALTHY_BASELINE',
             severity='info',
-            summary='回测交易与回撤处于常规区间，建议补充止盈/止损保护做样本外稳健性对比。',
+            summary='回测交易、超额收益与回撤处于健康区间，建议补充止盈/止损保护做多周期样本外稳健性对比。',
             evidence=f'return_rate={ret}, max_drawdown={mdd}, orders={orders}',
         ))
         if tuned.get('stop_loss_pct') is None:
@@ -384,20 +497,38 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
         if tuned.get('take_profit_pct') is None:
             tuned['take_profit_pct'] = 0.25
 
+    usage = None
+    actual_amount = None
     if body.mode == 'live':
         sys_msg = (
-            '你是量化回测诊断助手。严格基于提供的确定性 observed_metrics 给出优化后的 dsl_rules params，'
-            '不得编造或修改 observed_metrics。输出 JSON: {"params": {...}, "diagnosis_note": "..."}。'
+            '你是 A 股量化回测复盘与策略优化专家。严格基于提供的确定性 observed_metrics（收益、基准、超额、波动、最大回撤、夏普、换手、手续费、对账结果）进行复盘，'
+            '绝对禁止编造或篡改任何 observed_metrics 数值。'
+            '输出 JSON 对象: {"params": {...}, "diagnosis_note": "200字以内中文复盘要点（含归因、风险与改进理由）"}。'
+            f'params 仅允许指标 {list(strategy_dsl.INDICATORS)}，排序指标 {list(strategy_dsl.RANK_INDICATORS)}，操作符 {list(strategy_dsl.OPS)}，'
+            'top_n 1..20，hold_days 1..60，stop_loss_pct 0.01..0.5 或 null，take_profit_pct 0.02..2.0 或 null，max_position_weight 0.05..1.0。'
         )
-        raw = _call_deepseek_json(sys_msg, dict(observed_metrics=observed, current_dsl=base, goal=body.goal))
+        raw, usage, actual_amount = _call_deepseek_json(
+            sys_msg,
+            dict(observed_metrics=observed, current_dsl=base, rule_tuned_dsl=tuned, goal=body.goal),
+            db=db,
+        )
         if isinstance(raw, dict) and isinstance(raw.get('params'), dict):
-            tuned = raw['params']
+            try:
+                candidate = strategy_dsl.validate_params(_sanitize_dsl_params(raw['params']))
+                tuned = candidate
+            except Exception:
+                diagnosis.append(dict(
+                    code='LLM_PARAMS_FALLBACK',
+                    severity='info',
+                    summary='大模型给出的部分 DSL 参数超出白名单约束，已自动回退至通过安全校验的规则调优参数。',
+                    evidence='strict_dsl_guard',
+                ))
         if isinstance(raw, dict) and raw.get('diagnosis_note'):
             diagnosis.append(dict(
                 code='LLM_INSIGHT',
                 severity='info',
-                summary=str(raw['diagnosis_note'])[:300],
-                evidence='live_model_assisted',
+                summary=str(raw['diagnosis_note'])[:450],
+                evidence=f'model={MODEL}',
             ))
 
     validation, validated = _validation_report(tuned)
@@ -415,6 +546,8 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
             source_backtest_id=str(task_id),
         ),
         engine_mode=body.mode,
+        usage=usage,
+        actual_amount=actual_amount,
     )
 
 
@@ -576,13 +709,19 @@ def diagnose_lake_research(db, space, user, task_id, body: DiagnoseRequest) -> d
         ))
         suggested['n_drop'] = max(1, suggested['n_drop'] - 1)
 
+    usage = None
+    actual_amount = None
     if body.mode == 'live':
         sys_msg = (
             '你是量化多因子滚动研究诊断专家。严格基于提供的确定性 observed_metrics 分析全市场 Alpha158 滚动训练与 TopK 回测，'
             '不得编造或修改 observed_metrics。输出 JSON: {"suggested_config": {"universe_size": int, "train_sessions": int, '
             '"valid_sessions": int, "test_sessions": int, "topk": int, "n_drop": int, "num_boost_round": int}, "diagnosis_note": "..."}。'
         )
-        raw = _call_deepseek_json(sys_msg, dict(observed_metrics=observed, current_config=current_config, goal=body.goal))
+        raw, usage, actual_amount = _call_deepseek_json(
+            sys_msg,
+            dict(observed_metrics=observed, current_config=current_config, goal=body.goal),
+            db=db,
+        )
         if isinstance(raw, dict):
             sc = raw.get('suggested_config')
             if isinstance(sc, dict):
@@ -612,4 +751,6 @@ def diagnose_lake_research(db, space, user, task_id, body: DiagnoseRequest) -> d
         suggested_config=suggested,
         auto_persisted=False,
         confirmation_required=True,
+        usage=usage,
+        actual_amount=actual_amount,
     )
