@@ -17,12 +17,27 @@ function useLabels() {
 /* ------------------------------------------------------------------ */
 /* AI 管理：研究预算                                                    */
 /* ------------------------------------------------------------------ */
+type UnifiedBudget = {
+  currency: string
+  timezone: string
+  workspace_limit: string
+  workspace_used: string
+  workspace_remaining: string
+  global_limit: string
+  global_spent: string
+  global_remaining: string
+  effective_remaining: string
+  binding_cap: 'workspace' | 'global' | 'equal' | 'unconfigured'
+}
+
 type Budget = {
   configured: boolean
+  period?: string
   monthly_limit: string
   concurrency: number
   version: number
   usage: { actual: string; pending: string; active: number }
+  unified?: UnifiedBudget
 }
 
 export function AiAdminUsagePage() {
@@ -90,6 +105,20 @@ export function AiAdminUsagePage() {
                 <KpiCard label={t('budgetPending')} value={`${data.usage.pending} CNY`} />
                 <KpiCard label={t('budgetActive')} value={data.usage.active} />
                 <KpiCard label={t('budgetConcurrency')} value={data.concurrency} />
+                {data.unified && (
+                  <>
+                    <KpiCard
+                      label={t('budgetEffectiveRemaining')}
+                      value={`${data.unified.effective_remaining} CNY`}
+                      foot={`${t('budgetBindingCap')}: ${t(`budgetCap_${data.unified.binding_cap}`)}`}
+                    />
+                    <KpiCard
+                      label={t('budgetGlobalRemaining')}
+                      value={`${data.unified.global_remaining} / ${data.unified.global_limit} CNY`}
+                      foot={data.unified.timezone}
+                    />
+                  </>
+                )}
               </KpiRow>
               {!data.configured && <Alert type="warning" showIcon message={t('budgetUnconfigured')} />}
               <Panel title={t('budgetTitle')} testId="budget-panel">
