@@ -491,8 +491,7 @@ if __name__ == "__main__":
             with engine.begin() as connection:
                 import joint_screens
                 joint_screens.reconcile(connection)
-            with engine.begin() as connection:
-                task_schedules.dispatch_due(connection)
+            task_schedules.dispatch_due_nonblocking(engine)
             if dispatch():
                 continue
         except SQLAlchemyError:

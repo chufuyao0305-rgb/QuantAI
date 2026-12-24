@@ -268,7 +268,72 @@ def _enqueue_online(db, space, user, key, provider_code):
     return task
 
 
-def dispatch_due(db):
+EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync"})
+
+
+def _run_external_sync(kind, params):
+    """Run external market/benchmark sync outside any database transaction."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    if kind == "market_lake_sync":
+        import pit_lake_engine
+
+        end = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        start = end - timedelta(days=int(params.get("lookback_days", 5)))
+        try:
+            res = pit_lake_engine.sync_market_tdx_range(
+                start, end, refresh_meta=bool(params.get("refresh_meta", True))
+            )
+            synced_n = len(res.get("synced_days") or [])
+            cached_n = len(res.get("skipped_cached") or [])
+            failed_n = len(res.get("failed_days") or [])
+            rows_n = int(res.get("total_rows_written") or 0)
+            val_n = int(res.get("valuations_written") or 0)
+            last_outcome = (
+                f"synced:{synced_n}:cached:{cached_n}:rows={rows_n}:val={val_n}"
+                + (f":failed={failed_n}" if failed_n else "")
+            )
+            ran_ok = failed_n == 0
+            if res.get("reference_rebuilt"):
+                last_outcome += ":ref=rebuilt"
+            elif rows_n:
+                import pit_lake_reference
+                try:
+                    ref = pit_lake_reference.build()
+                    last_outcome += f":ref_sessions={ref['sessions']}"
+                except Exception as exc:
+                    last_outcome += f":ref_failed={str(exc)[:60]}"
+                    ran_ok = False
+            return ran_ok, last_outcome[:180]
+        except Exception as exc:
+            return False, f"failed:{str(exc)[:120]}"
+
+    if kind == "benchmark_sync":
+        import official_constituents as oc
+        import official_market_data as omd
+
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        start_iso = (today - timedelta(days=90)).isoformat()
+        end_iso = today.isoformat()
+        parts: list[str] = []
+        ran_ok = True
+        for idx in params.get("index_codes", ["000300"]):
+            try:
+                omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
+                r = oc.sync_benchmark_sector_inputs(idx, end_date=end_iso, sleep_seconds=0.05, prefer_lake=True)
+                parts.append(f"{idx}:{r['with_closes']}/{r['constituents']}")
+                if r["failed_codes"]:
+                    ran_ok = False
+            except Exception as exc:
+                parts.append(f"{idx}:err={str(exc)[:40]}")
+                ran_ok = False
+        return ran_ok, ",".join(parts)[:180]
+
+    raise ValueError("SCHEDULE_KIND_INVALID")
+
+
+def _dispatch_rows(db, *, defer_external: bool = False):
     rows = db.execute(text("""
         SELECT s.workspace_id, s.owner_id, s.kind, s.days, s.next_run_at, s.params, m.role
         FROM login_summary_schedules s
@@ -277,6 +342,7 @@ def dispatch_due(db):
         WHERE s.enabled AND s.next_run_at<=now() AND m.active AND u.active
         ORDER BY s.next_run_at LIMIT 20 FOR UPDATE OF s SKIP LOCKED
     """)).mappings().all()
+    deferred = []
     for row in rows:
         kind = row["kind"]
         allowed = db.scalar(
@@ -286,12 +352,24 @@ def dispatch_due(db):
         if not allowed:
             continue
         params = row["params"] if isinstance(row["params"], dict) else json.loads(row["params"] or "{}")
+        space, user, days = row["workspace_id"], row["owner_id"], row["days"]
+        if defer_external and kind in EXTERNAL_SYNC_KINDS:
+            # Advance next_run_at immediately inside this short transaction so row locks release
+            # before slow network I/O begins.
+            db.execute(text(f"""
+                UPDATE login_summary_schedules
+                SET last_outcome='running',
+                    next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
+                WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
+            """), dict(space=space, user=user, kind=kind, days=days))
+            deferred.append((space, user, kind, days, params))
+            continue
         stamp = row["next_run_at"].isoformat()
         digest = sha256(json.dumps(params, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
         key = uuid5(NAMESPACE_URL,
                     f"quantai-schedule:{row['kind']}:{row['workspace_id']}:{row['owner_id']}:{row['days']}:{digest}:{stamp}")
-        space, user, days = row["workspace_id"], row["owner_id"], row["days"]
         task = None
+        ran_ok = False
         if kind == "login_summary":
             task, _ = tasks.submit(db, space, user, key, days)
         elif kind == "fixture_import":
@@ -326,57 +404,11 @@ def dispatch_due(db):
         elif kind == "alert_evaluate":
             task, outcome = _evaluate_alerts(db, space, user, key, params["account_id"])
             last_outcome = outcome
-        elif kind == "market_lake_sync":
-            import pit_lake_engine
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-            end = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-            start = end - timedelta(days=int(params.get("lookback_days", 5)))
-            try:
-                res = pit_lake_engine.sync_market_tdx_range(
-                    start, end, refresh_meta=bool(params.get("refresh_meta", True))
-                )
-                synced_n = len(res.get("synced_days") or [])
-                cached_n = len(res.get("skipped_cached") or [])
-                failed_n = len(res.get("failed_days") or [])
-                rows_n = int(res.get("total_rows_written") or 0)
-                last_outcome = f"synced:{synced_n}:cached:{cached_n}:rows={rows_n}" + (f":failed={failed_n}" if failed_n else "")
-                ran_ok = failed_n == 0
-                if rows_n:
-                    import pit_lake_reference
-                    try:
-                        ref = pit_lake_reference.build()
-                        last_outcome += f":ref_sessions={ref['sessions']}"
-                    except Exception as exc:
-                        last_outcome += f":ref_failed={str(exc)[:60]}"
-                        ran_ok = False
-            except Exception as exc:
-                last_outcome = f"failed:{str(exc)[:120]}"
-                ran_ok = False
-        elif kind == "benchmark_sync":
-            import official_constituents as oc
-            import official_market_data as omd
-            from datetime import datetime
-            from zoneinfo import ZoneInfo
-            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-            start_iso = (today - timedelta(days=90)).isoformat()
-            end_iso = today.isoformat()
-            parts: list[str] = []
-            ran_ok = True
-            for idx in params.get("index_codes", ["000300"]):
-                try:
-                    omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
-                    r = oc.sync_benchmark_sector_inputs(idx, end_date=end_iso, sleep_seconds=0.05, prefer_lake=True)
-                    parts.append(f"{idx}:{r['with_closes']}/{r['constituents']}")
-                    if r["failed_codes"]:
-                        ran_ok = False
-                except Exception as exc:
-                    parts.append(f"{idx}:err={str(exc)[:40]}")
-                    ran_ok = False
-            last_outcome = ",".join(parts)[:180]
-        if kind not in ("alert_evaluate", "market_lake_sync", "benchmark_sync"):
+        elif kind in EXTERNAL_SYNC_KINDS:
+            ran_ok, last_outcome = _run_external_sync(kind, params)
+        if kind not in ("alert_evaluate", *EXTERNAL_SYNC_KINDS):
             last_outcome = "submitted" if task is not None else "not_submitted"
-        submitted_flag = ran_ok if kind in ("market_lake_sync", "benchmark_sync") else (task is not None)
+        submitted_flag = ran_ok if kind in EXTERNAL_SYNC_KINDS else (task is not None)
         db.execute(text(f"""
             UPDATE login_summary_schedules
             SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,
@@ -385,3 +417,23 @@ def dispatch_due(db):
             WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
         """), dict(space=space, user=user, kind=kind, days=days, submitted=submitted_flag,
                    outcome=last_outcome))
+    return deferred
+
+
+def dispatch_due(db):
+    _dispatch_rows(db, defer_external=False)
+
+
+def dispatch_due_nonblocking(db_engine):
+    """Claim due schedules in a short DB transaction and run external sync I/O outside any transaction."""
+    with db_engine.begin() as db:
+        deferred = _dispatch_rows(db, defer_external=True)
+    for space, user, kind, days, params in deferred:
+        ran_ok, outcome = _run_external_sync(kind, params)
+        with db_engine.begin() as db:
+            db.execute(text("""
+                UPDATE login_summary_schedules
+                SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,
+                    last_outcome=:outcome
+                WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
+            """), dict(space=space, user=user, kind=kind, days=days, submitted=ran_ok, outcome=outcome))

@@ -43,10 +43,28 @@ _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # ---------- low-level helpers ----------
 
-def _http_get(url: str, *, referer: str, timeout: int, context: ssl.SSLContext | None = None) -> bytes:
+def _http_get(
+    url: str,
+    *,
+    referer: str,
+    timeout: int,
+    context: ssl.SSLContext | None = None,
+    retries: int = 3,
+    backoff_seconds: float = 1.5,
+) -> bytes:
     req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
-    with urlopen(req, timeout=timeout, context=context) as resp:
-        return resp.read()
+    attempts = max(1, int(retries))
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            with urlopen(req, timeout=timeout, context=context) as resp:
+                return resp.read()
+        except (TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt + 1 < attempts and backoff_seconds > 0:
+                time.sleep(backoff_seconds * (2 ** attempt))
+    assert last_error is not None
+    raise last_error
 
 
 def _sw_ssl_context() -> ssl.SSLContext:

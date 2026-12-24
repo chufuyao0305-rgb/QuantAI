@@ -94,13 +94,17 @@ def _latest_tdx_day(bars_dir: Path) -> date | None:
     return best
 
 
-def save_snapshot_valuations(snap: list[dict], trade_date: str | date) -> int:
+def save_snapshot_valuations(snap: list[dict], trade_date: str | date, *, overwrite: bool = True) -> int:
     """Persist full-market Tencent snapshot PE/PB into a PIT daily valuation partition."""
     if not snap:
         return 0
     iso = trade_date.isoformat() if isinstance(trade_date, date) else str(trade_date)[:10]
     ymd = iso.replace("-", "")
     if len(ymd) != 8 or not ymd.isdigit():
+        return 0
+    val_dir = pit_lake.lake_root() / "valuations"
+    target = val_dir / f"_snapshot_val_{ymd}.parquet"
+    if not overwrite and target.exists() and target.stat().st_size > 0:
         return 0
     rows: list[dict] = []
     for item in snap:
@@ -124,9 +128,8 @@ def save_snapshot_valuations(snap: list[dict], trade_date: str | date) -> int:
         ))
     if not rows:
         return 0
-    val_dir = pit_lake.lake_root() / "valuations"
     val_dir.mkdir(parents=True, exist_ok=True)
-    pit_lake._write_parquet(val_dir / f"_snapshot_val_{ymd}.parquet", rows)
+    pit_lake._write_parquet(target, rows)
     invalidate_cross_section_cache()
     return len(rows)
 
@@ -1102,7 +1105,14 @@ def sync_market_tdx_range(
         val_date = max_synced_iso or _latest_tdx_day(bars_dir)
         if val_date is not None:
             try:
-                valuations_written = save_snapshot_valuations(snap, val_date)
+                from datetime import datetime as _dt
+                from zoneinfo import ZoneInfo as _ZI
+                today_iso = _dt.now(_ZI("Asia/Shanghai")).date().isoformat()
+                # Preserve immutable historical PIT valuation partitions: only overwrite today's partition
+                # or backfill a missing historical partition if absent.
+                valuations_written = save_snapshot_valuations(
+                    snap, val_date, overwrite=(val_date == today_iso),
+                )
             except OSError:
                 valuations_written = 0
 

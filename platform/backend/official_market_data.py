@@ -233,8 +233,17 @@ def _to_float(value) -> float | None:
         return None
 
 
-def fetch_csi_index_daily(index_code: str, start_date: str, end_date: str, timeout: int = 20) -> list[dict]:
+def fetch_csi_index_daily(
+    index_code: str,
+    start_date: str,
+    end_date: str,
+    timeout: int = 30,
+    *,
+    retries: int = 3,
+    backoff_seconds: float = 1.5,
+) -> list[dict]:
     """Fetch official daily bars from CSI (csindex.com.cn). Zero-auth, stdlib urllib only."""
+    import time
     code = str(index_code).strip().upper()
     if not re.fullmatch(r"[0-9A-Z]{6}", code):
         raise ValueError("BENCHMARK_CODE_INVALID")
@@ -247,8 +256,21 @@ def fetch_csi_index_daily(index_code: str, start_date: str, end_date: str, timeo
     query = urlencode({"indexCode": code, "startDate": earlier, "endDate": last.replace("-", "")})
     url = f"{CSI_INDEX_PERF_URL}?{query}"
     req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.csindex.com.cn/"})
-    with urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    attempts = max(1, int(retries))
+    last_error: Exception | None = None
+    payload = None
+    for attempt in range(attempts):
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            break
+        except (TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt + 1 < attempts and backoff_seconds > 0:
+                time.sleep(backoff_seconds * (2 ** attempt))
+    if payload is None:
+        assert last_error is not None
+        raise last_error
     if not isinstance(payload, dict) or str(payload.get("code")) != "200":
         raise RuntimeError(f"CSI_INDEX_FETCH_FAILED:{code}")
     rows = []

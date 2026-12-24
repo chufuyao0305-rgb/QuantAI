@@ -168,6 +168,7 @@ if [ "$rollbackFrontend" = "true" ]; then
     fi
     mv platform/frontend/dist.prev platform/frontend/dist
     rm -rf platform/frontend/dist.rollback_tmp
+    docker compose up -d --force-recreate --no-deps quantai-web </dev/null
     echo "FRONTEND_ROLLED_BACK"
   else
     echo "WARN: 未找到 platform/frontend/dist.prev，跳过前端回滚"
@@ -335,6 +336,8 @@ if [ "$runFe" = "true" ]; then
   fi
   mv platform/frontend/dist.new platform/frontend/dist
   rm -f dist.tar.gz
+  # bind-mount 按目录 inode 绑定；原子 mv 后必须重建 nginx 容器以挂载新 dist 的 inode
+  docker compose up -d --force-recreate --no-deps quantai-web </dev/null
   echo "FRONTEND_UPDATED"
 fi
 

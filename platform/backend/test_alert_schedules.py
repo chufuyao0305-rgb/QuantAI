@@ -146,3 +146,37 @@ def test_researcher_permitted_schedule_dispatches_and_viewer_is_blocked(client):
     make_due(space)
     dispatch()
     assert len(evaluation_ids(space)) == 1
+
+
+def test_nonblocking_external_schedule_runs_outside_db_transaction(client, monkeypatch):
+    import task_schedules
+
+    space, _ = paper_setup(client)
+    res = client.put(
+        '/api/v1/task-schedules/by-kind/benchmark_sync',
+        json=dict(enabled=True, utc_minute=630, iso_weekday=1, params=dict(index_codes=['000300', '000905'])),
+    )
+    assert res.status_code == 200
+    with engine.begin() as db:
+        db.execute(text("""UPDATE login_summary_schedules SET next_run_at=now()-interval '1 minute'
+            WHERE workspace_id=:space AND kind='benchmark_sync'"""), dict(space=space))
+
+    observed = {}
+
+    def fake_external(kind, params):
+        # Must already be committed with next_run_at in the future and no row lock held.
+        with engine.connect() as probe:
+            row = probe.execute(text("""
+                SELECT last_outcome, next_run_at > now() AS advanced
+                FROM login_summary_schedules
+                WHERE workspace_id=:space AND kind='benchmark_sync'
+            """), dict(space=space)).mappings().one()
+            observed.update(dict(row))
+        return True, '000300:300/300,000905:500/500'
+
+    monkeypatch.setattr(task_schedules, '_run_external_sync', fake_external)
+    task_schedules.dispatch_due_nonblocking(engine)
+
+    assert observed == dict(last_outcome='running', advanced=True)
+    row = next(r for r in client.get(SCHEDULES).json()['data']['items'] if r['kind'] == 'benchmark_sync')
+    assert row['last_outcome'] == '000300:300/300,000905:500/500' and row['last_run_at'] is not None

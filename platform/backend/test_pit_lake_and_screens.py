@@ -401,3 +401,14 @@ def test_default_as_of_anchors_to_latest_tdx_day_and_snapshot_valuations_pit(tmp
     bj_rows = bars._tdx_rows_for_instrument("CN:BJ:430047")
     assert [str(r["date"])[:10] for r in bj_rows] == [d1.isoformat(), d2.isoformat()]
 
+    # Immutable historical valuation guard: overwrite=False must not clobber existing partition.
+    skipped = pit_lake_engine.save_snapshot_valuations(
+        [dict(instrument_id="CN:SH:600519", name="贵州茅台", price=9999.0, pe_ttm=99.0, pb=99.0, suspended=False)],
+        d2,
+        overwrite=False,
+    )
+    assert skipped == 0
+    panel_after = pit_lake_engine.query_lake_cross_section(as_of=d2)
+    by_id_after = {r["instrument_id"]: r for r in panel_after["items"]}
+    assert by_id_after["CN:SH:600519"]["pe_ttm"] == pytest.approx(22.5)
+

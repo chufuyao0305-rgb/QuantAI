@@ -186,3 +186,41 @@ def test_missing_cache_is_empty_not_error(tmp_path):
     assert oc.list_weight_snapshots("000300", root=tmp_path) == []
     assert oc.load_weight_snapshot("000300", "2026-11-30", root=tmp_path) is None
     assert oc.load_benchmark_closes("000300", root=tmp_path) == {"index_code": "000300", "synced_through": None, "closes": {}}
+
+
+def test_csi_http_helpers_retry_transient_timeout(monkeypatch):
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._body
+
+    calls = {"oc": 0, "omd": 0}
+
+    def flaky_oc(req, timeout=None, context=None):
+        calls["oc"] += 1
+        if calls["oc"] < 3:
+            raise TimeoutError("The read operation timed out")
+        return _FakeResp(b"ok-bytes")
+
+    monkeypatch.setattr(oc, "urlopen", flaky_oc)
+    assert oc._http_get("https://example.invalid/x", referer="https://example.invalid/", timeout=5, retries=3, backoff_seconds=0) == b"ok-bytes"
+    assert calls["oc"] == 3
+
+    def flaky_omd(req, timeout=None):
+        calls["omd"] += 1
+        if calls["omd"] == 1:
+            raise TimeoutError("The read operation timed out")
+        payload = '{"code":"200","data":[{"indexCode":"000905","tradeDate":"20261222","close":5800.5,"open":5790,"high":5810,"low":5780}]}'
+        return _FakeResp(payload.encode("utf-8"))
+
+    monkeypatch.setattr(omd, "urlopen", flaky_omd)
+    rows = omd.fetch_csi_index_daily("000905", "2026-12-20", "2026-12-22", timeout=5, retries=3, backoff_seconds=0)
+    assert calls["omd"] == 2 and len(rows) == 1 and rows[0]["close"] == 5800.5
