@@ -10,6 +10,7 @@ PRICE_VERSION = 'deepseek-flash-peak-2026-12-15'
 CONTEXT_TOKENS = 1_048_576
 JOINT_INPUT_TOKENS = 32_768
 LIVE_MODE = 'deepseek_live'
+BUDGET_TIMEZONE = 'Asia/Shanghai'
 
 
 def require_enabled():
@@ -25,14 +26,20 @@ def maximum_cost(output_limit, input_limit=CONTEXT_TOKENS):
     return peak_cost(input_limit, output_limit)
 
 
-def check_available(db, output_limit, count=1, input_limit=CONTEXT_TOKENS):
-    if type(count) is not int or count < 1:
-        raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
-    amount = maximum_cost(output_limit, input_limit=input_limit) * count
+def spent_this_month(db) -> Decimal:
+    """Platform-wide settled + reserved live cost in the current Asia/Shanghai calendar month."""
     spent = db.scalar(text("""
         SELECT COALESCE(sum(amount), 0) FROM live_model_calls
         WHERE created_at >= date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'
     """))
+    return Decimal(str(spent or 0))
+
+
+def check_available(db, output_limit, count=1, input_limit=CONTEXT_TOKENS):
+    if type(count) is not int or count < 1:
+        raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
+    amount = maximum_cost(output_limit, input_limit=input_limit) * count
+    spent = spent_this_month(db)
     if spent + amount > LIMIT:
         raise ValueError('LIVE_MODEL_BUDGET_EXCEEDED')
     return amount

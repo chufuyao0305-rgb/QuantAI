@@ -43,14 +43,14 @@ QUEUE_BY_OPERATION = {
 # Single-process harnesses (tests, capacity probes) consume every class plus the legacy default queue.
 ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
 
-def run_live(task, check_live, output_limit, evidence):
+def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS):
     from engines.tradingagents import run
 
     live_budget.require_enabled()
     if not check_live():
         raise ValueError('ANALYSIS_STOPPED')
     with engine.begin() as db:
-        live_budget.reserve(db, task, output_limit)
+        live_budget.reserve(db, task, output_limit, input_limit=input_limit)
     try:
         result = run(check_live, output_limit, evidence=evidence, live=True)
         with engine.begin() as db:
@@ -165,7 +165,7 @@ def execute(self, task_id, attempt):
                 output_limit=parent.inputs['model']['max_output_tokens']
                 live=parent.inputs['request']['mode']==live_budget.LIVE_MODE
                 if live:
-                    output=run_live(task,check_live,output_limit,child.evidence)
+                    output=run_live(task,check_live,output_limit,child.evidence,input_limit=live_budget.JOINT_INPUT_TOKENS)
                 else:
                     output=run(check_live,output_limit,evidence=child.evidence)
                 validated=joint_screens.validate_output(child.evidence,output,live)

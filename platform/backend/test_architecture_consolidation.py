@@ -197,3 +197,55 @@ def test_unified_live_budget_coordinates_workspace_and_global(monkeypatch):
     assert kinds == ["ws_reserve", "gl_reserve", "gl_settle", "ws_finish", "gl_release", "ws_finish"]
     assert events[3][2] == Decimal("0.012345")
     assert events[5][2] is None
+
+
+def test_unified_budget_summary_and_input_limit_coordination(monkeypatch):
+    import research_budgets
+    import live_model_budget
+
+    # Unconfigured workspace -> effective_remaining is 0
+    u0 = research_budgets.unified_summary(
+        False, Decimal("0"),
+        {"actual": "0", "pending": "0", "active": 0},
+        {"limit": "20", "spent": "1.5", "remaining": "18.5", "timezone": "Asia/Shanghai"},
+    )
+    assert u0["binding_cap"] == "unconfigured" and u0["effective_remaining"] == "0"
+    assert u0["timezone"] == "Asia/Shanghai"
+
+    # Workspace cap (5) tighter than global cap (18.5)
+    u1 = research_budgets.unified_summary(
+        True, Decimal("5"),
+        {"actual": "0.5", "pending": "0.25", "active": 1},
+        {"limit": "20", "spent": "1.5", "remaining": "18.5", "timezone": "Asia/Shanghai"},
+    )
+    assert u1["binding_cap"] == "workspace"
+    assert Decimal(u1["workspace_remaining"]) == Decimal("4.25")
+    assert Decimal(u1["effective_remaining"]) == Decimal("4.25")
+
+    # Global cap (2.0) tighter than workspace cap (25)
+    u2 = research_budgets.unified_summary(
+        True, Decimal("30"),
+        {"actual": "5", "pending": "0", "active": 0},
+        {"limit": "20", "spent": "18.0", "remaining": "2.0", "timezone": "Asia/Shanghai"},
+    )
+    assert u2["binding_cap"] == "global"
+    assert Decimal(u2["effective_remaining"]) == Decimal("2.0")
+
+    # reserve_live_call forwards input_limit to both workspace peak estimate and global reserve
+    captured = {}
+    monkeypatch.setattr(research_budgets, "lock", lambda db, space: object())
+    monkeypatch.setattr(
+        research_budgets, "reserve",
+        lambda db, space, owner, key, fp, amount, pv: (captured.update(ws_amount=amount) or "res-2", True),
+    )
+    monkeypatch.setattr(
+        live_model_budget, "reserve",
+        lambda db, cid, lim, input_limit=live_model_budget.CONTEXT_TOKENS: captured.update(gl_input_limit=input_limit),
+    )
+    res_id = research_budgets.reserve_live_call(
+        None, "sp", "u", uuid4(), 512, "fp", input_limit=live_model_budget.JOINT_INPUT_TOKENS,
+    )
+    assert res_id == "res-2"
+    assert captured["gl_input_limit"] == live_model_budget.JOINT_INPUT_TOKENS
+    expected_peak = live_model_budget.maximum_cost(512, input_limit=live_model_budget.JOINT_INPUT_TOKENS)
+    assert captured["ws_amount"] == expected_peak.quantize(Decimal("0.000001"))

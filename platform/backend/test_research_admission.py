@@ -14,9 +14,16 @@ from test_snapshots import execute
 def test_policy_and_atomic_reservations(client):
     space,second=sign_in(client)
     url='/api/v1/budgets'
-    assert not client.get(url).json()['data']['configured']
+    unconfigured = client.get(url).json()['data']
+    assert not unconfigured['configured']
+    assert unconfigured['period'] == 'calendar_month_asia_shanghai'
+    assert unconfigured['unified']['binding_cap'] == 'unconfigured'
+    assert unconfigured['unified']['effective_remaining'] == '0'
     body=dict(monthly_limit='1',concurrency=4,expected_version=0)
-    assert client.put(url,json=body).status_code==200
+    configured = client.put(url,json=body)
+    assert configured.status_code==200
+    assert configured.json()['data']['unified']['binding_cap'] == 'workspace'
+    assert Decimal(configured.json()['data']['unified']['effective_remaining']) == Decimal('1')
     assert client.put(url,json=body).status_code==409
     assert client.put(url,json={**body,'expected_version':1,'monthly_limit':'NaN'}).status_code==422
     with engine.begin() as db:
