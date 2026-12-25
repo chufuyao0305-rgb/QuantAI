@@ -799,6 +799,15 @@ def format_weekly_review_payload(channel: str, report: dict) -> dict:
                 s_str = "、".join(f"{s['industry']} {s['weight_pct']:.0f}%" for s in secs[:3])
                 block.append(f"> 行业暴露：{s_str}")
             parts.append("\n".join(block))
+        ai_c = report.get("ai_commentary")
+        if isinstance(ai_c, dict) and ai_c.get("headline"):
+            ai_tag = "DeepSeek AI" if ai_c.get("mode") == "deepseek_live" else "规则摘要"
+            ai_lines = [f"**AI 周度复盘点评（{ai_tag}）**：{ai_c['headline']}"]
+            for h in (ai_c.get("highlights") or [])[:3]:
+                ai_lines.append(f"> · {h}")
+            for nf in (ai_c.get("next_week_focus") or [])[:2]:
+                ai_lines.append(f"> → {nf}")
+            parts.append("\n".join(ai_lines))
         parts.append("<font color=\"comment\">注：基于模拟盘不可篡改账本自动复盘，仅作策略研究评估参考。</font>")
         return {"msgtype": "markdown", "markdown": {"content": "\n\n".join(parts)}}
 
@@ -809,6 +818,11 @@ def format_weekly_review_payload(channel: str, report: dict) -> dict:
         lines.append(
             f"- {a.get('account_name')}: 本周{float(a.get('week_return_pct') or 0):+.2f}%{alpha_str} 累计{float(a.get('cum_return_pct') or 0):+.2f}% 回撤{float(a.get('drawdown_pct') or 0):.2f}%"
         )
+    ai_c = report.get("ai_commentary")
+    if isinstance(ai_c, dict) and ai_c.get("headline"):
+        lines.append(f"AI点评: {ai_c['headline']}")
+        for h in (ai_c.get("highlights") or [])[:2]:
+            lines.append(f"  * {h}")
     if channel == "feishu":
         return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
     return {"event": "quantai.weekly.review", "report": report}

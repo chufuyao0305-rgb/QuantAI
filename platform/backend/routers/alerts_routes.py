@@ -300,6 +300,7 @@ def preview_weekly_review(
     req: Request,
     lookback_sessions: int = Query(5, ge=1, le=30),
     benchmark_code: str = Query('000300', pattern=r'^(000300|000905|000016|000852)$'),
+    include_ai_summary: bool = Query(False),
 ):
     import weekly_review
     def lookup(db, space, user):
@@ -308,6 +309,7 @@ def preview_weekly_review(
             lookback_sessions=lookback_sessions,
             benchmark_code=benchmark_code,
             push_webhook=False,
+            include_ai_summary=include_ai_summary,
         ))
     return authenticated(req, 'weekly_review_preview', task_handler=lookup, permission='strategies.read')
 
@@ -325,6 +327,7 @@ def run_weekly_review(req: Request, body: dict | None = None):
             lookback_sessions=parsed.lookback_sessions,
             benchmark_code=parsed.benchmark_code,
             push_webhook=parsed.push_webhook,
+            include_ai_summary=parsed.include_ai_summary,
         )
         audit(db, req, 'weekly_review_run', user, space)
         return reply(req, res, 200)

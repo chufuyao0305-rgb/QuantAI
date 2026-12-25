@@ -23,6 +23,30 @@ type PitDataset = { id: string; instrument_count: number; start_date: string; en
 
 type LakeRef = { first_session: string; last_session: string; sessions: number }
 
+type TimingMetricSummary = {
+  total_return_pct: number
+  annual_return_pct: number
+  max_drawdown_pct: number
+  sharpe: number
+  trade_count: number
+  ending_equity: number
+}
+
+type RegimeTimingCompareResult = {
+  strategy_name: string
+  start_date: string
+  end_date: string
+  universe_size: number
+  baseline: TimingMetricSummary
+  with_regime_timing: TimingMetricSummary
+  delta: {
+    total_return_pp: number
+    max_drawdown_improvement_pp: number
+    sharpe_delta: number
+    avg_timing_position_pct: number | null
+  }
+}
+
 export function BacktestNewPage() {
   const { api, onExpired } = useFormal()
   const { tn, tf, t } = useLabels()
@@ -47,6 +71,40 @@ export function BacktestNewPage() {
   const [lakeEnd, setLakeEnd] = useState('')
   const [lakeSymbols, setLakeSymbols] = useState('')
   const [lakeUniverseSize, setLakeUniverseSize] = useState('30')
+  const [cmpBusy, setCmpBusy] = useState(false)
+  const [cmpError, setCmpError] = useState('')
+  const [cmpResult, setCmpResult] = useState<RegimeTimingCompareResult | null>(null)
+
+  const selectedStrategy = (strategies.data?.items ?? []).find((s) => s.id === strategyId)
+
+  async function runRegimeCompare() {
+    if (!strategyId) return
+    setCmpBusy(true)
+    setCmpError('')
+    try {
+      const syms = lakeSymbols
+        .split(/[\s,;，；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const res = await api<RegimeTimingCompareResult>(
+        `strategies/${strategyId}/regime-timing-compare`,
+        {
+          start_date: lakeStart || undefined,
+          end_date: lakeEnd || undefined,
+          universe_size: Number(lakeUniverseSize) || 30,
+          ...(syms.length > 0 ? { symbols: syms } : {}),
+        },
+        undefined,
+        'POST',
+      )
+      setCmpResult(res)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setCmpError(typeof reason === 'string' ? reason : 'unavailable')
+    } finally {
+      setCmpBusy(false)
+    }
+  }
 
   useEffect(() => {
     const first = pitDatasets.data?.items?.[0]?.id
@@ -227,6 +285,50 @@ export function BacktestNewPage() {
                   onChange={(e) => setLakeSymbols(e.target.value)}
                   placeholder={isZh ? '可选：指定证券代码（如 600519.SH, 000001.SZ）；留空则按每月末之前的成交额选取 Top N 非 ST 股票' : 'Optional symbols (e.g. 600519.SH); leave blank for a month-end point-in-time top-N universe'}
                 />
+                {selectedStrategy?.kind === 'dsl_rules' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 4, borderTop: '1px solid var(--border-subtle, #2a2f3a)' }}>
+                    <Space wrap>
+                      <Button size="small" loading={cmpBusy} onClick={() => void runRegimeCompare()}>
+                        {isZh ? '慢变量择时 A/B 对比（不择时 vs Guard PE5Y + SlowTrend）' : 'Slow-Variable Timing A/B Compare'}
+                      </Button>
+                      <span className="qa-dim qa-small">
+                        {isZh ? '严格 t-1 因果仓位控制，不修改原策略版本' : 'Strict t-1 causal sizing without mutating the strategy'}
+                      </span>
+                    </Space>
+                    {cmpError && <Alert type="error" showIcon message={term(t, cmpError)} />}
+                    {cmpResult && (
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8 }}>
+                        <div style={{ padding: 10, borderRadius: 6, background: 'rgba(128,128,128,0.08)' }}>
+                          <div className="qa-small qa-dim">{isZh ? '基准（不择时 · 95%满仓）' : 'Baseline (No Timing)'}</div>
+                          <div className="qa-mono" style={{ marginTop: 4 }}>
+                            {isZh ? '总收益' : 'Return'}: <b>{cmpResult.baseline.total_return_pct >= 0 ? '+' : ''}{cmpResult.baseline.total_return_pct}%</b> ·{' '}
+                            {isZh ? '最大回撤' : 'MaxDD'}: <b>{cmpResult.baseline.max_drawdown_pct}%</b> ·{' '}
+                            Sharpe: <b>{cmpResult.baseline.sharpe}</b>
+                          </div>
+                        </div>
+                        <div style={{ padding: 10, borderRadius: 6, background: 'rgba(22,119,255,0.08)' }}>
+                          <div className="qa-small qa-dim">
+                            {isZh ? '开启慢变量择时' : 'With Slow Timing'}
+                            {cmpResult.delta.avg_timing_position_pct != null ? ` (${isZh ? '均仓' : 'Avg'} ${cmpResult.delta.avg_timing_position_pct}%)` : ''}
+                          </div>
+                          <div className="qa-mono" style={{ marginTop: 4 }}>
+                            {isZh ? '总收益' : 'Return'}: <b>{cmpResult.with_regime_timing.total_return_pct >= 0 ? '+' : ''}{cmpResult.with_regime_timing.total_return_pct}%</b> ·{' '}
+                            {isZh ? '最大回撤' : 'MaxDD'}: <b>{cmpResult.with_regime_timing.max_drawdown_pct}%</b> ·{' '}
+                            Sharpe: <b>{cmpResult.with_regime_timing.sharpe}</b>
+                          </div>
+                        </div>
+                        <div style={{ padding: 10, borderRadius: 6, background: 'rgba(82,196,26,0.08)' }}>
+                          <div className="qa-small qa-dim">{isZh ? '择时净改善（Delta）' : 'Timing Delta'}</div>
+                          <div className="qa-mono" style={{ marginTop: 4 }}>
+                            {isZh ? '收益差' : 'Ret Δ'}: <b>{cmpResult.delta.total_return_pp >= 0 ? '+' : ''}{cmpResult.delta.total_return_pp}pp</b> ·{' '}
+                            {isZh ? '回撤改善' : 'DD ↓'}: <b>{cmpResult.delta.max_drawdown_improvement_pp >= 0 ? '+' : ''}{cmpResult.delta.max_drawdown_improvement_pp}pp</b> ·{' '}
+                            Sharpe Δ: <b>{cmpResult.delta.sharpe_delta >= 0 ? '+' : ''}{cmpResult.delta.sharpe_delta}</b>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </Panel>
           )}

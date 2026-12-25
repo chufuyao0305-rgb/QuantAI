@@ -211,19 +211,21 @@ def validate_params(kind, params, *, enabled, days=None):
             cleaned["auto_cost_stop_loss_pct"] = round(float(auto_sl), 2)
         return cleaned, 0
     if kind == "weekly_review":
-        allowed_keys = {"lookback_sessions", "benchmark_code", "push_webhook"}
+        allowed_keys = {"lookback_sessions", "benchmark_code", "push_webhook", "include_ai_summary"}
         if set(params) - allowed_keys:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         lb = params.get("lookback_sessions", 5)
         bench = params.get("benchmark_code", "000300")
         push_wh = params.get("push_webhook", True)
+        inc_ai = params.get("include_ai_summary", False)
         if (
             type(lb) is not int or not 1 <= lb <= 30
             or bench not in {"000300", "000905", "000016", "000852"}
             or type(push_wh) is not bool
+            or type(inc_ai) is not bool
         ):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        return dict(lookback_sessions=lb, benchmark_code=bench, push_webhook=push_wh), 0
+        return dict(lookback_sessions=lb, benchmark_code=bench, push_webhook=push_wh, include_ai_summary=inc_ai), 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -613,6 +615,7 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                     lookback_sessions=int(params.get("lookback_sessions", 5)),
                     benchmark_code=str(params.get("benchmark_code", "000300")),
                     push_webhook=bool(params.get("push_webhook", True)),
+                    include_ai_summary=bool(params.get("include_ai_summary", False)),
                 )
                 ran_ok = True
                 wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
@@ -702,6 +705,7 @@ def dispatch_due_nonblocking(db_engine):
                         lookback_sessions=int(params.get("lookback_sessions", 5)),
                         benchmark_code=str(params.get("benchmark_code", "000300")),
                         push_webhook=bool(params.get("push_webhook", True)),
+                        include_ai_summary=bool(params.get("include_ai_summary", False)),
                     )
                     ran_ok = True
                     wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))

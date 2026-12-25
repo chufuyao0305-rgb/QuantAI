@@ -25,6 +25,129 @@ class WeeklyReviewRequest(BaseModel, extra="forbid"):
     lookback_sessions: int = Field(default=5, ge=1, le=30)
     benchmark_code: str = Field(default="000300", pattern=r"^(000300|000905|000016|000852)$")
     push_webhook: bool = True
+    include_ai_summary: bool = False
+
+
+_AI_WEEKLY_SYSTEM_PROMPT = (
+    "你是 QuantAI 量化投研复盘助手。仅依据输入 JSON 中的模拟盘账本与大盘择时数据，输出简洁中文周度复盘点评，"
+    "严禁编造任何未出现的股票代码、收益率或回撤数字，不构成投资建议。"
+    "严格返回 JSON 对象，字段：headline（字符串，<=45字）、highlights（字符串数组，2-3条，每条<=55字）、"
+    "next_week_focus（字符串数组，1-2条，每条<=55字）。"
+)
+
+
+def _offline_ai_commentary(report: dict) -> dict:
+    """Deterministic Chinese weekly commentary anchored strictly on observed ledger metrics."""
+    accts = report.get("accounts") or []
+    regime = report.get("market_regime") or {}
+    timing = regime.get("timing") if isinstance(regime.get("timing"), dict) else None
+
+    if not accts:
+        return dict(
+            mode="offline_fallback",
+            headline="本周暂无活跃模拟盘账户记录，建议完成策略部署后跟踪归因。",
+            highlights=["当前工作区无模拟盘持仓或交易记录。"],
+            next_week_focus=["确认盘后策略信号与模拟盘绑定后观察下周表现。"],
+        )
+
+    avg_wk = sum(float(a.get("week_return_pct") or 0.0) for a in accts) / len(accts)
+    alphas = [float(a["alpha_pct"]) for a in accts if a.get("alpha_pct") is not None]
+    avg_alpha = (sum(alphas) / len(alphas)) if alphas else None
+    max_dd = max(float(a.get("drawdown_pct") or 0.0) for a in accts)
+    best = max(accts, key=lambda a: float(a.get("week_return_pct") or 0.0))
+
+    alpha_note = f"、平均超额 {avg_alpha:+.2f}%" if avg_alpha is not None else ""
+    headline = f"本周 {len(accts)} 个模拟盘平均收益 {avg_wk:+.2f}%{alpha_note}，最大回撤 {max_dd:.2f}%。"
+
+    highlights = [
+        f"领跑账户「{best.get('account_name')}」本周 {float(best.get('week_return_pct') or 0.0):+.2f}%（仓位 {float(best.get('position_ratio_pct') or 0.0):.0f}%）。",
+    ]
+    if max_dd >= 8.0:
+        highlights.append(f"风险提示：最高回撤达 {max_dd:.2f}%，建议核查持仓集中度与止损纪律。")
+    else:
+        highlights.append(f"回撤控制平稳（最高 {max_dd:.2f}%），账本与仓位运行正常。")
+
+    if timing and timing.get("target_position_pct") is not None:
+        t_pos = float(timing["target_position_pct"])
+        highlights.append(
+            f"慢变量择时目标仓位 {t_pos:.0f}%（PE5Y {float(timing.get('pe_5y_pct') or 0.0):.0f}% / {timing.get('valuation_label') or '中性'}）。"
+        )
+        next_focus = [
+            f"下周优先对齐慢变量择时仓位上限（{t_pos:.0f}%），避免在估值偏高区间过度加仓。",
+            "结合盘后调仓手数清单与盘中止损线执行纪律，不构成投资建议。",
+        ]
+    else:
+        next_focus = ["下周持续跟踪高贡献行业与拖累个股，按既定策略纪律执行（仅作研究参考）。"]
+
+    return dict(
+        mode="offline_fallback",
+        headline=headline,
+        highlights=highlights[:3],
+        next_week_focus=next_focus[:2],
+    )
+
+
+def build_ai_commentary(report: dict, *, db=None, use_live: bool = True) -> dict:
+    """Generate structured Chinese weekly review commentary via DeepSeek with safe offline fallback."""
+    if not use_live:
+        return _offline_ai_commentary(report)
+    try:
+        import strategy_ai_draft
+
+        compact_payload = dict(
+            generated_at=report.get("generated_at"),
+            benchmark_code=report.get("benchmark_code"),
+            lookback_sessions=report.get("lookback_sessions"),
+            market_regime=(
+                {
+                    "label": (report.get("market_regime") or {}).get("label"),
+                    "score": (report.get("market_regime") or {}).get("score"),
+                    "timing": (report.get("market_regime") or {}).get("timing"),
+                }
+                if isinstance(report.get("market_regime"), dict)
+                else None
+            ),
+            accounts=[
+                {
+                    "name": a.get("account_name"),
+                    "week_return_pct": a.get("week_return_pct"),
+                    "alpha_pct": a.get("alpha_pct"),
+                    "cum_return_pct": a.get("cum_return_pct"),
+                    "drawdown_pct": a.get("drawdown_pct"),
+                    "position_ratio_pct": a.get("position_ratio_pct"),
+                    "top_contributors": [
+                        {"code": x.get("instrument_id"), "name": x.get("name"), "ret_pct": x.get("period_return_pct")}
+                        for x in (a.get("top_contributors") or [])[:2]
+                    ],
+                    "bottom_contributors": [
+                        {"code": x.get("instrument_id"), "name": x.get("name"), "ret_pct": x.get("period_return_pct")}
+                        for x in (a.get("bottom_contributors") or [])[:2]
+                    ],
+                }
+                for a in (report.get("accounts") or [])[:5]
+            ],
+        )
+        parsed, usage, cost = strategy_ai_draft._call_deepseek_json(
+            _AI_WEEKLY_SYSTEM_PROMPT, compact_payload, db=db
+        )
+        headline = str(parsed.get("headline") or "").strip()
+        highlights = [str(x).strip() for x in (parsed.get("highlights") or []) if str(x).strip()][:3]
+        next_focus = [str(x).strip() for x in (parsed.get("next_week_focus") or []) if str(x).strip()][:2]
+        if not headline:
+            raise ValueError("AI_EMPTY_HEADLINE")
+        return dict(
+            mode="deepseek_live",
+            headline=headline[:80],
+            highlights=[h[:90] for h in highlights],
+            next_week_focus=[n[:90] for n in next_focus],
+            usage=usage,
+            cost_cny=cost,
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOG.info("Weekly review AI live commentary fell back to offline rules: %s", exc)
+        fb = _offline_ai_commentary(report)
+        fb["fallback_reason"] = str(exc)[:80]
+        return fb
 
 
 def _benchmark_period_return(benchmark_code: str, start_date: str, end_date: str) -> float | None:
@@ -204,6 +327,7 @@ def generate_weekly_review(
     lookback_sessions: int = 5,
     benchmark_code: str = "000300",
     push_webhook: bool = False,
+    include_ai_summary: bool = False,
     opener=None,
 ) -> dict:
     """Build weekly attribution review across all paper accounts of this user, optionally pushing webhook."""
@@ -263,6 +387,9 @@ def generate_weekly_review(
         accounts=summaries,
         market_regime=regime,
     )
+
+    if include_ai_summary:
+        report["ai_commentary"] = build_ai_commentary(report, db=db, use_live=True)
 
     webhook_results: list[dict] = []
     if push_webhook and summaries:

@@ -17,7 +17,7 @@ param(
     [string]$RemoteHost = '10.0.7.94',
     [string]$RemoteUser = 'root',
     [string]$RemoteDir = '/opt/quantai-test',
-    [string]$Origin = 'https://10.0.7.94:8443',
+    [string]$Origin = 'https://quantai.test.xygpark.com',
     [int]$DiskWarnPct = 85,
     [string]$OutLog = ''
 )

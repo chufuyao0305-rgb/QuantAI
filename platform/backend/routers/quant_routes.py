@@ -106,6 +106,64 @@ def ai_draft_strategy(req: Request, body: dict):
         return reply(req, result, 200)
     return authenticated(req, 'strategy_ai_draft', task_handler=draft, permission='strategies.manage')
 
+
+@router.post('/api/v1/strategies/{strategy_id}/regime-timing-compare')
+def compare_strategy_regime_timing(req: Request, strategy_id: UUID, body: dict | None = None):
+    import market_regime
+    import pit_backtest
+    payload = body or {}
+    start_date = str(payload.get('start_date') or '').strip()
+    end_date = str(payload.get('end_date') or '').strip()
+    try:
+        universe_size = max(5, min(150, int(payload.get('universe_size') or 60)))
+        initial_cash = float(payload.get('initial_cash') or 100000.0)
+        if initial_cash <= 0:
+            raise ValueError()
+    except Exception:
+        return reply(req, status=422, code='INVALID_COMPARE_REQUEST')
+    symbols = [str(s).strip() for s in (payload.get('symbols') or []) if str(s).strip()] or None
+
+    def run_cmp(db, space, user):
+        row = db.execute(
+            text("SELECT id, name, kind, params FROM strategies WHERE id=:id AND workspace_id=:s AND owner_id=:u"),
+            dict(id=strategy_id, s=space, u=user),
+        ).first()
+        if not row:
+            return reply(req, status=404, code='STRATEGY_NOT_FOUND')
+        if row.kind != 'dsl_rules':
+            return reply(req, status=409, code='REGIME_TIMING_COMPARE_DSL_ONLY')
+        if not start_date or not end_date:
+            import pit_lake_reference
+            ref = pit_lake_reference.load_manifest()
+            if not ref:
+                return reply(req, status=409, code='LAKE_REFERENCE_MISSING')
+            sd = start_date or str(ref['first_session'])
+            ed = end_date or str(ref['last_session'])
+        else:
+            sd, ed = start_date, end_date
+        try:
+            dataset = pit_backtest.load_from_lake(sd, ed, symbols=symbols, universe_size=universe_size)
+            days = sorted({str(b['date'])[:10] for b in (dataset.get('bars') or [])})
+            sched = market_regime.build_slow_timing_schedule(days)
+            res = market_regime.compare_dsl_regime_timing(
+                dict(kind=row.kind, params=row.params),
+                dataset,
+                initial_cash=initial_cash,
+                regime_timing_schedule=sched,
+            )
+        except ValueError as err:
+            return reply(req, status=409, code=str(err))
+        audit(db, req, 'strategy_regime_timing_compare', user, space)
+        return reply(req, dict(
+            strategy_id=str(row.id),
+            strategy_name=row.name,
+            start_date=sd,
+            end_date=ed,
+            universe_size=universe_size,
+            **res,
+        ), 200)
+    return authenticated(req, 'strategy_regime_timing_compare', task_handler=run_cmp, permission='backtests.submit')
+
 @router.post('/api/v1/backtests/{task_id}/ai-diagnose')
 def ai_diagnose_backtest(req: Request, task_id: UUID, body: dict | None = None):
     import strategy_ai_draft

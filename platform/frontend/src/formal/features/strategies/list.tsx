@@ -162,7 +162,7 @@ export function StrategiesListPage() {
                     row.kind === 'valuation_value'
                       ? `${row.params.field} · top ${row.params.top_n} · hold ${row.params.hold_days}`
                       : row.kind === 'dsl_rules'
-                        ? `DSL · rank ${row.params.rank_by} · top ${row.params.top_n} · hold ${row.params.hold_days}`
+                        ? `DSL · rank ${row.params.rank_by} · top ${row.params.top_n} · hold ${row.params.hold_days}${row.params.regime_timing ? ' · 慢变量择时' : ''}`
                         : String(row.params.window ?? '—'),
                 },
                 {
@@ -331,7 +331,24 @@ export function StrategiesListPage() {
                   <Alert type="warning" showIcon message={aiDraft.warnings.join(' ')} style={{ marginBottom: 8 }} />
                 )}
                 <pre className="formal-pre">{JSON.stringify(aiDraft.params, null, 2)}</pre>
-                <Space>
+                <Space wrap>
+                  <Button
+                    size="small"
+                    type={aiDraft.params.regime_timing ? 'primary' : 'default'}
+                    onClick={() =>
+                      setAiDraft({
+                        ...aiDraft,
+                        params: {
+                          ...aiDraft.params,
+                          regime_timing: !Boolean(aiDraft.params.regime_timing),
+                        },
+                      })
+                    }
+                  >
+                    {aiDraft.params.regime_timing
+                      ? '慢变量择时（Guard PE5Y + SlowTrend）：已开启'
+                      : '慢变量择时（Guard PE5Y + SlowTrend）：未开启（点击启用）'}
+                  </Button>
                   <Button type="primary" disabled={aiBusy} onClick={() => void confirmAiDraft()}>
                     确认保存策略并去回测
                   </Button>

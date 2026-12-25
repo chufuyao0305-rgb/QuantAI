@@ -353,3 +353,55 @@ def test_build_slow_timing_schedule_and_dsl_backtest_comparison():
     assert cmp_res["delta"]["max_drawdown_improvement_pp"] > 0.0
     assert cmp_res["delta"]["total_return_pp"] > 0.0
 
+
+def test_weekly_review_ai_commentary_offline_fallback_and_wecom_card():
+    """Verify weekly review AI commentary offline fallback, WeCom rendering, and schedule validation."""
+    report = dict(
+        generated_at="2026-12-25 18:00",
+        lookback_sessions=5,
+        benchmark_code="000300",
+        account_count=1,
+        accounts=[
+            dict(
+                account_name="主模拟盘",
+                period_start="2026-12-18",
+                period_end="2026-12-25",
+                equity=108500.0,
+                position_ratio_pct=75.0,
+                week_return_pct=2.45,
+                cum_return_pct=8.50,
+                drawdown_pct=1.80,
+                alpha_pct=1.10,
+                top_contributors=[],
+                bottom_contributors=[],
+                sector_exposure=[],
+            )
+        ],
+        market_regime=dict(
+            label="震荡均衡",
+            score=58.0,
+            timing=dict(target_position_pct=70.0, pe_5y_pct=48.0, slow_trend_pct=60.0, valuation_label="中性估值区"),
+        ),
+    )
+    ai_c = weekly_review.build_ai_commentary(report, use_live=False)
+    assert ai_c["mode"] == "offline_fallback"
+    assert "2.45%" in ai_c["headline"]
+    assert len(ai_c["highlights"]) >= 2
+    assert len(ai_c["next_week_focus"]) >= 1
+
+    report["ai_commentary"] = ai_c
+    card = alert_webhooks.format_weekly_review_payload("wecom", report)
+    content = card["markdown"]["content"]
+    assert "AI 周度复盘点评" in content
+    assert ai_c["headline"] in content
+
+    import task_schedules
+    cleaned, days = task_schedules.validate_params(
+        "weekly_review",
+        dict(lookback_sessions=5, benchmark_code="000300", push_webhook=True, include_ai_summary=True),
+        enabled=True,
+    )
+    assert days == 0
+    assert cleaned["include_ai_summary"] is True
+
+
