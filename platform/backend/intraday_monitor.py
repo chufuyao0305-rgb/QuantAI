@@ -1,0 +1,318 @@
+"""Lightweight A-share intraday monitor for focus stocks (holdings + watchlist + strategy top picks).
+
+Runs only during A-share continuous trading hours (Mon-Fri 09:30-11:30, 13:00-15:00 Asia/Shanghai)
+unless `force=True` is passed. Uses Tencent's fast single-request batch quote endpoint (`qt.gtimg.cn`),
+applies per-(workspace, trade_date, instrument_id, event_kind) DB deduplication so each alert fires
+at most once per session, and pushes clean WeCom/Feishu Markdown cards via `alert_webhooks`.
+"""
+from __future__ import annotations
+
+from datetime import datetime, time as dtime
+import json
+import logging
+import re
+from typing import Callable
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel, Field
+from sqlalchemy import text
+
+import alert_webhooks
+import news_entity_linker
+
+LOG = logging.getLogger(__name__)
+SH_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class IntradayScanRequest(BaseModel, extra="forbid"):
+    drop_pct: float = Field(default=4.0, ge=0.5, le=20.0)
+    surge_pct: float = Field(default=5.0, ge=0.5, le=20.0)
+    stop_loss_prices: dict[str, float] = Field(default_factory=dict)
+    max_codes: int = Field(default=25, ge=1, le=50)
+    push_webhook: bool = True
+    force: bool = True
+
+
+def is_a_share_trading_time(now_cn: datetime | None = None) -> bool:
+    """Return True iff `now_cn` falls within A-share trading sessions (Mon-Fri 09:30-11:30, 13:00-15:00 CST)."""
+    dt = (now_cn.astimezone(SH_TZ) if now_cn is not None else datetime.now(SH_TZ))
+    if dt.weekday() >= 5:
+        return False
+    t = dt.time()
+    morning = dtime(9, 30) <= t <= dtime(11, 30)
+    afternoon = dtime(13, 0) <= t <= dtime(15, 0)
+    return morning or afternoon
+
+
+def _inst_to_qt_code(inst_id: str) -> str | None:
+    raw = str(inst_id or "").strip().upper()
+    m = re.fullmatch(r"CN:(SH|SZ|BJ):(\d{6})", raw)
+    if m:
+        return f"{m.group(1).lower()}{m.group(2)}"
+    m2 = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ)", raw)
+    if m2:
+        return f"{m2.group(2).lower()}{m2.group(1)}"
+    return None
+
+
+def _qt_to_inst_id(qt_code: str) -> str | None:
+    m = re.fullmatch(r"(sh|sz|bj)(\d{6})", str(qt_code or "").strip().lower())
+    if not m:
+        return None
+    return f"CN:{m.group(1).upper()}:{m.group(2)}"
+
+
+def _to_float(val: str) -> float | None:
+    try:
+        x = float(val)
+        return x if x == x else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_tencent_qt_payload(raw_text: str) -> list[dict]:
+    """Parse `qt.gtimg.cn` semicolon-separated quote lines into structured dicts."""
+    quotes: list[dict] = []
+    for line in str(raw_text or "").splitlines():
+        line = line.strip()
+        if not line or "=" not in line:
+            continue
+        lhs, _, rhs = line.partition("=")
+        m_code = re.search(r"v_((?:sh|sz|bj)\d{6})", lhs)
+        if not m_code:
+            continue
+        inst_id = _qt_to_inst_id(m_code.group(1))
+        if not inst_id:
+            continue
+        body = rhs.strip().strip(";").strip('"')
+        parts = body.split("~")
+        if len(parts) < 38:
+            continue
+        price = _to_float(parts[3])
+        prev_close = _to_float(parts[4])
+        change_pct = _to_float(parts[32])
+        if price is None or price <= 0:
+            continue
+        if change_pct is None and prev_close and prev_close > 0:
+            change_pct = round((price / prev_close - 1.0) * 100.0, 2)
+        quotes.append(dict(
+            instrument_id=inst_id,
+            name=parts[1].strip(),
+            price=round(price, 4),
+            prev_close=round(prev_close, 4) if prev_close else None,
+            change_pct=round(float(change_pct or 0.0), 2),
+            high=_to_float(parts[33]),
+            low=_to_float(parts[34]),
+            amount_wan=_to_float(parts[37]),
+            quote_time=parts[30].strip() if len(parts) > 30 else "",
+        ))
+    return quotes
+
+
+def fetch_realtime_quotes(instrument_ids: list[str], timeout: int = 10) -> list[dict]:
+    """Fetch batch real-time A-share quotes in one fast HTTP call via Tencent `qt.gtimg.cn`."""
+    qt_codes: list[str] = []
+    seen: set[str] = set()
+    for inst in instrument_ids or []:
+        qc = _inst_to_qt_code(inst)
+        if qc and qc not in seen:
+            seen.add(qc)
+            qt_codes.append(qc)
+    if not qt_codes:
+        return []
+    url = "https://qt.gtimg.cn/q=" + ",".join(qt_codes[:50])
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://gu.qq.com/",
+            "Connection": "close",
+        },
+    )
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("gbk", errors="replace")
+    return parse_tencent_qt_payload(raw)
+
+
+def collect_monitor_instruments(db, workspace_id, owner_id, *, stop_loss_prices: dict[str, float] | None = None, max_codes: int = 25) -> list[str]:
+    """Collect unique canonical instrument IDs from holdings, watchlists, latest daily signals, and stop-loss overrides."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(inst: str | None) -> None:
+        raw = str(inst or "").strip().upper()
+        if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", raw):
+            digits, mkt = raw.split(".")
+            raw = f"CN:{mkt}:{digits}"
+        if re.fullmatch(r"CN:(SH|SZ|BJ):\d{6}", raw) and raw not in seen and len(out) < max_codes:
+            seen.add(raw)
+            out.append(raw)
+
+    for k in (stop_loss_prices or {}).keys():
+        _add(k)
+    for code in news_entity_linker.collect_focus_codes(db, workspace_id, owner_id, max_codes=max_codes):
+        _add(code)
+    return out
+
+
+def detect_anomalies(
+    quotes: list[dict],
+    *,
+    drop_pct: float = 4.0,
+    surge_pct: float = 5.0,
+    stop_loss_prices: dict[str, float] | None = None,
+    industry_lookup: Callable[[str, str | None], str | None] | None = None,
+) -> list[dict]:
+    """Evaluate real-time quotes against drop/surge/stop-loss rules."""
+    sl_map: dict[str, float] = {}
+    for k, v in (stop_loss_prices or {}).items():
+        if not v or float(v) <= 0:
+            continue
+        raw_k = str(k).strip().upper()
+        if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", raw_k):
+            digits, mkt = raw_k.split(".")
+            raw_k = f"CN:{mkt}:{digits}"
+        sl_map[raw_k] = float(v)
+    hits: list[dict] = []
+    for q in quotes:
+        inst = q["instrument_id"]
+        price = float(q["price"])
+        chg = float(q["change_pct"])
+        ind = ""
+        if industry_lookup is not None:
+            try:
+                ind = str(industry_lookup(inst, None) or "")
+            except Exception:
+                ind = ""
+        base = dict(
+            instrument_id=inst,
+            name=q.get("name") or "",
+            industry=ind,
+            price=price,
+            prev_close=q.get("prev_close"),
+            change_pct=chg,
+            amount_wan=q.get("amount_wan"),
+        )
+        sl = sl_map.get(inst)
+        if sl is not None and price <= sl:
+            hits.append(dict(base, event_kind="stop_loss", threshold=round(sl, 4)))
+        if chg <= -abs(float(drop_pct)):
+            hits.append(dict(base, event_kind="drop", threshold=round(-abs(float(drop_pct)), 2)))
+        elif chg >= abs(float(surge_pct)):
+            hits.append(dict(base, event_kind="surge", threshold=round(abs(float(surge_pct)), 2)))
+    return hits
+
+
+def run_scan(
+    db,
+    space,
+    user,
+    *,
+    drop_pct: float = 4.0,
+    surge_pct: float = 5.0,
+    stop_loss_prices: dict[str, float] | None = None,
+    max_codes: int = 25,
+    push_webhook: bool = True,
+    force: bool = False,
+    now_cn: datetime | None = None,
+    quote_fetcher: Callable[[list[str]], list[dict]] | None = None,
+    opener=None,
+) -> dict:
+    """Scan focus stocks during A-share trading hours, dedup alerts per trade day, and push to webhooks."""
+    dt_cn = (now_cn.astimezone(SH_TZ) if now_cn is not None else datetime.now(SH_TZ))
+    if not force and not is_a_share_trading_time(dt_cn):
+        return dict(
+            status="outside_trading_hours",
+            scanned_at=dt_cn.isoformat(),
+            monitored_count=0,
+            quotes=[],
+            triggered=[],
+            new_alerts=[],
+            webhook_results=[],
+        )
+
+    instruments = collect_monitor_instruments(
+        db, space, user, stop_loss_prices=stop_loss_prices, max_codes=max_codes
+    )
+    if not instruments:
+        return dict(
+            status="no_focus_stocks",
+            scanned_at=dt_cn.isoformat(),
+            monitored_count=0,
+            quotes=[],
+            triggered=[],
+            new_alerts=[],
+            webhook_results=[],
+        )
+
+    fetcher = quote_fetcher or fetch_realtime_quotes
+    quotes = fetcher(instruments)
+
+    ind_lookup = None
+    try:
+        import official_market_data as omd
+        ind_lookup = omd.get_cached_industry_lookup()
+    except Exception:
+        ind_lookup = None
+
+    triggered = detect_anomalies(
+        quotes,
+        drop_pct=drop_pct,
+        surge_pct=surge_pct,
+        stop_loss_prices=stop_loss_prices,
+        industry_lookup=ind_lookup,
+    )
+
+    trade_day = dt_cn.date().isoformat()
+    new_alerts: list[dict] = []
+    for hit in triggered:
+        inserted_id = db.scalar(
+            text("""
+                INSERT INTO intraday_alert_logs
+                    (workspace_id, trade_date, instrument_id, event_kind, name, industry,
+                     price, change_pct, threshold)
+                VALUES
+                    (:space, CAST(:tdate AS date), :inst, :ekind, :name, :ind,
+                     :price, :chg, :thresh)
+                ON CONFLICT (workspace_id, trade_date, instrument_id, event_kind) DO NOTHING
+                RETURNING id
+            """),
+            dict(
+                space=space,
+                tdate=trade_day,
+                inst=hit["instrument_id"],
+                ekind=hit["event_kind"],
+                name=hit["name"],
+                ind=hit["industry"],
+                price=hit["price"],
+                chg=hit["change_pct"],
+                thresh=hit["threshold"],
+            ),
+        )
+        if inserted_id is not None:
+            new_alerts.append(dict(hit, log_id=str(inserted_id)))
+
+    webhook_results: list[dict] = []
+    if new_alerts and push_webhook:
+        webhook_results = alert_webhooks.dispatch_intraday_alerts(
+            db, space, new_alerts, scanned_at=dt_cn.strftime("%Y-%m-%d %H:%M"), opener=opener
+        )
+        wh_json = json.dumps(webhook_results, ensure_ascii=False)
+        for item in new_alerts:
+            db.execute(
+                text("UPDATE intraday_alert_logs SET webhook_results=CAST(:wh AS jsonb) WHERE id=:id"),
+                dict(wh=wh_json, id=item["log_id"]),
+            )
+
+    return dict(
+        status="ok",
+        scanned_at=dt_cn.isoformat(),
+        trade_date=trade_day,
+        monitored_count=len(instruments),
+        quoted_count=len(quotes),
+        quotes=quotes,
+        triggered=triggered,
+        new_alerts=new_alerts,
+        webhook_results=webhook_results,
+    )

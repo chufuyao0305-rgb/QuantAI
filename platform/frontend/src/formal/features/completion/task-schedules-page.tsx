@@ -8,7 +8,7 @@ import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
 import { fmtCnTime } from '../shared'
 
-type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'daily_signal_push' | 'news_import' | 'alert_evaluate'
+type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'daily_signal_push' | 'news_import' | 'alert_evaluate' | 'intraday_monitor'
 type SignalItem = {
   instrument_id: string
   name: string
@@ -96,10 +96,44 @@ export function TaskSchedulesPage() {
   const digests = useLoad<{ items: SignalDigest[] }>('signals/daily?limit=10', 'strategies.read')
   const [saving, setSaving] = useState<string>()
   const [runningSignals, setRunningSignals] = useState(false)
+  const [scanningIntraday, setScanningIntraday] = useState(false)
   const [signalNotice, setSignalNotice] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
   const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
+
+  async function triggerIntradayScan() {
+    setScanningIntraday(true)
+    setSignalNotice(undefined)
+    setError(false)
+    try {
+      const res = await api<{
+        status: string
+        monitored_count: number
+        quoted_count: number
+        new_alerts: { instrument_id: string; name: string; event_kind: string; change_pct: number; price: number }[]
+        triggered: { instrument_id: string }[]
+        webhook_results: { ok: boolean }[]
+      }>('signals/intraday/scan', {
+        drop_pct: 4.0,
+        surge_pct: 5.0,
+        push_webhook: true,
+        force: true,
+      }, undefined, 'POST')
+      const whOk = (res.webhook_results ?? []).filter((w) => w.ok).length
+      if (res.new_alerts.length > 0) {
+        const brief = res.new_alerts.slice(0, 3).map((a) => `${a.name}(${a.change_pct > 0 ? '+' : ''}${a.change_pct.toFixed(2)}%)`).join('、')
+        setSignalNotice(`盘中扫描完成（盯盘 ${res.monitored_count} 只，行情 ${res.quoted_count ?? 0} 只）：新触发 ${res.new_alerts.length} 条异动（${brief}），Webhook 推送成功 ${whOk} 次。`)
+      } else {
+        setSignalNotice(`盘中扫描完成（盯盘 ${res.monitored_count} 只，实时行情 ${res.quoted_count ?? 0} 只）：当前无新增异动（当日累计异动 ${(res.triggered ?? []).length} 条）。`)
+      }
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setError(true)
+    } finally {
+      setScanningIntraday(false)
+    }
+  }
 
   async function triggerDailySignals() {
     setRunningSignals(true)
@@ -183,7 +217,18 @@ export function TaskSchedulesPage() {
         </KpiRow>
         <Alert type="info" showIcon message={t('ui.prefTimezoneNote')} />
         {error && <Alert type="error" showIcon message={t('completion.scheduleError')} />}
-        <Panel title={title} testId="task-schedule-list" extra={<Link to="/tasks">{tn('nav.tasks')}</Link>}>
+        <Panel
+          title={title}
+          testId="task-schedule-list"
+          extra={
+            <Space>
+              <Button size="small" loading={scanningIntraday} onClick={() => void triggerIntradayScan()}>
+                立即盘中扫描
+              </Button>
+              <Link to="/tasks">{tn('nav.tasks')}</Link>
+            </Space>
+          }
+        >
           <Loadable {...schedules}>
             <Table<Schedule>
               size="small"
@@ -339,6 +384,66 @@ export function TaskSchedulesPage() {
                         </div>
                       )
                     }
+                    if (row.kind === 'intraday_monitor') {
+                      const iv = Number(params.interval_minutes ?? 15)
+                      const dropPct = Number(params.drop_pct ?? 4.0)
+                      const surgePct = Number(params.surge_pct ?? 5.0)
+                      const pushWh = params.push_webhook !== false
+                      return (
+                        <div>
+                          <div className="formal-toolbar">
+                            <span className="qa-small">间隔(分)</span>
+                            <Input
+                              style={{ width: 62 }}
+                              type="number"
+                              min={5}
+                              max={60}
+                              disabled={saving !== undefined}
+                              aria-label="intraday-interval"
+                              value={iv}
+                              onChange={(e) => setParam(row, 'interval_minutes', Number(e.target.value) || 15)}
+                            />
+                            <span className="qa-small">跌%</span>
+                            <Input
+                              style={{ width: 62 }}
+                              type="number"
+                              step={0.5}
+                              min={0.5}
+                              max={20}
+                              disabled={saving !== undefined}
+                              aria-label="intraday-drop-pct"
+                              value={dropPct}
+                              onChange={(e) => setParam(row, 'drop_pct', Number(e.target.value) || 4.0)}
+                            />
+                            <span className="qa-small">涨%</span>
+                            <Input
+                              style={{ width: 62 }}
+                              type="number"
+                              step={0.5}
+                              min={0.5}
+                              max={20}
+                              disabled={saving !== undefined}
+                              aria-label="intraday-surge-pct"
+                              value={surgePct}
+                              onChange={(e) => setParam(row, 'surge_pct', Number(e.target.value) || 5.0)}
+                            />
+                            <Switch
+                              size="small"
+                              checked={pushWh}
+                              disabled={saving !== undefined}
+                              onChange={(v) => setParam(row, 'push_webhook', v)}
+                            />
+                            <span className="qa-small">Webhook</span>
+                            <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
+                              {t('completion.scheduleSaveParams')}
+                            </Button>
+                          </div>
+                          <div className="qa-dim qa-small">
+                            仅在工作日 09:30-11:30 / 13:00-15:00 自动监控持仓+自选+策略入选股，当日同类异动仅推送一次防刷屏。
+                          </div>
+                        </div>
+                      )
+                    }
                     return <span className="qa-dim">—</span>
                   },
                 },
@@ -349,21 +454,24 @@ export function TaskSchedulesPage() {
                 },
                 {
                   title: tn('tasks.cron'),
-                  render: (_, row) => (
-                    <Input
-                      key={row.utc_minute}
-                      type="time"
-                      defaultValue={scheduleTime(row.utc_minute)}
-                      aria-label={scheduleLabel(row) + ' UTC'}
-                      disabled={saving !== undefined}
-                      onBlur={(event) => {
-                        const [hour, minute] = event.currentTarget.value.split(':').map(Number)
-                        const time = hour * 60 + minute
-                        if (Number.isInteger(time) && time !== row.utc_minute) void save(row, { utc_minute: time })
-                        else event.currentTarget.value = scheduleTime(row.utc_minute)
-                      }}
-                    />
-                  ),
+                  render: (_, row) =>
+                    row.kind === 'intraday_monitor' ? (
+                      <span className="qa-dim qa-small">盘中每 {Number(paramsOf(row).interval_minutes ?? 15)} 分钟</span>
+                    ) : (
+                      <Input
+                        key={row.utc_minute}
+                        type="time"
+                        defaultValue={scheduleTime(row.utc_minute)}
+                        aria-label={scheduleLabel(row) + ' UTC'}
+                        disabled={saving !== undefined}
+                        onBlur={(event) => {
+                          const [hour, minute] = event.currentTarget.value.split(':').map(Number)
+                          const time = hour * 60 + minute
+                          if (Number.isInteger(time) && time !== row.utc_minute) void save(row, { utc_minute: time })
+                          else event.currentTarget.value = scheduleTime(row.utc_minute)
+                        }}
+                      />
+                    ),
                 },
                 {
                   title: t('completion.frequency'),

@@ -227,3 +227,25 @@ def run_daily_signals(req: Request, body: dict | None = None):
         audit(db, req, 'daily_signals_run', user, space)
         return reply(req, res, 200)
     return authenticated(req, 'daily_signals_run', task_handler=execute, permission='strategies.manage')
+
+
+@router.post('/api/v1/signals/intraday/scan')
+def scan_intraday_signals(req: Request, body: dict | None = None):
+    import intraday_monitor
+    try:
+        parsed = intraday_monitor.IntradayScanRequest(**(body or {}))
+    except Exception:
+        return reply(req, status=422, code='INVALID_INTRADAY_REQUEST')
+    def execute(db, space, user):
+        res = intraday_monitor.run_scan(
+            db, space, user,
+            drop_pct=parsed.drop_pct,
+            surge_pct=parsed.surge_pct,
+            stop_loss_prices=parsed.stop_loss_prices,
+            max_codes=parsed.max_codes,
+            push_webhook=parsed.push_webhook,
+            force=parsed.force,
+        )
+        audit(db, req, 'intraday_monitor_scan', user, space)
+        return reply(req, res, 200)
+    return authenticated(req, 'intraday_monitor_scan', task_handler=execute, permission='strategies.manage')

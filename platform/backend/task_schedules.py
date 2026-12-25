@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor")
 ALERT_RULE_LIMIT = 10
 ALERT_ACCOUNT_LIMIT = 20
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney", "watchlist_cninfo")
@@ -47,6 +47,7 @@ def catalog():
         dict(kind="daily_signal_push", days=0, params=dict(strategy_ids=[], top_n=10, universe_size=300, run_deployments=True, push_webhook=True)),
         dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
         dict(kind="alert_evaluate", days=0, params={}),
+        dict(kind="intraday_monitor", days=0, params=dict(interval_minutes=15, drop_pct=4.0, surge_pct=5.0, push_webhook=True)),
     ]
 
 
@@ -164,6 +165,37 @@ def validate_params(kind, params, *, enabled, days=None):
             run_deployments=run_dep,
             push_webhook=push_wh,
         ), 0
+    if kind == "intraday_monitor":
+        allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices"}
+        if set(params) - allowed_keys:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        iv = params.get("interval_minutes", 15)
+        drop_pct = params.get("drop_pct", 4.0)
+        surge_pct = params.get("surge_pct", 5.0)
+        push_wh = params.get("push_webhook", True)
+        sl_raw = params.get("stop_loss_prices", {})
+        if (
+            type(iv) is not int or not 5 <= iv <= 60
+            or isinstance(drop_pct, bool) or not isinstance(drop_pct, (int, float)) or not 0.5 <= float(drop_pct) <= 20.0
+            or isinstance(surge_pct, bool) or not isinstance(surge_pct, (int, float)) or not 0.5 <= float(surge_pct) <= 20.0
+            or type(push_wh) is not bool
+            or not isinstance(sl_raw, dict) or len(sl_raw) > 30
+        ):
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        clean_sl: dict[str, float] = {}
+        for k, v in sl_raw.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0:
+                raise ValueError("SCHEDULE_PARAMS_INVALID")
+            clean_sl[str(k).strip().upper()] = round(float(v), 4)
+        cleaned = dict(
+            interval_minutes=iv,
+            drop_pct=round(float(drop_pct), 2),
+            surge_pct=round(float(surge_pct), 2),
+            push_webhook=push_wh,
+        )
+        if clean_sl:
+            cleaned["stop_loss_prices"] = clean_sl
+        return cleaned, 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -190,15 +222,17 @@ def _upsert(db, space, user, kind, days, enabled, params, utc_minute, iso_weekda
     new_weekday = "coalesce(:weekday, 0)"
     minute = "coalesce(:minute, login_summary_schedules.utc_minute)"
     weekday = "coalesce(:weekday, login_summary_schedules.iso_weekday)"
+    insert_next = "now() + interval '30 seconds'" if kind == "intraday_monitor" else next_occurrence(new_minute, new_weekday)
+    update_next = "now() + interval '30 seconds'" if kind == "intraday_monitor" else next_occurrence(minute, weekday)
     db.execute(text(f"""
         INSERT INTO login_summary_schedules
             (workspace_id, owner_id, kind, days, enabled, next_run_at, utc_minute, iso_weekday, params)
-        VALUES (:space, :user, :kind, :days, :enabled, {next_occurrence(new_minute, new_weekday)},
+        VALUES (:space, :user, :kind, :days, :enabled, {insert_next},
                 {new_minute}, {new_weekday}, CAST(:params AS jsonb))
         ON CONFLICT (workspace_id, owner_id, kind, days)
         DO UPDATE SET enabled=EXCLUDED.enabled, utc_minute={minute}, iso_weekday={weekday},
                       params=EXCLUDED.params,
-                      next_run_at={next_occurrence(minute, weekday)}
+                      next_run_at={update_next}
         WHERE login_summary_schedules.enabled IS DISTINCT FROM EXCLUDED.enabled
            OR login_summary_schedules.utc_minute IS DISTINCT FROM {minute}
            OR login_summary_schedules.iso_weekday IS DISTINCT FROM {weekday}
@@ -237,6 +271,7 @@ def permission_for(kind):
         "market_lake_sync": "pit.manage",
         "benchmark_sync": "pit.manage",
         "daily_signal_push": "strategies.manage",
+        "intraday_monitor": "strategies.manage",
     }[kind]
 
 
@@ -340,7 +375,7 @@ def _enqueue_online(db, space, user, key, provider_code):
     return task
 
 
-EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push"})
+EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor"})
 
 
 def _run_external_sync(kind, params):
@@ -428,12 +463,21 @@ def _dispatch_rows(db, *, defer_external: bool = False):
         if defer_external and kind in EXTERNAL_SYNC_KINDS:
             # Advance next_run_at immediately inside this short transaction so row locks release
             # before slow network I/O begins.
-            db.execute(text(f"""
-                UPDATE login_summary_schedules
-                SET last_outcome='running',
-                    next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
-                WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
-            """), dict(space=space, user=user, kind=kind, days=days))
+            if kind == "intraday_monitor":
+                iv = max(5, min(60, int(params.get("interval_minutes", 15))))
+                db.execute(text("""
+                    UPDATE login_summary_schedules
+                    SET last_outcome='running',
+                        next_run_at=now() + make_interval(mins => :iv)
+                    WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
+                """), dict(space=space, user=user, kind=kind, days=days, iv=iv))
+            else:
+                db.execute(text(f"""
+                    UPDATE login_summary_schedules
+                    SET last_outcome='running',
+                        next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
+                    WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
+                """), dict(space=space, user=user, kind=kind, days=days))
             deferred.append((space, user, kind, days, params))
             continue
         stamp = row["next_run_at"].isoformat()
@@ -500,6 +544,26 @@ def _dispatch_rows(db, *, defer_external: bool = False):
             except Exception as exc:  # noqa: BLE001
                 ran_ok = False
                 last_outcome = f"failed:{str(exc)[:120]}"
+        elif kind == "intraday_monitor":
+            import intraday_monitor
+            try:
+                out = intraday_monitor.run_scan(
+                    db, space, user,
+                    drop_pct=float(params.get("drop_pct", 4.0)),
+                    surge_pct=float(params.get("surge_pct", 5.0)),
+                    stop_loss_prices=params.get("stop_loss_prices") or {},
+                    push_webhook=bool(params.get("push_webhook", True)),
+                    force=False,
+                )
+                ran_ok = True
+                if out["status"] == "outside_trading_hours":
+                    last_outcome = "skipped:OUTSIDE_TRADING_HOURS"
+                else:
+                    wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
+                    last_outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                last_outcome = f"failed:{str(exc)[:120]}"
         elif kind in EXTERNAL_SYNC_KINDS:
             ran_ok, last_outcome = _run_external_sync(kind, params)
             if not ran_ok:
@@ -547,6 +611,27 @@ def dispatch_due_nonblocking(db_engine):
                     ran_ok = True
                     wh_ok = sum(1 for d in out["digests"] for w in d.get("webhook_results") or [] if w.get("ok"))
                     outcome = f"digests:{out['count']}:deps:{len(out['deployments_triggered'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                outcome = f"failed:{str(exc)[:120]}"
+        elif kind == "intraday_monitor":
+            import intraday_monitor
+            try:
+                with db_engine.begin() as db:
+                    out = intraday_monitor.run_scan(
+                        db, space, user,
+                        drop_pct=float(params.get("drop_pct", 4.0)),
+                        surge_pct=float(params.get("surge_pct", 5.0)),
+                        stop_loss_prices=params.get("stop_loss_prices") or {},
+                        push_webhook=bool(params.get("push_webhook", True)),
+                        force=False,
+                    )
+                    ran_ok = True
+                    if out["status"] == "outside_trading_hours":
+                        outcome = "skipped:OUTSIDE_TRADING_HOURS"
+                    else:
+                        wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
+                        outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
             except Exception as exc:  # noqa: BLE001
                 ran_ok = False
                 outcome = f"failed:{str(exc)[:120]}"

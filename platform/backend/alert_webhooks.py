@@ -328,6 +328,10 @@ def _short_code(instrument_id: str | None) -> str:
     raw = str(instrument_id or "").strip()
     if raw.startswith(("CN:SH:", "CN:SZ:", "CN:BJ:")):
         return raw.split(":", 2)[2]
+    if "." in raw:
+        head, tail = raw.rsplit(".", 1)
+        if len(head) == 6 and head.isdigit() and tail.upper() in ("SH", "SZ", "BJ"):
+            return head
     return raw
 
 
@@ -594,6 +598,83 @@ def dispatch_news_events(db, space, events: list[dict], *, source_label: str = "
         except Exception as exc:  # noqa: BLE001
             ok, detail = False, str(exc)[:180]
             LOG.warning("News event webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("""
+                UPDATE alert_webhooks
+                SET last_status=:st, last_error=:err, last_sent_at=now()
+                WHERE id=:id
+            """),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+
+
+def format_intraday_payload(channel: str, alerts: list[dict], scanned_at: str = "") -> dict:
+    """Format A-share intraday anomaly alerts (drop / surge / stop-loss) for WeCom, Feishu, or Generic JSON."""
+    items = alerts[:10]
+    kind_labels = {"stop_loss": "触及止损", "drop": "大幅下跌", "surge": "强势拉升"}
+    if channel == "wecom":
+        parts = [
+            f"### QuantAI 盘中异动监控 · {scanned_at or '实时'}",
+            f"<font color=\"comment\">本次新触发 {len(alerts)} 条焦点股异动（当日同类异动仅提醒一次）</font>",
+        ]
+        rows = []
+        for idx, a in enumerate(items, 1):
+            code = _short_code(a.get("instrument_id"))
+            name = str(a.get("name") or "").strip()
+            ind = _clean_industry(a.get("industry"))
+            ind_tag = f" `{ind}`" if ind else ""
+            ek = str(a.get("event_kind") or "drop")
+            color = "warning" if ek in ("stop_loss", "drop") else "info"
+            lbl = kind_labels.get(ek, ek)
+            price = float(a.get("price") or 0.0)
+            chg = float(a.get("change_pct") or 0.0)
+            sign = "+" if chg > 0 else ""
+            extra = f" · 止损 ¥{float(a['threshold']):.2f}" if ek == "stop_loss" else ""
+            amt = a.get("amount_wan")
+            amt_str = f" · 成交 ¥{float(amt) / 10000:.2f}亿" if amt and float(amt) >= 1000 else ""
+            rows.append(
+                f"> {idx}. <font color=\"{color}\">[{lbl}]</font> **{code} {name}**{ind_tag}　现价 ¥{price:.2f} ({sign}{chg:.2f}%){extra}{amt_str}"
+            )
+        parts.append("\n".join(rows))
+        parts.append("<font color=\"comment\">注：来源于公开实时盘口快照，仅作量化风控盯盘参考，不构成投资建议。</font>")
+        return {"msgtype": "markdown", "markdown": {"content": "\n\n".join(parts)}}
+
+    lines = [f"[QuantAI 盘中异动] {scanned_at} 新触发 {len(alerts)} 条异动"]
+    for idx, a in enumerate(items, 1):
+        code = _short_code(a.get("instrument_id"))
+        name = str(a.get("name") or "").strip()
+        lbl = kind_labels.get(str(a.get("event_kind") or ""), "")
+        chg = float(a.get("change_pct") or 0.0)
+        lines.append(f"{idx}. [{lbl}] {code} {name} ¥{float(a.get('price') or 0):.2f} ({chg:+.2f}%)")
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.intraday.anomaly", "scanned_at": scanned_at, "items": items}
+
+
+def dispatch_intraday_alerts(db, space, alerts: list[dict], *, scanned_at: str = "", opener=None) -> list[dict]:
+    """Best-effort push of deduplicated intraday anomaly alerts to enabled workspace webhooks."""
+    if not alerts:
+        return []
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url,
+                format_intraday_payload(row.channel, alerts, scanned_at=scanned_at),
+                row.secret,
+                opener=opener,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Intraday webhook %s failed: %s", row.id, detail)
         db.execute(
             text("""
                 UPDATE alert_webhooks
