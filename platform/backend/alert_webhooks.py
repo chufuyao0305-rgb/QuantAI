@@ -391,10 +391,17 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
                 f"{s.get('industry')}({float(s.get('avg_return_1_pct') or 0):+.1f}%)"
                 for s in (regime.get("bottom_sectors") or [])[:2]
             )
+            timing = regime.get("timing") if isinstance(regime.get("timing"), dict) else None
             reg_lines = [
-                f"**大盘风向标**：<font color=\"{r_color}\">{regime.get('label', '')}（{float(regime.get('score') or 0):.0f}/100）</font> · 建议总仓位 **≤ {float(regime.get('suggested_position_pct') or 0):.0f}%**",
+                f"**大盘风向标**：<font color=\"{r_color}\">{regime.get('label', '')}（{float(regime.get('score') or 0):.0f}/100）</font> · 景气度仅作行情描述",
                 f"> 涨 {rb_b.get('advancers', 0)} / 跌 {rb_b.get('decliners', 0)}（涨比 {float(rb_b.get('adv_ratio_pct') or 0):.1f}%）· 成交 ¥{float(rb_b.get('turnover_yi') or 0):,.0f}亿",
             ]
+            if timing and timing.get("target_position_pct") is not None:
+                t_pos = float(timing["target_position_pct"])
+                t_color = "info" if t_pos >= 70 else ("warning" if t_pos <= 35 else "comment")
+                reg_lines.append(
+                    f"> **慢变量择时（周频）**：执行总仓位 <font color=\"{t_color}\">**{t_pos:.0f}%**</font> · {timing.get('rationale') or ''}"
+                )
             if top_secs:
                 reg_lines.append(f"> 领涨：{top_secs}" + (f"　|　领跌：{bot_secs}" if bot_secs else ""))
             parts.append("\n".join(reg_lines))
@@ -758,8 +765,14 @@ def format_weekly_review_payload(channel: str, report: dict) -> dict:
             f"<font color=\"comment\">覆盖 {len(accts)} 个模拟盘账户 · 对比基准 {bench_lbl}（近 {report.get('lookback_sessions', 5)} 交易日）</font>",
         ]
         if regime and isinstance(regime, dict):
+            timing = regime.get("timing") if isinstance(regime.get("timing"), dict) else None
+            t_txt = (
+                f" · 慢变量择时仓位 **{float(timing['target_position_pct']):.0f}%**（PE5Y {float(timing.get('pe_5y_pct') or 0):.0f}% / 慢趋势 {float(timing.get('slow_trend_pct') or 0):.0f}%）"
+                if timing and timing.get("target_position_pct") is not None
+                else " · 仅作行情描述"
+            )
             parts.append(
-                f"**大盘风向**：{regime.get('label', '')}（{float(regime.get('score') or 0):.0f}/100）· 建议总仓位 ≤ {float(regime.get('suggested_position_pct') or 0):.0f}%"
+                f"**大盘风向**：{regime.get('label', '')}（{float(regime.get('score') or 0):.0f}/100）{t_txt}"
             )
         for a in accts[:5]:
             wk = float(a.get("week_return_pct") or 0.0)

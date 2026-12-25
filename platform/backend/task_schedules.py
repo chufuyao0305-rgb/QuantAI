@@ -456,7 +456,17 @@ def _run_external_sync(kind, params):
         ran_ok = True
         for idx in params.get("index_codes", ["000300"]):
             try:
-                omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
+                cached = omd.load_benchmark_daily(idx)
+                if len(cached) < 1500:
+                    # Backfill long history (2015+) so 5Y PE percentile & MA250 timing always have full depth
+                    merged = {r["date"]: r for r in cached}
+                    for s_iso, e_iso in (("2015-01-01", "2019-12-31"), ("2020-01-01", end_iso)):
+                        for r in omd.fetch_csi_index_daily(idx, s_iso, e_iso):
+                            merged[r["date"]] = r
+                    if merged:
+                        omd.save_benchmark_daily(idx, list(merged.values()))
+                else:
+                    omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
                 r = oc.sync_benchmark_sector_inputs(idx, end_date=end_iso, sleep_seconds=0.05, prefer_lake=True)
                 parts.append(f"{idx}:{r['with_closes']}/{r['constituents']}")
                 if r["failed_codes"]:

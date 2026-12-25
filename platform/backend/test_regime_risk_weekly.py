@@ -35,8 +35,8 @@ def test_market_regime_bull_and_bear_scoring():
     )
     bull = market_regime.compute_market_regime(bull_overview)
     assert bull["regime"] == "bull"
-    assert bull["suggested_position_pct"] == 95.0
-    assert bull["suggested_cash_buffer"] == 0.05
+    assert "suggested_position_pct" not in bull and "suggested_cash_buffer" not in bull
+    assert "仓位" not in bull["summary"]
     assert bull["top_sectors"][0]["industry"] == "电子"
 
     bear_overview = dict(
@@ -59,8 +59,7 @@ def test_market_regime_bull_and_bear_scoring():
     )
     bear = market_regime.compute_market_regime(bear_overview)
     assert bear["regime"] == "bear"
-    assert bear["suggested_position_pct"] == 30.0
-    assert bear["suggested_cash_buffer"] == 0.70
+    assert "suggested_position_pct" not in bear
 
 
 def test_signal_risk_guard_screens_news_and_fundamentals():
@@ -93,10 +92,16 @@ def test_wecom_digest_renders_market_regime_and_risk_flags():
             regime="neutral",
             label="震荡均衡",
             score=58.0,
-            suggested_position_pct=75.0,
             breadth=dict(advancers=2600, decliners=2300, adv_ratio_pct=52.0, turnover_yi=11200.0),
             top_sectors=[dict(industry="电子", avg_return_1_pct=2.1)],
             bottom_sectors=[dict(industry="煤炭", avg_return_1_pct=-1.4)],
+            timing=dict(
+                target_position_pct=60.0,
+                cash_buffer_ratio=0.40,
+                pe_5y_pct=18.5,
+                slow_trend_pct=20.0,
+                rationale="沪深300/中证500慢趋势 20% · PE 5年分位 18.5%（低估托底区）→ 执行仓位 60%",
+            ),
         ),
         signals=[dict(
             instrument_id="CN:SZ:300502",
@@ -123,7 +128,8 @@ def test_wecom_digest_renders_market_regime_and_risk_flags():
         ),
     ))
     md = payload["markdown"]["content"]
-    assert "大盘风向标" in md and "震荡均衡" in md and "≤ 75%" in md
+    assert "大盘风向标" in md and "震荡均衡" in md and "仅作行情描述" in md
+    assert "慢变量择时（周频）" in md and "**60%**" in md
     assert "⚠股东减持" in md
 
 
@@ -203,3 +209,70 @@ def test_intraday_take_profit_and_schedule_validation():
         enabled=True,
     )
     assert cleaned_wk["benchmark_code"] == "000300"
+
+
+def _make_bars(n: int, *, start_close: float, step: float, pe_start: float, pe_end: float) -> list[dict]:
+    from datetime import date, timedelta
+    bars = []
+    d = date(2024, 1, 2)
+    i = 0
+    while len(bars) < n:
+        if d.weekday() < 5:
+            frac = i / max(1, n - 1)
+            bars.append(dict(
+                date=d.isoformat(),
+                close=round(start_close + step * i, 2),
+                pe_ttm=round(pe_start + (pe_end - pe_start) * frac, 3),
+            ))
+            i += 1
+        d += timedelta(days=1)
+    return bars
+
+
+def test_slow_timing_guard_pe5y_and_weekly_anchor(tmp_path):
+    import official_market_data as omd
+
+    # 1) Downtrend + Cheap PE (<25% pct) -> Valuation floor lifts target to 60%
+    cheap_down = _make_bars(320, start_close=5000.0, step=-3.0, pe_start=20.0, pe_end=9.0)
+    res_cheap = market_regime.compute_index_timing(cheap_down, weekly_anchor=False)
+    assert res_cheap is not None
+    assert res_cheap["slow_trend_pct"] == 0.0
+    assert res_cheap["valuation_zone"] == "cheap"
+    assert res_cheap["anchored_target_pct"] == 60.0
+
+    # 2) Uptrend + Expensive PE (>75% pct) -> Valuation cap limits target to 70%
+    exp_up = _make_bars(320, start_close=3000.0, step=4.0, pe_start=10.0, pe_end=25.0)
+    res_exp = market_regime.compute_index_timing(exp_up, weekly_anchor=False)
+    assert res_exp is not None
+    assert res_exp["slow_trend_pct"] == 100.0
+    assert res_exp["valuation_zone"] == "expensive"
+    assert res_exp["anchored_target_pct"] == 70.0
+
+    # 3) Downtrend + Neutral PE -> Composite stays at 0% defensive cash (no forced floor)
+    neu_down = _make_bars(320, start_close=5000.0, step=-3.0, pe_start=12.0, pe_end=18.0)
+    # Set last 10 bars PE to exact midpoint 15.0 (~50% percentile)
+    for b in neu_down[-10:]:
+        b["pe_ttm"] = 15.0
+    omd.save_benchmark_daily("000300", neu_down, root=tmp_path)
+    omd.save_benchmark_daily("000905", neu_down, root=tmp_path)
+    comp = market_regime.compute_slow_timing(root=tmp_path, weekly_anchor=True)
+    assert comp is not None
+    assert comp["floor_triggered"] is False
+    assert comp["target_position_pct"] == 0.0
+    assert comp["cash_buffer_ratio"] == pytest.approx(1.0)
+
+    # 4) Weekly anchor stays strictly on prior ISO week (not latest mid-week bar)
+    latest_dt = neu_down[-1]["date"]
+    assert comp["anchor_date"] < latest_dt
+
+    # 5) Strong uptrend + Neutral PE -> Composite caps at 95% (keeps 5% cash buffer)
+    neu_up = _make_bars(320, start_close=3000.0, step=4.0, pe_start=12.0, pe_end=18.0)
+    for b in neu_up[-10:]:
+        b["pe_ttm"] = 15.0
+    omd.save_benchmark_daily("000300", neu_up, root=tmp_path)
+    omd.save_benchmark_daily("000905", neu_up, root=tmp_path)
+    comp_up = market_regime.compute_slow_timing(root=tmp_path, weekly_anchor=True)
+    assert comp_up is not None
+    assert comp_up["cap_triggered"] is True
+    assert comp_up["target_position_pct"] == 95.0
+    assert comp_up["cash_buffer_ratio"] == pytest.approx(0.05)

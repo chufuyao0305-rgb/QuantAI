@@ -544,7 +544,12 @@ def run_pipeline(
 
         rb_ctx = _resolve_rebalance_context(db, space, user, UUID(strat["id"]), prev_rows)
         dropped_meta = {str(r["instrument_id"]): r for r in prev_rows}
-        cash_buf = float(regime["suggested_cash_buffer"]) if regime and regime.get("suggested_cash_buffer") is not None else 0.05
+        timing = (regime or {}).get("timing") if isinstance(regime, dict) else None
+        cash_buf = (
+            float(timing["cash_buffer_ratio"])
+            if isinstance(timing, dict) and timing.get("cash_buffer_ratio") is not None
+            else 0.05
+        )
         rebalance_plan = build_rebalance_plan(
             eval_res["signals"],
             as_of=day_key,
@@ -560,10 +565,10 @@ def run_pipeline(
                 regime=regime["regime"],
                 label=regime["label"],
                 score=regime["score"],
-                suggested_position_pct=regime["suggested_position_pct"],
                 breadth=regime["breadth"],
                 top_sectors=regime["top_sectors"],
                 bottom_sectors=regime["bottom_sectors"],
+                timing=timing,
             )
         high_cnt = 0
         med_cnt = 0

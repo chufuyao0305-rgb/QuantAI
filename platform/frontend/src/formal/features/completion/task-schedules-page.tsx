@@ -21,12 +21,29 @@ type RiskFlags = {
   tags: string[]
   headlines?: string[]
 }
+type MarketTiming = {
+  model: string
+  rebalance_freq: string
+  anchor_date: string
+  target_position_pct: number
+  cash_buffer_ratio: number
+  raw_anchored_position_pct: number
+  spot_position_pct: number
+  min_floor_pct: number
+  max_cap_pct: number
+  floor_triggered: boolean
+  cap_triggered: boolean
+  slow_trend_pct: number
+  pe_5y_pct: number
+  valuation_zone: string
+  valuation_label: string
+  rationale: string
+}
 type MarketRegime = {
   as_of: string
   regime: string
   label: string
   score: number
-  suggested_position_pct: number
   breadth: {
     active_count: number
     advancers: number
@@ -38,6 +55,7 @@ type MarketRegime = {
   top_sectors: { industry: string; avg_return_1_pct: number }[]
   bottom_sectors: { industry: string; avg_return_1_pct: number }[]
   summary: string
+  timing?: MarketTiming | null
 }
 type WeeklyReviewAccount = {
   account_id: string
@@ -366,7 +384,12 @@ export function TaskSchedulesPage() {
           {regime.data && (
             <>
               <KpiCard label="大盘景气度" value={`${regime.data.label} (${regime.data.score.toFixed(0)}/100)`} />
-              <KpiCard label="建议总仓位上限" value={`≤ ${regime.data.suggested_position_pct.toFixed(0)}%`} />
+              {regime.data.timing && (
+                <KpiCard
+                  label="慢变量择时仓位 (周频)"
+                  value={`${regime.data.timing.target_position_pct.toFixed(0)}%`}
+                />
+              )}
               <KpiCard
                 label="涨跌家数 / 成交额"
                 value={`${regime.data.breadth.advancers}↑ ${regime.data.breadth.decliners}↓ · ¥${regime.data.breadth.turnover_yi.toFixed(0)}亿`}
@@ -380,6 +403,11 @@ export function TaskSchedulesPage() {
             showIcon
             style={{ marginBottom: 12 }}
             message={`大盘风向标（${regime.data.as_of}）：${regime.data.summary}`}
+            description={
+              regime.data.timing
+                ? `慢变量择时（${regime.data.timing.model}，周频锚定）：${regime.data.timing.rationale}`
+                : undefined
+            }
           />
         )}
         <Alert type="info" showIcon message={t('ui.prefTimezoneNote')} />
