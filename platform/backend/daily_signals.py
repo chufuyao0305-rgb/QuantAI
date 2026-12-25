@@ -23,6 +23,125 @@ class DailySignalRunRequest(BaseModel, extra="forbid"):
     universe_size: int = Field(default=300, ge=30, le=1500)
     run_deployments: bool = True
     push_webhook: bool = True
+    include_ai_brief: bool = False
+
+
+_DAILY_AI_SYSTEM_PROMPT = (
+    "你是 QuantAI 盘后量化策略简评助手。仅依据输入 JSON 中的当日入选信号、调仓清单、慢变量择时与风险拦截统计，"
+    "输出精炼中文简评，严禁编造任何未出现的股票代码、价格或财务数据，不构成投资建议。"
+    "严格返回 JSON 对象，字段：summary（字符串，<=48字）、action_note（字符串，<=55字）、risk_note（字符串，<=55字）。"
+)
+
+
+def _offline_daily_ai_brief(digest_payload: dict) -> dict:
+    """Deterministic fallback brief anchored strictly on computed signal & rebalance metrics."""
+    sname = str(digest_payload.get("strategy_name") or "策略")
+    sigs = digest_payload.get("signals") or []
+    added = digest_payload.get("added") or []
+    dropped = digest_payload.get("dropped") or []
+    rb = digest_payload.get("rebalance_plan") or {}
+    orders = rb.get("orders") or []
+    regime = digest_payload.get("market_regime") or {}
+    timing = regime.get("timing") if isinstance(regime.get("timing"), dict) else None
+
+    if timing and timing.get("target_position_pct") is not None:
+        t_pos = float(timing["target_position_pct"])
+        pos_txt = f"慢变量择时目标仓位 {t_pos:.0f}%"
+    else:
+        pos_txt = f"大盘景气度 {float(regime.get('score') or 0):.0f}/100"
+
+    summary = f"{sname} 入选 {len(sigs)} 只（新进 {len(added)} / 移出 {len(dropped)}），{pos_txt}。"
+    if orders:
+        buy_cnt = sum(1 for o in orders if str(o.get("side") or "").upper() == "BUY")
+        sell_cnt = sum(1 for o in orders if str(o.get("side") or "").upper() == "SELL")
+        action_note = (
+            f"生成 {len(orders)} 笔调仓单（卖 {sell_cnt} / 买 {buy_cnt}），"
+            f"换手约 {float(rb.get('turnover_pct') or 0):.1f}%、预估费用 ¥{float(rb.get('est_total_cost') or 0):.0f}。"
+        )
+    else:
+        action_note = "当日无需调仓操作，维持现有持仓/现金配置。"
+
+    high_r = int(rb.get("high_risk_orders") or 0)
+    med_r = int(rb.get("medium_risk_orders") or 0)
+    if high_r or med_r:
+        risk_note = f"盘前风控检出高风险 {high_r} 只、中风险 {med_r} 只，执行前请核对公告与财报提示。"
+    else:
+        risk_note = "盘前风控未检出高/中风险异常信号（仅作量化研究参考，不构成投资建议）。"
+
+    return dict(
+        mode="offline_fallback",
+        summary=summary,
+        action_note=action_note,
+        risk_note=risk_note,
+    )
+
+
+def build_daily_ai_brief(digest_payload: dict, *, db=None, use_live: bool = True) -> dict:
+    """Generate concise post-close strategy signal brief via DeepSeek with safe offline fallback."""
+    if not use_live:
+        return _offline_daily_ai_brief(digest_payload)
+    try:
+        import strategy_ai_draft
+
+        rb = digest_payload.get("rebalance_plan") or {}
+        regime = digest_payload.get("market_regime") or {}
+        compact = dict(
+            as_of=digest_payload.get("as_of"),
+            strategy_name=digest_payload.get("strategy_name"),
+            strategy_kind=digest_payload.get("strategy_kind"),
+            selected_count=len(digest_payload.get("signals") or []),
+            top_signals=[
+                {
+                    "code": str(s.get("instrument_id") or "").split(":")[-1],
+                    "name": s.get("name"),
+                    "industry": s.get("industry"),
+                    "pe_ttm": s.get("pe_ttm"),
+                    "roe": s.get("roe"),
+                }
+                for s in (digest_payload.get("signals") or [])[:5]
+            ],
+            added_count=len(digest_payload.get("added") or []),
+            dropped_count=len(digest_payload.get("dropped") or []),
+            rebalance_orders_count=len(rb.get("orders") or []),
+            turnover_pct=rb.get("turnover_pct"),
+            high_risk_orders=rb.get("high_risk_orders", 0),
+            medium_risk_orders=rb.get("medium_risk_orders", 0),
+            market_regime=(
+                {
+                    "label": regime.get("label"),
+                    "score": regime.get("score"),
+                    "timing_target_pct": (regime.get("timing") or {}).get("target_position_pct")
+                    if isinstance(regime.get("timing"), dict)
+                    else None,
+                    "pe_5y_pct": (regime.get("timing") or {}).get("pe_5y_pct")
+                    if isinstance(regime.get("timing"), dict)
+                    else None,
+                }
+                if isinstance(regime, dict)
+                else None
+            ),
+        )
+        parsed, usage, cost = strategy_ai_draft._call_deepseek_json(
+            _DAILY_AI_SYSTEM_PROMPT, compact, db=db
+        )
+        summary = str(parsed.get("summary") or "").strip()
+        action_note = str(parsed.get("action_note") or "").strip()
+        risk_note = str(parsed.get("risk_note") or "").strip()
+        if not summary:
+            raise ValueError("AI_EMPTY_SUMMARY")
+        return dict(
+            mode="deepseek_live",
+            summary=summary[:80],
+            action_note=action_note[:90],
+            risk_note=risk_note[:90],
+            usage=usage,
+            cost_cny=cost,
+        )
+    except Exception as exc:  # noqa: BLE001
+        LOG.info("Daily signal AI live brief fell back to offline rules: %s", exc)
+        fb = _offline_daily_ai_brief(digest_payload)
+        fb["fallback_reason"] = str(exc)[:80]
+        return fb
 
 
 def _serialize_digest(row) -> dict:
@@ -457,6 +576,7 @@ def run_pipeline(
     as_of: str | None = None,
     run_deployments: bool = True,
     push_webhook: bool = True,
+    include_ai_brief: bool = False,
     opener=None,
 ) -> dict:
     """Compute post-close PIT signals, optionally trigger active deployments, and push webhooks."""
@@ -606,6 +726,11 @@ def run_pipeline(
             rebalance_plan=rebalance_plan,
             deployments_triggered=deployments_triggered,
         )
+
+        if include_ai_brief:
+            ai_brief = build_daily_ai_brief(digest_payload, db=db, use_live=True)
+            digest_payload["ai_brief"] = ai_brief
+            rebalance_plan["ai_brief"] = ai_brief
 
         webhook_results: list[dict] = []
         if push_webhook:

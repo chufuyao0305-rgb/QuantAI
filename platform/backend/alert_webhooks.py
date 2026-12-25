@@ -484,6 +484,22 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
                 rb_lines.append(f"> <font color=\"comment\">… 另有 {len(rb_orders) - shown} 笔调仓明细见平台</font>")
             parts.append("\n".join(rb_lines))
 
+        ai_brief = digest.get("ai_brief") or (digest.get("rebalance_plan") or {}).get("ai_brief")
+        if isinstance(ai_brief, dict) and ai_brief.get("summary"):
+            ai_tag = "DeepSeek AI" if ai_brief.get("mode") == "deepseek_live" else "规则摘要"
+            ai_block = [f"**AI 盘后简评（{ai_tag}）**：{ai_brief['summary']}"]
+            if ai_brief.get("action_note"):
+                ai_block.append(f"> 执行：{ai_brief['action_note']}")
+            if ai_brief.get("risk_note"):
+                ai_block.append(f"> 风控：{ai_brief['risk_note']}")
+            candidate = "\n\n".join([*parts, "\n".join(ai_block), *tail_parts])
+            if len(candidate.encode("utf-8")) <= 3980:
+                parts.append("\n".join(ai_block))
+            else:
+                compact_ai = f"**AI 盘后简评（{ai_tag}）**：{ai_brief['summary']}"
+                if len("\n\n".join([*parts, compact_ai, *tail_parts]).encode("utf-8")) <= 3980:
+                    parts.append(compact_ai)
+
         parts.extend(tail_parts)
         return {"msgtype": "markdown", "markdown": {"content": "\n\n".join(parts)}}
 
@@ -524,6 +540,11 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
     if deps:
         dep_summary = ", ".join(f"{d.get('name')}:{d.get('status')}({d.get('orders', 0)}单)" for d in deps[:5])
         lines.append(f"自动模拟盘: {dep_summary}")
+    ai_brief = digest.get("ai_brief") or (digest.get("rebalance_plan") or {}).get("ai_brief")
+    if isinstance(ai_brief, dict) and ai_brief.get("summary"):
+        lines.append(f"AI简评: {ai_brief['summary']}")
+        if ai_brief.get("action_note"):
+            lines.append(f"  执行: {ai_brief['action_note']}")
     lines.append("注: 仅作量化引擎自动化研究信号参考，不构成投资建议。")
     if channel == "feishu":
         return {"msgtype": "text", "content": {"text": "\n".join(lines)}}

@@ -324,3 +324,52 @@ def test_execute_rebalance_on_paper_sell_first_and_best_effort(monkeypatch):
     assert res["skipped"][0]["code"] == "PAPER_UNSUPPORTED_INSTRUMENT"
     assert res["step_task_id"] == "step-task-1"
     assert len(step_calls) == 1 and step_calls[0][1] == 3
+
+
+def test_daily_signal_ai_brief_offline_fallback_wecom_and_schedule():
+    """Verify post-close daily AI brief offline fallback, WeCom byte-limit safety, and schedule validation."""
+    digest = dict(
+        as_of="2026-12-25",
+        strategy_name="质量价值 Top10",
+        strategy_kind="dsl_rules",
+        universe_size=300,
+        signals=[
+            dict(instrument_id="CN:SH:600519", name="贵州茅台", industry="食品饮料", close=1500.0, pe_ttm=20.1, roe=0.31),
+        ],
+        added=["CN:SH:600519"],
+        dropped=["CN:SZ:000001"],
+        market_regime=dict(
+            label="震荡均衡",
+            score=55.0,
+            timing=dict(target_position_pct=60.0, pe_5y_pct=52.0, slow_trend_pct=60.0),
+        ),
+        rebalance_plan=dict(
+            orders=[dict(instrument_id="CN:SH:600519", name="贵州茅台", side="BUY", delta_qty=100, notional=150000.0)],
+            turnover_pct=15.2,
+            est_total_cost=120.0,
+            high_risk_orders=1,
+            medium_risk_orders=0,
+        ),
+    )
+    brief = daily_signals.build_daily_ai_brief(digest, use_live=False)
+    assert brief["mode"] == "offline_fallback"
+    assert "质量价值 Top10" in brief["summary"]
+    assert "60%" in brief["summary"]
+    assert "高风险 1 只" in brief["risk_note"]
+
+    digest["ai_brief"] = brief
+    card = alert_webhooks.format_digest_payload("wecom", digest)
+    content = card["markdown"]["content"]
+    assert "AI 盘后简评" in content
+    assert brief["summary"] in content
+    assert len(content.encode("utf-8")) <= 4096
+
+    import task_schedules
+    cleaned, days = task_schedules.validate_params(
+        "daily_signal_push",
+        dict(top_n=10, universe_size=300, run_deployments=True, push_webhook=True, include_ai_brief=True),
+        enabled=True,
+    )
+    assert days == 0
+    assert cleaned["include_ai_brief"] is True
+

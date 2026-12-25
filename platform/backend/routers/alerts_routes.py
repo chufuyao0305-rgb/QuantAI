@@ -221,6 +221,7 @@ def run_daily_signals(req: Request, body: dict | None = None):
                 as_of=parsed.as_of,
                 run_deployments=parsed.run_deployments,
                 push_webhook=parsed.push_webhook,
+                include_ai_brief=parsed.include_ai_brief,
             )
         except ValueError as err:
             return reply(req, status=409, code=str(err))

@@ -137,7 +137,7 @@ def validate_params(kind, params, *, enabled, days=None):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(index_codes=list(dict.fromkeys(codes))), 0
     if kind == "daily_signal_push":
-        allowed_keys = {"strategy_ids", "top_n", "universe_size", "run_deployments", "push_webhook"}
+        allowed_keys = {"strategy_ids", "top_n", "universe_size", "run_deployments", "push_webhook", "include_ai_brief"}
         if set(params) - allowed_keys:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         raw_sids = params.get("strategy_ids", [])
@@ -153,11 +153,12 @@ def validate_params(kind, params, *, enabled, days=None):
         usize = params.get("universe_size", 300)
         run_dep = params.get("run_deployments", True)
         push_wh = params.get("push_webhook", True)
+        inc_ai = params.get("include_ai_brief", False)
         if type(top_n) is not int or not 1 <= top_n <= 50:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         if type(usize) is not int or not 30 <= usize <= 1500:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        if type(run_dep) is not bool or type(push_wh) is not bool:
+        if type(run_dep) is not bool or type(push_wh) is not bool or type(inc_ai) is not bool:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return dict(
             strategy_ids=list(dict.fromkeys(cleaned_sids)),
@@ -165,6 +166,7 @@ def validate_params(kind, params, *, enabled, days=None):
             universe_size=usize,
             run_deployments=run_dep,
             push_webhook=push_wh,
+            include_ai_brief=inc_ai,
         ), 0
     if kind == "intraday_monitor":
         allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices", "take_profit_prices", "auto_cost_stop_loss_pct"}
@@ -578,6 +580,7 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                     universe_size=int(params.get("universe_size", 300)),
                     run_deployments=bool(params.get("run_deployments", True)),
                     push_webhook=bool(params.get("push_webhook", True)),
+                    include_ai_brief=bool(params.get("include_ai_brief", False)),
                 )
                 ran_ok = True
                 wh_ok = sum(1 for d in out["digests"] for w in d.get("webhook_results") or [] if w.get("ok"))
@@ -666,6 +669,7 @@ def dispatch_due_nonblocking(db_engine):
                         universe_size=int(params.get("universe_size", 300)),
                         run_deployments=bool(params.get("run_deployments", True)),
                         push_webhook=bool(params.get("push_webhook", True)),
+                        include_ai_brief=bool(params.get("include_ai_brief", False)),
                     )
                     ran_ok = True
                     wh_ok = sum(1 for d in out["digests"] for w in d.get("webhook_results") or [] if w.get("ok"))
