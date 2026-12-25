@@ -72,12 +72,21 @@ type WeeklyReviewAccount = {
   bottom_contributors: { instrument_id: string; name: string; period_return_pct: number }[]
   sector_exposure: { industry: string; weight_pct: number }[]
 }
+type WeeklyAiCommentary = {
+  mode: 'deepseek_live' | 'offline_fallback' | string
+  headline: string
+  highlights?: string[]
+  next_week_focus?: string[]
+  cost_cny?: number
+  fallback_reason?: string
+}
 type WeeklyReviewReport = {
   generated_at: string
   lookback_sessions: number
   benchmark_code: string
   account_count: number
   accounts: WeeklyReviewAccount[]
+  ai_commentary?: WeeklyAiCommentary | null
 }
 type IntradayLog = {
   id: string
@@ -119,6 +128,14 @@ type RebalanceOrder = {
   est_cost: number
   risk_flags?: RiskFlags
 }
+type DailyAiBrief = {
+  mode: 'deepseek_live' | 'offline_fallback' | string
+  summary: string
+  action_note?: string
+  risk_note?: string
+  cost_cny?: number
+  fallback_reason?: string
+}
 type RebalancePlan = {
   as_of?: string
   reference_mode?: string
@@ -137,6 +154,7 @@ type RebalancePlan = {
   est_transfer_fee?: number
   est_total_cost?: number
   orders?: RebalanceOrder[]
+  ai_brief?: DailyAiBrief | null
 }
 type SignalDigest = {
   id: string
@@ -150,6 +168,7 @@ type SignalDigest = {
   added: string[]
   dropped: string[]
   rebalance_plan?: RebalancePlan
+  ai_brief?: DailyAiBrief | null
   webhook_results: { webhook_id: string; name?: string; channel: string; ok: boolean; detail: string }[]
   created_at: string | null
 }
@@ -185,8 +204,12 @@ export function TaskSchedulesPage() {
   const intradayLogs = useLoad<{ items: IntradayLog[] }>('signals/intraday/logs?limit=30', 'strategies.read')
   const [saving, setSaving] = useState<string>()
   const [runningSignals, setRunningSignals] = useState(false)
+  const [dailyIncludeAi, setDailyIncludeAi] = useState(true)
   const [scanningIntraday, setScanningIntraday] = useState(false)
   const [runningWeekly, setRunningWeekly] = useState(false)
+  const [weeklyIncludeAi, setWeeklyIncludeAi] = useState(true)
+  const [previewingWeeklyAi, setPreviewingWeeklyAi] = useState(false)
+  const [weeklyAiCommentary, setWeeklyAiCommentary] = useState<WeeklyAiCommentary | null>(null)
   const [priceModalRow, setPriceModalRow] = useState<Schedule | null>(null)
   const [priceRules, setPriceRules] = useState<PriceRuleRow[]>([])
   const [execDigest, setExecDigest] = useState<SignalDigest | null>(null)
@@ -289,19 +312,49 @@ export function TaskSchedulesPage() {
     await save(priceModalRow, { params: base })
   }
 
+  async function previewWeeklyAi() {
+    setPreviewingWeeklyAi(true)
+    setSignalNotice(undefined)
+    setError(false)
+    try {
+      const res = await api<WeeklyReviewReport>(
+        'reports/weekly-review/preview?lookback_sessions=5&benchmark_code=000300&include_ai_summary=true',
+      )
+      weekly.setData(res)
+      if (res.ai_commentary) setWeeklyAiCommentary(res.ai_commentary)
+      const modeLabel = res.ai_commentary?.mode === 'deepseek_live' ? 'DeepSeek 实时点评' : '离线规则摘要'
+      const costPart =
+        res.ai_commentary?.cost_cny != null ? `（费用 ¥${Number(res.ai_commentary.cost_cny).toFixed(4)}）` : ''
+      setSignalNotice(`周度复盘 AI 预览已生成：${modeLabel}${costPart}`)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setError(true)
+    } finally {
+      setPreviewingWeeklyAi(false)
+    }
+  }
+
   async function triggerWeeklyReview() {
     setRunningWeekly(true)
     setSignalNotice(undefined)
     setError(false)
     try {
-      const res = await api<{ account_count: number; webhook_results: { ok: boolean }[] }>(
+      const res = await api<{
+        account_count: number
+        webhook_results: { ok: boolean }[]
+        ai_commentary?: WeeklyAiCommentary | null
+      }>(
         'reports/weekly-review/run',
-        { lookback_sessions: 5, benchmark_code: '000300', push_webhook: true },
+        { lookback_sessions: 5, benchmark_code: '000300', push_webhook: true, include_ai_summary: weeklyIncludeAi },
         undefined,
         'POST',
       )
       const whOk = (res.webhook_results ?? []).filter((w) => w.ok).length
-      setSignalNotice(`模拟盘周度复盘生成完成（覆盖 ${res.account_count} 个账户，Webhook 推送成功 ${whOk} 次）`)
+      if (res.ai_commentary) setWeeklyAiCommentary(res.ai_commentary)
+      const aiNote = res.ai_commentary
+        ? `，已附带 ${res.ai_commentary.mode === 'deepseek_live' ? 'DeepSeek AI 点评' : '规则摘要'}`
+        : ''
+      setSignalNotice(`模拟盘周度复盘生成完成（覆盖 ${res.account_count} 个账户，Webhook 推送成功 ${whOk} 次${aiNote}）`)
       weekly.reload()
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -354,8 +407,17 @@ export function TaskSchedulesPage() {
         universe_size: 200,
         run_deployments: true,
         push_webhook: true,
+        include_ai_brief: dailyIncludeAi,
       }, undefined, 'POST')
-      setSignalNotice(`已生成 ${res.count} 份盘后 PIT 策略信号摘要（并完成启用的 Webhook 推送）`)
+      const liveAi = (res.digests ?? []).filter(
+        (d) => (d.ai_brief ?? d.rebalance_plan?.ai_brief)?.mode === 'deepseek_live',
+      ).length
+      const aiPart = dailyIncludeAi
+        ? liveAi > 0
+          ? `（含 ${liveAi} 条 DeepSeek 盘后简评）`
+          : '（已附带离线规则简评）'
+        : ''
+      setSignalNotice(`已生成 ${res.count} 份盘后 PIT 策略信号摘要${aiPart}，并完成启用的 Webhook 推送`)
       digests.reload()
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -585,6 +647,7 @@ export function TaskSchedulesPage() {
                       const topN = Number(params.top_n ?? 10)
                       const usize = Number(params.universe_size ?? 300)
                       const pushWh = params.push_webhook !== false
+                      const aiBrief = Boolean(params.include_ai_brief)
                       return (
                         <div className="formal-toolbar">
                           <span className="qa-small">Top</span>
@@ -616,6 +679,13 @@ export function TaskSchedulesPage() {
                             onChange={(v) => setParam(row, 'push_webhook', v)}
                           />
                           <span className="qa-small">Webhook</span>
+                          <Switch
+                            size="small"
+                            checked={aiBrief}
+                            disabled={saving !== undefined}
+                            onChange={(v) => setParam(row, 'include_ai_brief', v)}
+                          />
+                          <span className="qa-small">AI简评</span>
                           <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
                             {t('completion.scheduleSaveParams')}
                           </Button>
@@ -708,6 +778,7 @@ export function TaskSchedulesPage() {
                       const lb = Number(params.lookback_sessions ?? 5)
                       const bench = String(params.benchmark_code ?? '000300')
                       const pushWh = params.push_webhook !== false
+                      const aiSummary = Boolean(params.include_ai_summary)
                       return (
                         <div className="formal-toolbar">
                           <span className="qa-small">回看交易日</span>
@@ -740,6 +811,13 @@ export function TaskSchedulesPage() {
                             onChange={(v) => setParam(row, 'push_webhook', v)}
                           />
                           <span className="qa-small">Webhook</span>
+                          <Switch
+                            size="small"
+                            checked={aiSummary}
+                            disabled={saving !== undefined}
+                            onChange={(v) => setParam(row, 'include_ai_summary', v)}
+                          />
+                          <span className="qa-small">AI点评</span>
                           <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
                             {t('completion.scheduleSaveParams')}
                           </Button>
@@ -833,6 +911,10 @@ export function TaskSchedulesPage() {
           extra={
             <Space size={8}>
               <Link to="/alerts/notifications">配置 Webhook 通道</Link>
+              <Space size={4}>
+                <Switch size="small" checked={dailyIncludeAi} onChange={setDailyIncludeAi} />
+                <span className="qa-small">含 AI 简评</span>
+              </Space>
               <Button
                 type="primary"
                 size="small"
@@ -853,12 +935,40 @@ export function TaskSchedulesPage() {
               pagination={{ pageSize: 5 }}
               dataSource={digests.data?.items ?? []}
               expandable={{
-                rowExpandable: (r) => Boolean(r.rebalance_plan?.orders?.length),
+                rowExpandable: (r) => Boolean(r.rebalance_plan?.orders?.length || r.ai_brief || r.rebalance_plan?.ai_brief),
                 expandedRowRender: (r) => {
                   const rb = r.rebalance_plan
-                  if (!rb?.orders?.length) return null
+                  const brief = r.ai_brief ?? rb?.ai_brief ?? null
+                  if (!rb?.orders?.length && !brief) return null
                   return (
                     <div style={{ padding: '4px 8px' }}>
+                      {brief && (
+                        <Alert
+                          type="info"
+                          showIcon
+                          style={{ marginBottom: 10 }}
+                          message={
+                            <Space size={6} wrap>
+                              <strong>AI 盘后简评</strong>
+                              <Tag color={brief.mode === 'deepseek_live' ? 'purple' : 'default'}>
+                                {brief.mode === 'deepseek_live' ? 'DeepSeek 实时' : '离线规则'}
+                              </Tag>
+                              {brief.cost_cny != null && (
+                                <span className="qa-dim qa-small">¥{Number(brief.cost_cny).toFixed(4)}</span>
+                              )}
+                              <span>{brief.summary}</span>
+                            </Space>
+                          }
+                          description={
+                            <div className="qa-small">
+                              {brief.action_note && <div>执行建议：{brief.action_note}</div>}
+                              {brief.risk_note && <div className="qa-dim">风控提示：{brief.risk_note}</div>}
+                            </div>
+                          }
+                        />
+                      )}
+                      {rb?.orders?.length ? (
+                      <>
                       <div
                         className="qa-small"
                         style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}
@@ -928,6 +1038,8 @@ export function TaskSchedulesPage() {
                           },
                         ]}
                       />
+                      </>
+                      ) : null}
                     </div>
                   )
                 },
@@ -936,12 +1048,20 @@ export function TaskSchedulesPage() {
                 { title: '基准收盘日', dataIndex: 'as_of', width: 110 },
                 {
                   title: '策略名称',
-                  render: (_, r) => (
-                    <Space size={6}>
-                      <span>{r.strategy_name}</span>
-                      <Tag>{r.strategy_kind}</Tag>
-                    </Space>
-                  ),
+                  render: (_, r) => {
+                    const brief = r.ai_brief ?? r.rebalance_plan?.ai_brief
+                    return (
+                      <Space size={6} wrap>
+                        <span>{r.strategy_name}</span>
+                        <Tag>{r.strategy_kind}</Tag>
+                        {brief && (
+                          <Tag color={brief.mode === 'deepseek_live' ? 'purple' : 'geekblue'}>
+                            {brief.mode === 'deepseek_live' ? 'DeepSeek 简评' : '规则简评'}
+                          </Tag>
+                        )}
+                      </Space>
+                    )
+                  },
                 },
                 {
                   title: 'Top 入选标的 (PIT 零前瞻)',
@@ -1012,11 +1132,58 @@ export function TaskSchedulesPage() {
           title="模拟盘周度复盘与归因预览（每周五自动推送）"
           testId="weekly-review-panel"
           extra={
-            <Button size="small" loading={runningWeekly} onClick={() => void triggerWeeklyReview()}>
-              立即推送周度复盘
-            </Button>
+            <Space size={8}>
+              <Button size="small" loading={previewingWeeklyAi} onClick={() => void previewWeeklyAi()}>
+                AI 复盘预览
+              </Button>
+              <Space size={4}>
+                <Switch size="small" checked={weeklyIncludeAi} onChange={setWeeklyIncludeAi} />
+                <span className="qa-small">含 AI 点评</span>
+              </Space>
+              <Button type="primary" size="small" loading={runningWeekly} onClick={() => void triggerWeeklyReview()}>
+                立即推送周度复盘
+              </Button>
+            </Space>
           }
         >
+          {(weeklyAiCommentary ?? weekly.data?.ai_commentary) && (() => {
+            const ai = (weeklyAiCommentary ?? weekly.data?.ai_commentary)!
+            return (
+              <Alert
+                type="info"
+                showIcon
+                style={{ marginBottom: 12 }}
+                message={
+                  <Space size={6} wrap>
+                    <strong>AI 周度复盘点评</strong>
+                    <Tag color={ai.mode === 'deepseek_live' ? 'purple' : 'default'}>
+                      {ai.mode === 'deepseek_live' ? 'DeepSeek 实时' : '离线规则'}
+                    </Tag>
+                    {ai.cost_cny != null && (
+                      <span className="qa-dim qa-small">费用 ¥{Number(ai.cost_cny).toFixed(4)}</span>
+                    )}
+                    <span>{ai.headline}</span>
+                  </Space>
+                }
+                description={
+                  <div className="qa-small">
+                    {(ai.highlights ?? []).length > 0 && (
+                      <div style={{ marginBottom: 4 }}>
+                        <strong>本周要点：</strong>
+                        {(ai.highlights ?? []).join('；')}
+                      </div>
+                    )}
+                    {(ai.next_week_focus ?? []).length > 0 && (
+                      <div className="qa-dim">
+                        <strong>下周关注：</strong>
+                        {(ai.next_week_focus ?? []).join('；')}
+                      </div>
+                    )}
+                  </div>
+                }
+              />
+            )
+          })()}
           <Loadable {...weekly}>
             <Table<WeeklyReviewAccount>
               size="small"

@@ -314,3 +314,217 @@ def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: in
         price_basis=price_basis,
         **result,
     )
+
+
+def compute_factor_decay(
+    bars: list[dict],
+    *,
+    horizon: int = 5,
+    recent_window: int = 20,
+    min_history: int = 30,
+) -> dict:
+    """Monitor rolling Rank IC decay across built-in factors without look-ahead bias.
+
+    Splits each factor's cross-sectional Rank IC series into:
+    - baseline window: observations strictly prior to the last `recent_window` dates
+    - recent window: the latest `recent_window` observations
+
+    Classifies each factor as `healthy`, `warning`, `decayed`, or `insufficient_data`.
+    """
+    by_sym: dict[str, dict[str, dict]] = defaultdict(dict)
+    all_dates: set[str] = set()
+    for b in bars:
+        sym = str(b.get("instrument_id") or b.get("instrument") or "")
+        dt = str(b.get("date") or "")[:10]
+        close = float(b.get("close") or 0.0)
+        opening = float(b.get("open") or 0.0)
+        if not sym or not dt or close <= 0 or opening <= 0:
+            continue
+        by_sym[sym][dt] = dict(
+            open=opening,
+            high=float(b.get("high") or close),
+            low=float(b.get("low") or close),
+            close=close,
+            volume=float(b.get("volume") or b.get("volume_shares") or 0.0),
+        )
+        all_dates.add(dt)
+
+    dates = sorted(all_dates)
+    syms = sorted(by_sym.keys())
+    n_dates = len(dates)
+    if n_dates <= horizon + 5 or len(syms) < 3:
+        return dict(
+            as_of=dates[-1] if dates else None,
+            securities=len(syms),
+            sessions=n_dates,
+            horizon=horizon,
+            recent_window=recent_window,
+            summary=dict(healthy=0, warning=0, decayed=0, insufficient_data=len(EVAL_FACTORS)),
+            factors=[
+                dict(name=fname, formula=formula, status="insufficient_data", observations=0)
+                for fname, formula in EVAL_FACTORS.items()
+            ],
+        )
+
+    # Reuse exact feature extraction logic from evaluate_bars
+    factor_values: dict[str, list[dict[str, float]]] = {k: [dict() for _ in range(n_dates)] for k in EVAL_FACTORS}
+    fwd_returns: list[dict[str, float]] = [dict() for _ in range(n_dates)]
+
+    for sym in syms:
+        smap = by_sym[sym]
+        closes = [smap[d]["close"] if d in smap else None for d in dates]
+        opens = [smap[d]["open"] if d in smap else None for d in dates]
+        highs = [smap[d]["high"] if d in smap else None for d in dates]
+        lows = [smap[d]["low"] if d in smap else None for d in dates]
+        vols = [smap[d]["volume"] if d in smap else None for d in dates]
+        ret1: list[float | None] = [None] * n_dates
+        for i in range(n_dates):
+            c = closes[i]
+            o = opens[i]
+            if c is None or o is None:
+                continue
+            if i >= 1 and closes[i - 1]:
+                r1 = c / closes[i - 1] - 1.0
+                ret1[i] = r1
+                factor_values["return_1"][i][sym] = r1
+            if i >= 3 and closes[i - 3]:
+                factor_values["return_3"][i][sym] = c / closes[i - 3] - 1.0
+            if i >= 5 and closes[i - 5]:
+                factor_values["return_5"][i][sym] = c / closes[i - 5] - 1.0
+            if i >= 20 and closes[i - 20]:
+                factor_values["return_20"][i][sym] = c / closes[i - 20] - 1.0
+            factor_values["intraday"][i][sym] = c / o - 1.0
+            if highs[i] is not None and lows[i] is not None:
+                factor_values["range"][i][sym] = (highs[i] - lows[i]) / o
+            if i >= 5:
+                w_r = [ret1[k] for k in range(i - 4, i + 1) if ret1[k] is not None]
+                if len(w_r) >= 4:
+                    _, sd = _mean_std(w_r)
+                    if sd is not None:
+                        factor_values["volatility_5"][i][sym] = sd
+                w_v = [vols[k] for k in range(i - 4, i + 1) if vols[k] is not None]
+                if len(w_v) >= 4:
+                    mv = sum(w_v) / len(w_v)
+                    if mv > 0 and vols[i] is not None:
+                        factor_values["volume_ratio_5"][i][sym] = vols[i] / mv
+            if i + horizon < n_dates and closes[i + horizon] is not None:
+                fwd_returns[i][sym] = closes[i + horizon] / c - 1.0
+
+    counts = dict(healthy=0, warning=0, decayed=0, insufficient_data=0)
+    reports = []
+    for fname, formula in EVAL_FACTORS.items():
+        series: list[tuple[str, float]] = []
+        for idx in range(n_dates - horizon):
+            f_row = factor_values[fname][idx]
+            r_row = fwd_returns[idx]
+            common = sorted(set(f_row.keys()) & set(r_row.keys()))
+            if len(common) < 3:
+                continue
+            ric = _spearman([f_row[s] for s in common], [r_row[s] for s in common])
+            if ric is not None:
+                series.append((dates[idx], ric))
+
+        obs = len(series)
+        if obs < max(min_history, recent_window + 5):
+            counts["insufficient_data"] += 1
+            reports.append(dict(
+                name=fname,
+                formula=formula,
+                status="insufficient_data",
+                observations=obs,
+                baseline_rank_ic=None,
+                recent_rank_ic=None,
+                decay_delta=None,
+                sign_flipped=False,
+            ))
+            continue
+
+        base_vals = [v for _, v in series[:-recent_window]]
+        rec_vals = [v for _, v in series[-recent_window:]]
+        base_mean, base_std = _mean_std(base_vals)
+        rec_mean, rec_std = _mean_std(rec_vals)
+        base_icir = (base_mean / base_std) if (base_mean is not None and base_std and base_std > 1e-12) else 0.0
+        rec_icir = (rec_mean / rec_std) if (rec_mean is not None and rec_std and rec_std > 1e-12) else 0.0
+        assert base_mean is not None and rec_mean is not None
+
+        abs_base = abs(base_mean)
+        abs_rec = abs(rec_mean)
+        sign_flipped = (abs_base >= 0.01) and (base_mean * rec_mean < 0)
+        decay_delta = round(abs_rec - abs_base, 6)
+        retention = (abs_rec / abs_base) if abs_base >= 0.005 else 1.0
+
+        if sign_flipped or (abs_base >= 0.015 and retention < 0.3):
+            status = "decayed"
+        elif (abs_base >= 0.015 and retention < 0.6) or (abs(base_icir) >= 0.2 and abs(rec_icir) < 0.1):
+            status = "warning"
+        else:
+            status = "healthy"
+        counts[status] += 1
+
+        reports.append(dict(
+            name=fname,
+            formula=formula,
+            status=status,
+            observations=obs,
+            baseline_observations=len(base_vals),
+            recent_observations=len(rec_vals),
+            baseline_rank_ic=round(base_mean, 6),
+            recent_rank_ic=round(rec_mean, 6),
+            baseline_icir=round(base_icir, 4),
+            recent_icir=round(rec_icir, 4),
+            recent_win_rate=round(sum(1 for v in rec_vals if v * (1 if base_mean >= 0 else -1) > 0) / len(rec_vals), 4),
+            retention_ratio=round(retention, 4),
+            decay_delta=decay_delta,
+            sign_flipped=sign_flipped,
+            recent_start=series[-recent_window][0],
+            recent_end=series[-1][0],
+        ))
+
+    reports.sort(key=lambda r: ({"decayed": 0, "warning": 1, "healthy": 2, "insufficient_data": 3}[r["status"]], r["name"]))
+    return dict(
+        as_of=dates[-1],
+        securities=len(syms),
+        sessions=n_dates,
+        horizon=horizon,
+        recent_window=recent_window,
+        summary=counts,
+        factors=reports,
+    )
+
+
+def evaluate_lake_factor_decay(
+    *,
+    as_of: str | None = None,
+    universe_size: int = 120,
+    lookback_days: int = 120,
+    recent_window: int = 20,
+    horizon: int = 5,
+) -> dict:
+    """Evaluate rolling factor Rank IC decay directly against the local A-share PIT lake."""
+    import pit_backtest
+    import pit_lake_reference
+
+    ref = pit_lake_reference.load_manifest()
+    if not ref:
+        raise ValueError("LAKE_REFERENCE_MISSING")
+    max_cov = str(ref.get("max_date") or ref.get("end_date") or "")[:10]
+    cov_end = date.fromisoformat(max_cov) if max_cov else date.today()
+    req_end = date.fromisoformat(str(as_of)[:10]) if as_of else cov_end
+    end_dt = min(req_end, cov_end)
+    eff_sessions = max(int(recent_window) + int(horizon) + 25, min(int(lookback_days), 500))
+    start_dt = end_dt - timedelta(days=int(eff_sessions * 1.6) + 15)
+    ds = pit_backtest.load_from_lake(
+        start_dt,
+        end_dt,
+        universe_size=max(20, min(int(universe_size), 500)),
+    )
+    bars = ds.get("bars") or []
+    report = compute_factor_decay(
+        bars,
+        horizon=max(1, min(int(horizon), 20)),
+        recent_window=max(5, min(int(recent_window), 60)),
+        min_history=max(20, int(recent_window) + 5),
+    )
+    report["source"] = "pit_lake"
+    report["universe_requested"] = int(universe_size)
+    return report

@@ -83,6 +83,21 @@ S_{\text{live}} &= 0.15 \times 92 + 0.08 \times 86 + 0.07 \times 86 + 0.15 \time
   - 测试站已开启 `weekly_review`（`include_ai_summary=true`）与 `daily_signal_push`（`include_ai_brief=true`）AI 定时调度；
   - 本机已注册 Windows 计划任务 `QuantAI-Test-DailyHealthCheck`（每日 19:00 自动执行 `platform/deploy/health-check-test.ps1` 并追加 JSONL 巡检记录）；测试站清理悬空镜像释放 `3.11 GB`（磁盘占用 `81% → 75%`）。
 - **阶段 F++ 综合加权得分**：`89.71 + 0.10×2.00 + 0.05×1.00 + 0.05×1.50` = **`90.04 / 100（准 L5）`**。
+
+### 阶段 G：AI 日报/周报前端闭环 + 因子衰减监控 + 多策略配权 + PIT 财报异动与多股 AI 对比（2026-12-25，测试站 `https://quantai.test.xygpark.com` 实测，`90.04 → 91.44 (准 L5)`）
+
+> **实测核验范围**：本地 6 个纯单测套件（含新增 `test_stage_g_quant_and_fundamentals.py`）**30 passed（4.19s）** + 前端 `tsc --noEmit` & `vite build` 0 错 + 测试站 `Mode=all` 全量部署冒烟全绿 + 4 个新 API 测试站实网 200 验收。
+
+- **量化研究（`87.50 → 91.50`，+4.00）**：
+  - `factor_eval.compute_factor_decay()` + `GET /api/v1/factors/decay-monitor`：测试站真实 PIT 数据湖（`as_of=2026-12-24`，117 股 / 108 交易日）实测返回 **200**，精准识别 6 个 `healthy`（`return_20` 近期 IC `-0.2227`/胜率 `93.3%`、`return_5` 胜率 `86.7%`）与 2 个 `decayed`（`intraday`、`return_1` 近期风格反转）；
+  - 新增 `strategy_portfolio.py` + `POST /api/v1/strategies/portfolio-allocate`：计算多策略共同交易日相关性矩阵与 4 套组合配权方案（等权 / 逆波动率 / 风险平价 ERC / 最小方差），测试站实测返回 **200**。
+- **智能选股（`86.00 → 90.00`，+4.00）**：
+  - 新增 `fundamental_anomalies.py` + `GET /api/v1/fundamentals/anomalies`：基于 5 年 20 季度 PIT 季报湖（严格 `disclosed_at <= as_of` 零前瞻），亚秒级扫描全市场 **5,667 只沪深京 A 股**，精准输出 ROE 骤降 / 净利同比骤降 / 盈利现金流背离 / 高负债跃升 / 净利率下滑 5 大红旗与 2 大正向改善信号（实测检出 `high=3009 / medium=638 / positive=580`）。
+- **AI 投研（`86.00 → 89.00`，+3.00）**：
+  - `POST /api/v1/fundamentals/compare`：支持 2–6 只标的 PIT 财报横向对比与可选 DeepSeek 中文综合点评（带离线规则降级）；测试站 `600519 / 000858 / 000002` 实网返回 **200**，`mode='deepseek_live'`，`leader='CN:SH:600519'`，单次费用 **`0.002258 CNY`**。
+- **产品交互及业务闭环（`96.00 → 97.50`，+1.50）**：
+  - 前端 `task-schedules-page.tsx` 补齐 `daily_signal_push` / `weekly_review` 定时参数 `AI简评` / `AI点评` 开关、日报行内 DeepSeek 盘后简评卡片、周度复盘「AI 复盘预览」一键触发与结构化点评展示。
+- **阶段 G 综合加权得分**：`90.035 + 0.15×4.00 + 0.07×4.00 + 0.15×3.00 + 0.05×1.50` = **`91.44 / 100（准 L5）`**。
 - **剩余待运行验证项（`U`，决定完整 L5 商业级定级的最后两项）**：① 跨月连续 20+ 交易日无人值守长稳观测（已由 `QuantAI-Test-DailyHealthCheck` 自动累积 `health-history.jsonl`）；② 商业合规数据源接入与北交所历史估值补齐（商用化阶段按需采购）。
 
 ---

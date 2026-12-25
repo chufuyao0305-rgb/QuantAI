@@ -488,3 +488,103 @@ def read_comparison(req: Request,comparison_id: UUID):
 @router.get('/api/v1/backtest-comparisons/{comparison_id}/export')
 def export_comparison(req: Request,comparison_id: UUID):
     return access_comparison(req,comparison_id,True)
+
+
+@router.get('/api/v1/factors/decay-monitor')
+def factor_decay_monitor(
+    req: Request,
+    as_of: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
+    universe_size: int = Query(120, ge=20, le=500),
+    lookback_days: int = Query(120, ge=40, le=500),
+    recent_window: int = Query(20, ge=5, le=60),
+    horizon: int = Query(5, ge=1, le=20),
+):
+    import factor_eval
+    def lookup(db, space, user):
+        try:
+            report = factor_eval.evaluate_lake_factor_decay(
+                as_of=as_of,
+                universe_size=universe_size,
+                lookback_days=lookback_days,
+                recent_window=recent_window,
+                horizon=horizon,
+            )
+        except ValueError as err:
+            return reply(req, status=409, code=str(err))
+        return reply(req, report, 200)
+    return authenticated(req, 'factor_decay_monitor', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/strategies/portfolio-allocate')
+def allocate_strategies_portfolio(req: Request, body: dict | None = None):
+    import strategy_portfolio
+    payload = body if isinstance(body, dict) else {}
+    def run(db, space, user):
+        series = list(payload.get('series') or [])
+        backtest_ids = payload.get('backtest_ids') or []
+        for raw_id in backtest_ids:
+            try:
+                rid = UUID(str(raw_id))
+                run_obj = versioned_runs.read(db, space, user, rid, 'backtest')
+            except Exception:
+                return reply(req, status=404, code='BACKTEST_RUN_NOT_FOUND')
+            res = run_obj.get('result') or {}
+            curve = res.get('equity_curve') or []
+            if curve:
+                series.append(dict(
+                    id=str(rid),
+                    name=str((res.get('manifest') or {}).get('strategy') or res.get('strategy_name') or str(rid)[:8]),
+                    equity_curve=curve,
+                ))
+        try:
+            max_w = float(payload.get('max_weight', 0.65))
+            init_cap = float(payload.get('initial_capital', 1_000_000.0))
+            out = strategy_portfolio.allocate_strategy_portfolio(series, max_weight=max_w, initial_capital=init_cap)
+        except ValueError as err:
+            return reply(req, status=400, code=str(err))
+        audit(db, req, 'strategy_portfolio_allocate', user, space)
+        return reply(req, out, 200)
+    return authenticated(req, 'strategy_portfolio_allocate', task_handler=run, permission='strategies.read')
+
+
+@router.get('/api/v1/fundamentals/anomalies')
+def list_fundamental_anomalies(
+    req: Request,
+    as_of: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$'),
+    instruments: str | None = Query(None),
+    only_risks: bool = Query(False),
+    limit: int = Query(50, ge=1, le=200),
+):
+    import fundamental_anomalies
+    def lookup(db, space, user):
+        inst_list = [x.strip() for x in instruments.split(',') if x.strip()] if instruments else None
+        report = fundamental_anomalies.scan_lake_anomalies(
+            as_of=as_of,
+            instruments=inst_list,
+            only_risks=only_risks,
+            limit=limit,
+        )
+        return reply(req, report, 200)
+    return authenticated(req, 'fundamental_anomalies_scan', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/fundamentals/compare')
+def compare_fundamentals(req: Request, body: dict | None = None):
+    import fundamental_anomalies
+    payload = body if isinstance(body, dict) else {}
+    def run(db, space, user):
+        insts = payload.get('instruments') or []
+        as_of = payload.get('as_of')
+        include_ai = bool(payload.get('include_ai_summary', False))
+        try:
+            out = fundamental_anomalies.compare_instruments_fundamentals(
+                insts,
+                as_of=as_of,
+                include_ai_summary=include_ai,
+                db=db,
+            )
+        except ValueError as err:
+            return reply(req, status=400, code=str(err))
+        audit(db, req, 'fundamentals_compare', user, space)
+        return reply(req, out, 200)
+    return authenticated(req, 'fundamentals_compare', task_handler=run, permission='strategies.read')
