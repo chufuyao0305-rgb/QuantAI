@@ -219,3 +219,306 @@ def allocate_strategy_portfolio(
         ),
         allocations=allocations,
     )
+
+
+def _a_share_lot_qty(instrument_id: str, budget: float, price: float) -> int:
+    """Round target share count to A-share tradable lots (STAR 688xxx >= 200 shares, others 100-share lots)."""
+    if budget <= 0 or price <= 0:
+        return 0
+    raw = int(budget // price)
+    code = str(instrument_id or "").split(":")[-1]
+    if code.startswith("688"):
+        return raw if raw >= 200 else 0
+    return (raw // 100) * 100
+
+
+def _est_cn_fees(side: str, notional: float) -> tuple[float, float, float]:
+    """Estimate A-share commission (0.025%, min 5 CNY), stamp duty (0.05% sell-only), transfer fee (0.001%)."""
+    if notional <= 0:
+        return 0.0, 0.0, 0.0
+    comm = max(5.0, notional * 0.00025)
+    stamp = notional * 0.0005 if side.upper() == "SELL" else 0.0
+    xfer = notional * 0.00001
+    return round(comm, 2), round(stamp, 2), round(xfer, 2)
+
+
+def synthesize_portfolio_rebalance(
+    strategy_signals: list[dict],
+    *,
+    as_of: str,
+    reference_equity: float = 1_000_000.0,
+    current_positions: dict[str, int] | None = None,
+    dropped_meta: dict[str, dict] | None = None,
+    cash_buffer_ratio: float = 0.05,
+    max_positions: int = 20,
+    scheme_label: str = "多策略风险配权",
+    account_name: str | None = None,
+) -> dict:
+    """Blend multiple strategy signal lists via risk-budget weights into a unified A-share rebalance plan."""
+    if not isinstance(strategy_signals, list) or not strategy_signals:
+        raise ValueError("STRATEGY_SIGNALS_REQUIRED")
+
+    raw_items: list[tuple[str, str, float, list[dict]]] = []
+    for idx, item in enumerate(strategy_signals):
+        sid = str(item.get("id") or f"strategy_{idx + 1}")
+        sname = str(item.get("name") or sid)
+        w = float(item.get("weight") or 0.0)
+        sigs = [
+            s for s in (item.get("signals") or [])
+            if isinstance(s, dict) and s.get("instrument_id") and float(s.get("close") or 0.0) > 0
+        ]
+        if w > 0 and sigs:
+            raw_items.append((sid, sname, w, sigs))
+
+    if not raw_items:
+        raise ValueError("NO_ACTIVE_STRATEGY_SIGNALS")
+
+    total_w = sum(w for _, _, w, _ in raw_items)
+    norm_items = [(sid, sname, w / total_w, sigs) for sid, sname, w, sigs in raw_items]
+
+    # Aggregate target raw weights per instrument across all sub-strategies
+    agg: dict[str, dict] = {}
+    for sid, sname, sw, sigs in norm_items:
+        per_stock_w = sw / len(sigs)
+        for s in sigs:
+            inst = str(s["instrument_id"])
+            close = float(s["close"])
+            entry = agg.get(inst)
+            if entry is None:
+                entry = dict(
+                    instrument_id=inst,
+                    name=str(s.get("name") or ""),
+                    industry=str(s.get("industry") or ""),
+                    close=round(close, 4),
+                    raw_weight=0.0,
+                    sources=[],
+                )
+                agg[inst] = entry
+            elif not entry["name"] and s.get("name"):
+                entry["name"] = str(s.get("name"))
+            entry["raw_weight"] += per_stock_w
+            entry["sources"].append(dict(
+                strategy_id=sid,
+                strategy_name=sname,
+                contribution_pct=round(per_stock_w * 100.0, 2),
+            ))
+
+    ranked = sorted(
+        agg.values(),
+        key=lambda x: (-x["raw_weight"], -len(x["sources"]), x["instrument_id"]),
+    )[: max(1, min(int(max_positions), 50))]
+
+    equity = max(0.0, float(reference_equity or 0.0))
+    buf = max(0.0, min(0.5, float(cash_buffer_ratio)))
+    investable_ratio = 1.0 - buf
+    sum_ranked_w = sum(x["raw_weight"] for x in ranked) or 1.0
+
+    cur_pos = {str(k): int(v) for k, v in (current_positions or {}).items() if int(v) > 0}
+    target_by_id: dict[str, dict] = {}
+    targets: list[dict] = []
+    for x in ranked:
+        t_weight = (x["raw_weight"] / sum_ranked_w) * investable_ratio
+        budget = equity * t_weight
+        t_qty = _a_share_lot_qty(x["instrument_id"], budget, x["close"])
+        t_obj = dict(
+            instrument_id=x["instrument_id"],
+            name=x["name"],
+            industry=x["industry"],
+            close=x["close"],
+            target_weight=round(t_weight, 6),
+            target_weight_pct=round(t_weight * 100.0, 2),
+            target_qty=t_qty,
+            consensus_count=len(x["sources"]),
+            sources=x["sources"],
+        )
+        target_by_id[x["instrument_id"]] = t_obj
+        targets.append(t_obj)
+
+    orders: list[dict] = []
+    buy_notional = 0.0
+    sell_notional = 0.0
+    total_comm = 0.0
+    total_stamp = 0.0
+    total_xfer = 0.0
+    extra_meta = dropped_meta or {}
+
+    # 1. SELL orders first
+    for inst, cur_qty in sorted(cur_pos.items()):
+        tgt = target_by_id.get(inst)
+        t_qty = tgt["target_qty"] if tgt is not None else 0
+        if t_qty < cur_qty:
+            delta = cur_qty - t_qty
+            meta = tgt or extra_meta.get(inst) or {}
+            close = float(meta.get("close") or 0.0)
+            notional = round(delta * close, 2)
+            comm, stamp, xfer = _est_cn_fees("SELL", notional)
+            sell_notional += notional
+            total_comm += comm
+            total_stamp += stamp
+            total_xfer += xfer
+            orders.append(dict(
+                instrument_id=inst,
+                name=str(meta.get("name") or ""),
+                industry=str(meta.get("industry") or ""),
+                side="SELL",
+                close=round(close, 4) if close else None,
+                current_qty=cur_qty,
+                target_qty=t_qty,
+                delta_qty=-delta,
+                target_weight=tgt["target_weight"] if tgt is not None else 0.0,
+                target_weight_pct=tgt["target_weight_pct"] if tgt is not None else 0.0,
+                consensus_count=tgt["consensus_count"] if tgt is not None else 0,
+                sources=tgt["sources"] if tgt is not None else [],
+                notional=notional,
+                est_cost=round(comm + stamp + xfer, 2),
+            ))
+
+    # 2. BUY orders next
+    for tgt in targets:
+        inst = tgt["instrument_id"]
+        cur_qty = cur_pos.get(inst, 0)
+        t_qty = tgt["target_qty"]
+        if t_qty > cur_qty:
+            delta = t_qty - cur_qty
+            close = tgt["close"]
+            notional = round(delta * close, 2)
+            comm, stamp, xfer = _est_cn_fees("BUY", notional)
+            buy_notional += notional
+            total_comm += comm
+            total_stamp += stamp
+            total_xfer += xfer
+            orders.append(dict(
+                instrument_id=inst,
+                name=tgt["name"],
+                industry=tgt["industry"],
+                side="BUY",
+                close=close,
+                current_qty=cur_qty,
+                target_qty=t_qty,
+                delta_qty=delta,
+                target_weight=tgt["target_weight"],
+                target_weight_pct=tgt["target_weight_pct"],
+                consensus_count=tgt["consensus_count"],
+                sources=tgt["sources"],
+                notional=notional,
+                est_cost=round(comm + stamp + xfer, 2),
+            ))
+
+    turnover_ratio = ((buy_notional + sell_notional) / (2.0 * equity)) if equity > 0 else 0.0
+    consensus_picks = [t for t in targets if t["consensus_count"] >= 2]
+
+    return dict(
+        as_of=as_of,
+        scheme_label=scheme_label,
+        account_name=account_name,
+        reference_equity=round(equity, 2),
+        cash_buffer_pct=round(buf * 100.0, 2),
+        strategy_weights=[
+            dict(id=sid, name=sname, weight=round(sw, 4), weight_pct=round(sw * 100.0, 2), signal_count=len(sigs))
+            for sid, sname, sw, sigs in norm_items
+        ],
+        target_count=len(targets),
+        consensus_count=len(consensus_picks),
+        buy_orders=sum(1 for o in orders if o["side"] == "BUY"),
+        sell_orders=sum(1 for o in orders if o["side"] == "SELL"),
+        buy_notional=round(buy_notional, 2),
+        sell_notional=round(sell_notional, 2),
+        turnover_pct=round(turnover_ratio * 100.0, 2),
+        est_commission=round(total_comm, 2),
+        est_stamp_duty=round(total_stamp, 2),
+        est_transfer_fee=round(total_xfer, 2),
+        est_total_cost=round(total_comm + total_stamp + total_xfer, 2),
+        targets=targets,
+        consensus_picks=consensus_picks,
+        orders=orders,
+    )
+
+
+def execute_combo_rebalance_on_paper(
+    db,
+    space,
+    user,
+    *,
+    plan: dict,
+    account_id,
+    advance_session: bool = False,
+    price_slippage_pct: float = 1.0,
+) -> dict:
+    """Submit a synthesized multi-strategy rebalance plan to a paper account (sell-first, idempotent)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    from uuid import NAMESPACE_URL, uuid5
+    import paper
+
+    acct = paper.read(db, space, user, account_id)
+    slip = float(price_slippage_pct) / 100.0
+    as_of = str(plan.get("as_of") or "latest")
+    scheme = str(plan.get("scheme_label") or "combo")
+    raw_orders = [o for o in (plan.get("orders") or []) if isinstance(o, dict)]
+    ordered = sorted(
+        raw_orders,
+        key=lambda o: (0 if str(o.get("side") or "").upper() == "SELL" else 1, -float(o.get("notional") or 0.0)),
+    )
+
+    submitted: list[dict] = []
+    skipped: list[dict] = []
+    for o in ordered:
+        inst = str(o.get("instrument_id") or "").strip()
+        side = str(o.get("side") or "").strip().lower()
+        if side not in ("buy", "sell") or not inst:
+            continue
+        raw_qty = abs(int(o.get("delta_qty") or 0))
+        qty = min(100000, (raw_qty // 100) * 100)
+        ref_price = float(o.get("close") or o.get("ref_price") or 0.0)
+        if qty < 100 or ref_price <= 0:
+            skipped.append(dict(instrument_id=inst, side=side.upper(), quantity=raw_qty, code="INVALID_QTY_OR_PRICE"))
+            continue
+        adj_price = ref_price * (1.0 + slip if side == "buy" else max(0.01, 1.0 - slip))
+        limit_price = Decimal(str(adj_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if limit_price <= 0:
+            limit_price = Decimal("0.01")
+        code_short = inst.split(":")[-1]
+        client_key = uuid5(NAMESPACE_URL, f"combo-rb:{account_id}:{as_of}:{scheme}:{side}:{code_short}:{qty}")
+        try:
+            order_req = paper.Order(instrument=inst, side=side, quantity=qty, limit_price=limit_price, tif="DAY")
+            order_id, created = paper.submit_order(db, space, user, account_id, client_key, order_req)
+            submitted.append(dict(
+                instrument_id=inst,
+                name=str(o.get("name") or ""),
+                side=side.upper(),
+                quantity=qty,
+                limit_price=float(limit_price),
+                order_id=order_id,
+                created=created,
+            ))
+        except ValueError as exc:
+            skipped.append(dict(
+                instrument_id=inst,
+                name=str(o.get("name") or ""),
+                side=side.upper(),
+                quantity=qty,
+                code=str(exc),
+            ))
+
+    step_task_id: str | None = None
+    step_error: str | None = None
+    if advance_session and submitted:
+        try:
+            latest_acct = paper.read(db, space, user, account_id)
+            cur_sess = int(latest_acct.get("session") or 0)
+            step_key = str(uuid5(NAMESPACE_URL, f"combo-rb-step:{account_id}:{as_of}:s{cur_sess}"))
+            step_task_id, _ = paper.submit_step(
+                db, space, user, account_id, step_key, paper.Step(expected_session=cur_sess)
+            )
+        except ValueError as exc:
+            step_error = str(exc)
+
+    return dict(
+        account_id=str(account_id),
+        account_name=acct.get("name"),
+        submitted_count=len(submitted),
+        skipped_count=len(skipped),
+        submitted=submitted,
+        skipped=skipped,
+        step_task_id=step_task_id,
+        step_error=step_error,
+    )

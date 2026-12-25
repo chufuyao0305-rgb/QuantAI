@@ -23,6 +23,13 @@ EVAL_FACTORS = {
     "volume_ratio_5": "volume[t] / mean(volume[t-4..t])",
 }
 
+FUNDAMENTAL_FACTORS = {
+    "roe_pit": "PIT 最新已披露 ROE (disclosed_at <= t)",
+    "np_yoy_pit": "PIT 最新已披露净利同比 (disclosed_at <= t)",
+    "debt_inv_pit": "PIT 低杠杆质量 1 - debt_to_assets (disclosed_at <= t)",
+    "ep_ttm_pit": "PIT 盈利收益率 eps_ttm / close[t] (disclosed_at <= t)",
+}
+
 
 class FactorEvalRequest(BaseModel, extra="forbid"):
     horizon: int = Field(default=1, ge=1, le=20)
@@ -316,12 +323,67 @@ def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: in
     )
 
 
+def _attach_pit_fundamental_values(
+    dates: list[str],
+    syms: list[str],
+    by_sym: dict[str, dict[str, dict]],
+    fundamental_rows: list[dict],
+    factor_values: dict[str, list[dict[str, float]]],
+) -> None:
+    """Strictly causal PIT injection of quarterly fundamental & valuation factors (disclosed_at <= t)."""
+    by_inst: dict[str, list[dict]] = defaultdict(list)
+    for r in fundamental_rows or []:
+        inst = str(r.get("instrument_id") or r.get("instrument") or "")
+        disc = str(r.get("disclosed_at") or "")[:10]
+        if inst and len(disc) == 10:
+            by_inst[inst].append(r)
+
+    for inst, rows in by_inst.items():
+        rows.sort(key=lambda x: (str(x.get("disclosed_at") or "")[:10], str(x.get("report_period") or "")[:10]))
+
+    n_dates = len(dates)
+    for sym in syms:
+        frows = by_inst.get(sym)
+        if not frows:
+            continue
+        smap = by_sym[sym]
+        ptr = 0
+        latest: dict | None = None
+        for i in range(n_dates):
+            dt = dates[i]
+            while ptr < len(frows) and str(frows[ptr].get("disclosed_at") or "")[:10] <= dt:
+                cand = frows[ptr]
+                if latest is None or str(cand.get("report_period") or "") >= str(latest.get("report_period") or ""):
+                    latest = cand
+                ptr += 1
+            if latest is None:
+                continue
+            bar = smap.get(dt)
+            if bar is None:
+                continue
+            roe = latest.get("roe")
+            if roe is not None and math.isfinite(float(roe)):
+                factor_values["roe_pit"][i][sym] = float(roe)
+            np_yoy = latest.get("net_profit_yoy")
+            if np_yoy is not None and math.isfinite(float(np_yoy)):
+                factor_values["np_yoy_pit"][i][sym] = float(np_yoy)
+            debt = latest.get("debt_to_assets")
+            if debt is not None and math.isfinite(float(debt)):
+                factor_values["debt_inv_pit"][i][sym] = 1.0 - float(debt)
+            eps = latest.get("eps_ttm")
+            close = float(bar.get("close") or 0.0)
+            if eps is not None and math.isfinite(float(eps)) and close > 0:
+                factor_values["ep_ttm_pit"][i][sym] = float(eps) / close
+
+
 def compute_factor_decay(
     bars: list[dict],
     *,
     horizon: int = 5,
     recent_window: int = 20,
     min_history: int = 30,
+    fundamental_rows: list[dict] | None = None,
+    include_fundamentals: bool = False,
 ) -> dict:
     """Monitor rolling Rank IC decay across built-in factors without look-ahead bias.
 
@@ -331,6 +393,10 @@ def compute_factor_decay(
 
     Classifies each factor as `healthy`, `warning`, `decayed`, or `insufficient_data`.
     """
+    active_factors: dict[str, str] = dict(EVAL_FACTORS)
+    if include_fundamentals:
+        active_factors.update(FUNDAMENTAL_FACTORS)
+
     by_sym: dict[str, dict[str, dict]] = defaultdict(dict)
     all_dates: set[str] = set()
     for b in bars:
@@ -359,15 +425,22 @@ def compute_factor_decay(
             sessions=n_dates,
             horizon=horizon,
             recent_window=recent_window,
-            summary=dict(healthy=0, warning=0, decayed=0, insufficient_data=len(EVAL_FACTORS)),
+            include_fundamentals=bool(include_fundamentals),
+            summary=dict(healthy=0, warning=0, decayed=0, insufficient_data=len(active_factors)),
             factors=[
-                dict(name=fname, formula=formula, status="insufficient_data", observations=0)
-                for fname, formula in EVAL_FACTORS.items()
+                dict(
+                    name=fname,
+                    category="fundamental_pit" if fname in FUNDAMENTAL_FACTORS else "price_volume",
+                    formula=formula,
+                    status="insufficient_data",
+                    observations=0,
+                )
+                for fname, formula in active_factors.items()
             ],
         )
 
     # Reuse exact feature extraction logic from evaluate_bars
-    factor_values: dict[str, list[dict[str, float]]] = {k: [dict() for _ in range(n_dates)] for k in EVAL_FACTORS}
+    factor_values: dict[str, list[dict[str, float]]] = {k: [dict() for _ in range(n_dates)] for k in active_factors}
     fwd_returns: list[dict[str, float]] = [dict() for _ in range(n_dates)]
 
     for sym in syms:
@@ -410,9 +483,13 @@ def compute_factor_decay(
             if i + horizon < n_dates and closes[i + horizon] is not None:
                 fwd_returns[i][sym] = closes[i + horizon] / c - 1.0
 
+    if include_fundamentals and fundamental_rows:
+        _attach_pit_fundamental_values(dates, syms, by_sym, fundamental_rows, factor_values)
+
     counts = dict(healthy=0, warning=0, decayed=0, insufficient_data=0)
     reports = []
-    for fname, formula in EVAL_FACTORS.items():
+    for fname, formula in active_factors.items():
+        cat = "fundamental_pit" if fname in FUNDAMENTAL_FACTORS else "price_volume"
         series: list[tuple[str, float]] = []
         for idx in range(n_dates - horizon):
             f_row = factor_values[fname][idx]
@@ -429,6 +506,7 @@ def compute_factor_decay(
             counts["insufficient_data"] += 1
             reports.append(dict(
                 name=fname,
+                category=cat,
                 formula=formula,
                 status="insufficient_data",
                 observations=obs,
@@ -463,6 +541,7 @@ def compute_factor_decay(
 
         reports.append(dict(
             name=fname,
+            category=cat,
             formula=formula,
             status=status,
             observations=obs,
@@ -487,6 +566,7 @@ def compute_factor_decay(
         sessions=n_dates,
         horizon=horizon,
         recent_window=recent_window,
+        include_fundamentals=bool(include_fundamentals),
         summary=counts,
         factors=reports,
     )
@@ -499,9 +579,11 @@ def evaluate_lake_factor_decay(
     lookback_days: int = 120,
     recent_window: int = 20,
     horizon: int = 5,
+    include_fundamentals: bool = True,
 ) -> dict:
     """Evaluate rolling factor Rank IC decay directly against the local A-share PIT lake."""
     import pit_backtest
+    import pit_fundamentals_lake
     import pit_lake_reference
 
     ref = pit_lake_reference.load_manifest()
@@ -522,12 +604,24 @@ def evaluate_lake_factor_decay(
         universe_size=max(20, min(int(universe_size), 500)),
     )
     bars = ds.get("bars") or []
+    fund_rows: list[dict] = []
+    if include_fundamentals and bars:
+        syms = {str(b.get("instrument_id") or b.get("instrument") or "") for b in bars}
+        syms.discard("")
+        if syms:
+            try:
+                fund_rows = pit_fundamentals_lake.read_range_pit(end_dt.isoformat(), syms)
+            except Exception:
+                fund_rows = []
     report = compute_factor_decay(
         bars,
         horizon=max(1, min(int(horizon), 20)),
         recent_window=max(5, min(int(recent_window), 60)),
         min_history=max(20, int(recent_window) + 5),
+        fundamental_rows=fund_rows,
+        include_fundamentals=bool(include_fundamentals),
     )
     report["source"] = "pit_lake"
     report["universe_requested"] = int(universe_size)
+    report["fundamental_rows_loaded"] = len(fund_rows)
     return report

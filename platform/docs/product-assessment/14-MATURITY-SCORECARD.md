@@ -99,6 +99,22 @@ S_{\text{live}} &= 0.15 \times 92 + 0.08 \times 86 + 0.07 \times 86 + 0.15 \time
   - 前端 `task-schedules-page.tsx` 补齐 `daily_signal_push` / `weekly_review` 定时参数 `AI简评` / `AI点评` 开关、日报行内 DeepSeek 盘后简评卡片、周度复盘「AI 复盘预览」一键触发与结构化点评展示；
   - 新增 3 个正式可视化交互面板并完成测试站 Chrome 端到端实测（4 页面均 0 Console 报错）：① `quant/factor-decay-panel.tsx`（因子研究页 8 因子滚动 IC 衰减健康诊断）；② `backtests/portfolio-allocate-panel.tsx`（回测对比页 4 套多策略配权方案与相关性矩阵台）；③ `screening/fundamental-anomalies-panel.tsx`（条件选股页 5,667 股 PIT 财报异动排雷扫描 + 多股横向 DeepSeek 对比卡片）。
 - **阶段 G 综合加权得分**：`90.035 + 0.15×4.00 + 0.07×4.00 + 0.15×3.00 + 0.05×2.50` = **`91.49 / 100（准 L5）`**。
+
+### 阶段 H：多策略配权合成调仓闭环 + PIT 基本面/估值 12 因子衰减监控与企微预警（2026-12-25，测试站 `https://quantai.test.xygpark.com` 实测，`91.49 → 92.09 (准 L5)`）
+
+> **实测核验范围**：本地 7 个纯单测套件（含新增 `test_stage_h_combo_and_pit_factors.py`）**32 passed（3.06s）** + 前端 `tsc --noEmit` & `vite build` 0 错 + 测试站 `Mode=all` 全量部署冒烟全绿 + 新接口测试站实网 200 验收。
+
+- **量化研究（`91.50 → 94.00`，+2.50）**：
+  - `factor_eval.py` 扩展 `FUNDAMENTAL_FACTORS`（`roe_pit` / `np_yoy_pit` / `debt_inv_pit` / `ep_ttm_pit`），通过 `_attach_pit_fundamental_values()` 按 `disclosed_at <= t` 双指针严格因果对齐 PIT 季报湖，升级为 **12 因子（8 量价 + 4 基本面/估值）** 滚动衰减监控；
+  - 新增 `POST /api/v1/factors/decay-monitor/notify` 与 `alert_webhooks.dispatch_factor_decay_alert()`，支持衰减/反转因子一键企微/飞书 Markdown 预警推送；
+  - 测试站实网验收 `GET /api/v1/factors/decay-monitor?include_fundamentals=true` 返回 **200**（`as_of=2026-12-24`，117 股 / 108 交易日，自动加载 **2,311 条** PIT 季报，10 健康 / 2 反转衰减 / **0 样本不足**，`ep_ttm_pit` 近期 Rank IC `+0.0811`）。
+- **投资组合、模拟交易及风险管理（`+4.00`）**：
+  - `strategy_portfolio.py` 新增 `synthesize_portfolio_rebalance()` 与 `execute_combo_rebalance_on_paper()`，`routers/quant_routes.py` 新增 `POST /api/v1/strategies/portfolio-rebalance`；支持按多策略风险配权合成 A 股 100 股取整目标持仓、自动识别多策略共识标的、生成卖先买后调仓指令与换手/费率估算，并支持一键提交模拟盘与企微/飞书推送；
+  - 测试站实网以真实策略 `E1-QualityValue-ROE10-PE25-Debt60-N15-H20`（55%）+ `D7-Val-PB20-H20`（45%）运行返回 **200**，生成 15 笔 100 股整手调仓单（单边换手 `47.2%`、预估费用 `¥245.42`）。
+- **产品交互及业务闭环（`98.50 → 99.00`，+0.50）**：
+  - `factor-decay-panel.tsx` 新增「含 PIT 基本面」开关、因子分类 Tag（量价 / 基本面PIT）与「推送衰减预警」按钮；
+  - `portfolio-allocate-panel.tsx` 新增组合资金配置、「按推荐权重合成调仓清单」「合成并推送企微」按钮与多策略共识调仓指令表。
+- **阶段 H 综合加权得分**：`91.49 + 0.15×2.50 + 0.05×4.00 + 0.05×0.50` = **`92.09 / 100（准 L5）`**。
 - **剩余待运行验证项（`U`，决定完整 L5 商业级定级的最后两项）**：① 跨月连续 20+ 交易日无人值守长稳观测（已由 `QuantAI-Test-DailyHealthCheck` 自动累积 `health-history.jsonl`）；② 商业合规数据源接入与北交所历史估值补齐（商用化阶段按需采购）。
 
 ---

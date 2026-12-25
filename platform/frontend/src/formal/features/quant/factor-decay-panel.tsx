@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { Alert, Button, Select, Space, Table, Tag } from 'antd'
-import { RadarChartOutlined } from '@ant-design/icons'
+import { Alert, Button, Select, Space, Switch, Table, Tag } from 'antd'
+import { BellOutlined, RadarChartOutlined } from '@ant-design/icons'
 import { useFormal } from '../../context'
 import { Panel } from '../../kit'
 
 type FactorDecayRow = {
   name: string
+  category?: 'price_volume' | 'fundamental_pit' | string
   formula: string
   status: 'healthy' | 'warning' | 'decayed' | 'insufficient_data' | string
   observations: number
@@ -29,8 +30,16 @@ type FactorDecayReport = {
   sessions: number
   horizon: number
   recent_window: number
+  include_fundamentals?: boolean
+  fundamental_rows_loaded?: number
   summary: { healthy: number; warning: number; decayed: number; insufficient_data: number }
   factors: FactorDecayRow[]
+}
+
+type NotifyResponse = {
+  report: FactorDecayReport
+  deliveries: { webhook_id: string; name: string; channel: string; ok: boolean; detail: string }[]
+  pushed: boolean
 }
 
 const STATUS_META: Record<string, { color: string; label: string }> = {
@@ -46,19 +55,24 @@ export function FactorDecayPanel() {
   const [lookbackDays, setLookbackDays] = useState(90)
   const [recentWindow, setRecentWindow] = useState(15)
   const [horizon, setHorizon] = useState(5)
+  const [includeFundamentals, setIncludeFundamentals] = useState(true)
   const [loading, setLoading] = useState(false)
+  const [notifying, setNotifying] = useState(false)
   const [error, setError] = useState('')
+  const [notifyMsg, setNotifyMsg] = useState('')
   const [report, setReport] = useState<FactorDecayReport | null>(null)
 
   async function runMonitor() {
     setLoading(true)
     setError('')
+    setNotifyMsg('')
     try {
       const qs = new URLSearchParams({
         universe_size: String(universeSize),
         lookback_days: String(lookbackDays),
         recent_window: String(recentWindow),
         horizon: String(horizon),
+        include_fundamentals: String(includeFundamentals),
       })
       const res = await api<FactorDecayReport>(`factors/decay-monitor?${qs.toString()}`)
       setReport(res)
@@ -70,15 +84,52 @@ export function FactorDecayPanel() {
     }
   }
 
+  async function pushDecayAlert() {
+    setNotifying(true)
+    setError('')
+    setNotifyMsg('')
+    try {
+      const res = await api<NotifyResponse>(
+        'factors/decay-monitor/notify',
+        {
+          universe_size: universeSize,
+          lookback_days: lookbackDays,
+          recent_window: recentWindow,
+          horizon,
+          include_fundamentals: includeFundamentals,
+          force: true,
+        },
+        undefined,
+        'POST',
+      )
+      setReport(res.report)
+      if (!res.deliveries.length) {
+        setNotifyMsg('已完成诊断：当前工作区未启用企微/飞书 Webhook，未产生外发记录。')
+      } else {
+        const okCnt = res.deliveries.filter((d) => d.ok).length
+        setNotifyMsg(`已向 ${res.deliveries.length} 个通道推送因子衰减预警（成功 ${okCnt}）。`)
+      }
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setError(typeof reason === 'string' ? reason : '推送因子衰减预警失败')
+    } finally {
+      setNotifying(false)
+    }
+  }
+
   return (
     <Panel
-      title="PIT 数据湖 · 8 因子滚动 Rank IC 衰减健康监控"
+      title="PIT 数据湖 · 量价 + 基本面 12 因子滚动 Rank IC 衰减监控与预警"
       testId="factor-decay-monitor-panel"
       extra={
         <Space size={8} wrap>
+          <Space size={4}>
+            <span className="qa-small">含PIT基本面</span>
+            <Switch size="small" checked={includeFundamentals} onChange={setIncludeFundamentals} />
+          </Space>
           <Select
             size="small"
-            style={{ width: 108 }}
+            style={{ width: 102 }}
             value={universeSize}
             onChange={setUniverseSize}
             options={[
@@ -90,7 +141,7 @@ export function FactorDecayPanel() {
           />
           <Select
             size="small"
-            style={{ width: 112 }}
+            style={{ width: 106 }}
             value={lookbackDays}
             onChange={setLookbackDays}
             options={[
@@ -102,7 +153,7 @@ export function FactorDecayPanel() {
           />
           <Select
             size="small"
-            style={{ width: 112 }}
+            style={{ width: 106 }}
             value={recentWindow}
             onChange={setRecentWindow}
             options={[
@@ -114,7 +165,7 @@ export function FactorDecayPanel() {
           />
           <Select
             size="small"
-            style={{ width: 106 }}
+            style={{ width: 100 }}
             value={horizon}
             onChange={setHorizon}
             options={[
@@ -132,13 +183,22 @@ export function FactorDecayPanel() {
           >
             立即诊断
           </Button>
+          <Button
+            size="small"
+            icon={<BellOutlined />}
+            loading={notifying}
+            onClick={() => void pushDecayAlert()}
+          >
+            推送衰减预警
+          </Button>
         </Space>
       }
     >
       {error && <Alert type="error" showIcon message={error} style={{ marginBottom: 12 }} />}
+      {notifyMsg && <Alert type="info" showIcon message={notifyMsg} style={{ marginBottom: 12 }} />}
       {!report && !error && (
         <div className="qa-dim qa-small" style={{ padding: '6px 0' }}>
-          直连本地 5 年 A 股 PIT 数据湖（自动对齐最新可用交易日，零前瞻），对比历史基线窗口与近期窗口的横截面 Rank IC / ICIR 与方向反转状态。点击右上角「立即诊断」运行实测。
+          直连本地 5 年 A 股 PIT 行情湖 + 20 季度 PIT 财报湖（严格按披露日 <code>disclosed_at &lt;= t</code> 对齐，零前瞻），同步诊断 8 个量价因子与 4 个基本面/估值因子（ROE / 净利同比 / 低杠杆 / EP_TTM）的滚动 Rank IC 衰减，并支持一键推送企微/飞书预警。
         </div>
       )}
       {report && (
@@ -146,6 +206,9 @@ export function FactorDecayPanel() {
           <Space size={8} wrap style={{ marginBottom: 12 }}>
             <Tag color="blue">基准日 {report.as_of ?? '—'}</Tag>
             <Tag>股票 {report.securities} 只 / {report.sessions} 交易日</Tag>
+            {report.include_fundamentals && (
+              <Tag color="purple">PIT 季报 {report.fundamental_rows_loaded ?? 0} 条</Tag>
+            )}
             <Tag color="green">健康 {report.summary.healthy}</Tag>
             <Tag color="gold">预警 {report.summary.warning}</Tag>
             <Tag color="red">衰减/反转 {report.summary.decayed}</Tag>
@@ -157,11 +220,18 @@ export function FactorDecayPanel() {
             pagination={false}
             dataSource={report.factors}
             columns={[
-              { title: '因子名', dataIndex: 'name', width: 130, render: (v: string) => <strong>{v}</strong> },
+              { title: '因子名', dataIndex: 'name', width: 125, render: (v: string) => <strong>{v}</strong> },
+              {
+                title: '分类',
+                dataIndex: 'category',
+                width: 95,
+                render: (c?: string) =>
+                  c === 'fundamental_pit' ? <Tag color="purple">基本面PIT</Tag> : <Tag color="cyan">量价</Tag>,
+              },
               {
                 title: '健康状态',
                 dataIndex: 'status',
-                width: 110,
+                width: 125,
                 render: (s: string, r) => {
                   const meta = STATUS_META[s] ?? { color: 'default', label: s }
                   return (
@@ -175,26 +245,26 @@ export function FactorDecayPanel() {
               {
                 title: '历史基线 Rank IC',
                 dataIndex: 'baseline_rank_ic',
-                width: 135,
+                width: 130,
                 render: (v: number | null | undefined) => (v != null ? v.toFixed(4) : '—'),
               },
               {
                 title: '近期 Rank IC',
                 dataIndex: 'recent_rank_ic',
-                width: 125,
+                width: 115,
                 render: (v: number | null | undefined) =>
                   v != null ? <strong style={{ color: v >= 0 ? '#1677ff' : '#cf1322' }}>{v.toFixed(4)}</strong> : '—',
               },
               {
                 title: '近期 ICIR',
                 dataIndex: 'recent_icir',
-                width: 100,
+                width: 95,
                 render: (v: number | null | undefined) => (v != null ? v.toFixed(3) : '—'),
               },
               {
                 title: '近期同向胜率',
                 dataIndex: 'recent_win_rate',
-                width: 115,
+                width: 110,
                 render: (v: number | null | undefined) => (v != null ? `${(v * 100).toFixed(1)}%` : '—'),
               },
               {

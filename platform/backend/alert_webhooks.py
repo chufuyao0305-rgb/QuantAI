@@ -880,3 +880,167 @@ def dispatch_weekly_review(db, space, report: dict, *, opener=None) -> list[dict
         outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
     return outcomes
 
+
+def format_factor_decay_payload(channel: str, report: dict) -> dict:
+    """Format rolling factor Rank IC decay alert for WeCom / Feishu / Generic webhooks."""
+    as_of = str(report.get("as_of") or "—")
+    summary = report.get("summary") or {}
+    decayed = int(summary.get("decayed") or 0)
+    warning = int(summary.get("warning") or 0)
+    healthy = int(summary.get("healthy") or 0)
+    factors = [
+        f for f in (report.get("factors") or [])
+        if f.get("status") in ("decayed", "warning")
+    ]
+    cat_label = lambda c: "基本面PIT" if c == "fundamental_pit" else "量价"
+
+    if channel == "wecom":
+        parts = [
+            f"### QuantAI 因子衰减监控预警（{as_of}）",
+            f"> 池规模 **{report.get('securities', 0)} 股 / {report.get('sessions', 0)} 日** · 持有 {report.get('horizon', 5)} 日 · 近期窗口 {report.get('recent_window', 20)} 日",
+            f"> 统计：<font color=\"warning\">反转/失效 {decayed}</font> · 预警 {warning} · <font color=\"info\">健康 {healthy}</font>",
+        ]
+        if factors:
+            lines = ["**需关注因子明细**："]
+            for f in factors[:8]:
+                tag = "反转/失效" if f.get("status") == "decayed" else "预警衰减"
+                flip = " [方向反转]" if f.get("sign_flipped") else ""
+                b_ic = f.get("baseline_rank_ic")
+                r_ic = f.get("recent_rank_ic")
+                b_s = f"{float(b_ic):+.4f}" if b_ic is not None else "—"
+                r_s = f"{float(r_ic):+.4f}" if r_ic is not None else "—"
+                lines.append(
+                    f"> · **{f.get('name')}**（{cat_label(f.get('category'))}）<font color=\"warning\">{tag}{flip}</font>：基线IC `{b_s}` → 近期 `{r_s}`"
+                )
+            parts.append("\n".join(lines))
+        else:
+            parts.append("> 当前所有监控因子均处于健康状态，无衰减或方向反转。")
+        parts.append("<font color=\"comment\">注：严格基于 PIT 数据湖零前瞻计算，仅作因子权重调整与量化研究参考。</font>")
+        content = "\n\n".join(parts)
+        if len(content.encode("utf-8")) > 3950:
+            content = content[:1200] + "\n\n..."
+        return {"msgtype": "markdown", "markdown": {"content": content}}
+
+    lines = [
+        f"[QuantAI 因子衰减预警] {as_of} · 反转/失效 {decayed} · 预警 {warning} · 健康 {healthy}",
+    ]
+    for f in factors[:8]:
+        b_ic = f.get("baseline_rank_ic")
+        r_ic = f.get("recent_rank_ic")
+        lines.append(
+            f"- {f.get('name')} ({cat_label(f.get('category'))}) [{f.get('status')}]: 基线IC {b_ic} -> 近期IC {r_ic}"
+        )
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.factor.decay_alert", "report": report}
+
+
+def dispatch_factor_decay_alert(db, space, report: dict, *, force: bool = False, opener=None) -> list[dict]:
+    """Push factor decay alert to enabled workspace webhooks when decayed/warning > 0 (or force=True)."""
+    summary = report.get("summary") or {}
+    if not force and int(summary.get("decayed") or 0) == 0 and int(summary.get("warning") or 0) == 0:
+        return []
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url,
+                format_factor_decay_payload(row.channel, report),
+                row.secret,
+                opener=opener,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Factor decay webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("UPDATE alert_webhooks SET last_status=:st, last_error=:err, last_sent_at=now() WHERE id=:id"),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+
+
+def format_combo_rebalance_payload(channel: str, plan: dict) -> dict:
+    """Format synthesized multi-strategy portfolio rebalance checklist for WeCom / Feishu / Generic webhooks."""
+    as_of = str(plan.get("as_of") or "—")
+    scheme = str(plan.get("scheme_label") or "多策略配权")
+    eq_wan = float(plan.get("reference_equity") or 0.0) / 10000.0
+    sw_list = plan.get("strategy_weights") or []
+    sw_txt = " / ".join(f"{s.get('name')} {float(s.get('weight_pct') or 0):.1f}%" for s in sw_list[:5])
+    orders = plan.get("orders") or []
+    consensus = plan.get("consensus_picks") or []
+
+    if channel == "wecom":
+        parts = [
+            f"### QuantAI 多策略组合调仓清单（{as_of}）",
+            f"> 方案：**{scheme}** · 参考资金 **¥{eq_wan:.1f}万** · 目标持股 {plan.get('target_count', 0)} 只（多策略共识 {plan.get('consensus_count', 0)} 只）",
+            f"> 策略权重：{sw_txt or '—'}",
+            f"> 调仓统计：卖 **{plan.get('sell_orders', 0)}** 笔 / 买 **{plan.get('buy_orders', 0)}** 笔 · 换手 **{float(plan.get('turnover_pct') or 0):.1f}%** · 预估费用 ¥{float(plan.get('est_total_cost') or 0):.0f}",
+        ]
+        if consensus:
+            c_txt = "、".join(
+                f"{_short_code(c['instrument_id'])}{c.get('name', '')}({float(c.get('target_weight_pct') or 0):.1f}%/{c.get('consensus_count', 2)}策略)"
+                for c in consensus[:5]
+            )
+            parts.append(f"**多策略共识重点**：\n> {c_txt}")
+        if orders:
+            ol = ["**调仓指令（卖先买后，前 10 笔）**："]
+            for o in orders[:10]:
+                side_s = "<font color=\"warning\">卖出</font>" if o.get("side") == "SELL" else "<font color=\"info\">买入</font>"
+                ol.append(
+                    f"> · {side_s} **{_short_code(o.get('instrument_id'))}** {o.get('name', '')} "
+                    f"{abs(int(o.get('delta_qty') or 0))}股 @¥{float(o.get('close') or 0):.2f}（目标 {float(o.get('target_weight_pct') or 0):.1f}%）"
+                )
+            parts.append("\n".join(ol))
+        parts.append("<font color=\"comment\">注：由 QuantAI 多策略风险配权合成，仅作量化研究与模拟执行参考，不构成投资建议。</font>")
+        content = "\n\n".join(parts)
+        if len(content.encode("utf-8")) > 3950:
+            content = content[:1200] + "\n\n..."
+        return {"msgtype": "markdown", "markdown": {"content": content}}
+
+    lines = [
+        f"[QuantAI 多策略组合调仓] {as_of} · {scheme} · 卖{plan.get('sell_orders', 0)}/买{plan.get('buy_orders', 0)} · 换手{float(plan.get('turnover_pct') or 0):.1f}%",
+        f"权重: {sw_txt}",
+    ]
+    for o in orders[:8]:
+        lines.append(
+            f"- {o.get('side')} {_short_code(o.get('instrument_id'))} {o.get('name', '')} {abs(int(o.get('delta_qty') or 0))}股 (目标{float(o.get('target_weight_pct') or 0):.1f}%)"
+        )
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.portfolio.rebalance", "plan": plan}
+
+
+def dispatch_combo_rebalance(db, space, plan: dict, *, opener=None) -> list[dict]:
+    """Push synthesized multi-strategy portfolio rebalance checklist to enabled workspace webhooks."""
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url,
+                format_combo_rebalance_payload(row.channel, plan),
+                row.secret,
+                opener=opener,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("Combo rebalance webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("UPDATE alert_webhooks SET last_status=:st, last_error=:err, last_sent_at=now() WHERE id=:id"),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+

@@ -498,6 +498,7 @@ def factor_decay_monitor(
     lookback_days: int = Query(120, ge=40, le=500),
     recent_window: int = Query(20, ge=5, le=60),
     horizon: int = Query(5, ge=1, le=20),
+    include_fundamentals: bool = Query(True),
 ):
     import factor_eval
     def lookup(db, space, user):
@@ -508,11 +509,36 @@ def factor_decay_monitor(
                 lookback_days=lookback_days,
                 recent_window=recent_window,
                 horizon=horizon,
+                include_fundamentals=include_fundamentals,
             )
         except ValueError as err:
             return reply(req, status=409, code=str(err))
         return reply(req, report, 200)
     return authenticated(req, 'factor_decay_monitor', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/factors/decay-monitor/notify')
+def notify_factor_decay(req: Request, body: dict | None = None):
+    import alert_webhooks
+    import factor_eval
+    payload = body if isinstance(body, dict) else {}
+    def run(db, space, user):
+        try:
+            report = factor_eval.evaluate_lake_factor_decay(
+                as_of=payload.get('as_of'),
+                universe_size=int(payload.get('universe_size', 120)),
+                lookback_days=int(payload.get('lookback_days', 120)),
+                recent_window=int(payload.get('recent_window', 20)),
+                horizon=int(payload.get('horizon', 5)),
+                include_fundamentals=bool(payload.get('include_fundamentals', True)),
+            )
+        except ValueError as err:
+            return reply(req, status=409, code=str(err))
+        force = bool(payload.get('force', False))
+        deliveries = alert_webhooks.dispatch_factor_decay_alert(db, space, report, force=force)
+        audit(db, req, 'factor_decay_notify', user, space)
+        return reply(req, dict(report=report, deliveries=deliveries, pushed=bool(deliveries)), 200)
+    return authenticated(req, 'factor_decay_notify', task_handler=run, permission='strategies.read')
 
 
 @router.post('/api/v1/strategies/portfolio-allocate')
@@ -545,6 +571,99 @@ def allocate_strategies_portfolio(req: Request, body: dict | None = None):
         audit(db, req, 'strategy_portfolio_allocate', user, space)
         return reply(req, out, 200)
     return authenticated(req, 'strategy_portfolio_allocate', task_handler=run, permission='strategies.read')
+
+
+@router.post('/api/v1/strategies/portfolio-rebalance')
+def synthesize_strategies_rebalance(req: Request, body: dict | None = None):
+    import alert_webhooks
+    import daily_signals
+    import paper
+    import strategy_portfolio
+    payload = body if isinstance(body, dict) else {}
+    def run(db, space, user):
+        as_of = payload.get('as_of')
+        top_n = max(1, min(int(payload.get('top_n', 10)), 30))
+        universe_size = max(30, min(int(payload.get('universe_size', 200)), 1000))
+        strategy_signals = list(payload.get('strategy_signals') or [])
+        strategy_weights = payload.get('strategy_weights') or []
+        resolved_as_of = str(as_of) if as_of else ''
+
+        if not strategy_signals and strategy_weights:
+            for item in strategy_weights:
+                raw_sid = item.get('strategy_id') or item.get('id')
+                w = float(item.get('weight') or 0.0)
+                if not raw_sid or w <= 0:
+                    continue
+                try:
+                    sid = UUID(str(raw_sid))
+                    strat = strategies.get(db, space, sid)
+                except Exception:
+                    strat = None
+                if not strat:
+                    return reply(req, status=404, code='STRATEGY_MISSING')
+                ev = daily_signals.evaluate_strategy_on_lake(
+                    strat, as_of=as_of, top_n=top_n, universe_size=universe_size,
+                )
+                if ev.get('as_of'):
+                    resolved_as_of = str(ev['as_of'])
+                strategy_signals.append(dict(
+                    id=str(sid),
+                    name=str(strat.get('name') or str(sid)[:8]),
+                    weight=w,
+                    signals=ev.get('signals') or [],
+                ))
+
+        cur_positions: dict[str, int] = {}
+        ref_equity = float(payload.get('reference_equity', 1_000_000.0))
+        acct_name: str | None = None
+        acct_uuid: UUID | None = None
+        raw_acct = payload.get('account_id')
+        if raw_acct:
+            try:
+                acct_uuid = UUID(str(raw_acct))
+                acct = paper.read(db, space, user, acct_uuid)
+                acct_name = str(acct.get('name') or '')
+                if acct.get('equity') and float(acct['equity']) > 0 and 'reference_equity' not in payload:
+                    ref_equity = float(acct['equity'])
+                for pos in acct.get('positions') or []:
+                    inst = str(pos.get('instrument') or pos.get('instrument_id') or '')
+                    qty = int(pos.get('quantity') or 0)
+                    if inst and qty > 0:
+                        cur_positions[inst] = qty
+            except Exception:
+                return reply(req, status=404, code='PAPER_ACCOUNT_NOT_FOUND')
+
+        try:
+            plan = strategy_portfolio.synthesize_portfolio_rebalance(
+                strategy_signals,
+                as_of=resolved_as_of or str(payload.get('as_of') or 'latest'),
+                reference_equity=ref_equity,
+                current_positions=cur_positions,
+                cash_buffer_ratio=float(payload.get('cash_buffer_ratio', 0.05)),
+                max_positions=int(payload.get('max_positions', 20)),
+                scheme_label=str(payload.get('scheme_label') or payload.get('scheme') or '多策略风险配权'),
+                account_name=acct_name,
+            )
+        except ValueError as err:
+            return reply(req, status=400, code=str(err))
+
+        paper_exec = None
+        if bool(payload.get('execute_on_paper', False)) and acct_uuid is not None:
+            paper_exec = strategy_portfolio.execute_combo_rebalance_on_paper(
+                db, space, user,
+                plan=plan,
+                account_id=acct_uuid,
+                advance_session=bool(payload.get('advance_session', False)),
+                price_slippage_pct=float(payload.get('price_slippage_pct', 1.0)),
+            )
+
+        deliveries: list[dict] = []
+        if bool(payload.get('push_webhook', False)):
+            deliveries = alert_webhooks.dispatch_combo_rebalance(db, space, plan)
+
+        audit(db, req, 'strategy_portfolio_rebalance', user, space)
+        return reply(req, dict(plan=plan, paper_execution=paper_exec, deliveries=deliveries), 200)
+    return authenticated(req, 'strategy_portfolio_rebalance', task_handler=run, permission='strategies.read')
 
 
 @router.get('/api/v1/fundamentals/anomalies')
