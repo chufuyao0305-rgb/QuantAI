@@ -249,3 +249,78 @@ def test_wecom_rebalance_checklist_shows_all_orders_within_byte_limit():
         assert f"600{i:03d} 样本股{i}" in md
     assert "另有" not in md
     assert len(md.encode("utf-8")) <= 4096
+
+
+def test_execute_rebalance_on_paper_sell_first_and_best_effort(monkeypatch):
+    from types import SimpleNamespace
+    from uuid import uuid4
+    import pytest
+    import paper
+
+    digest_id = uuid4()
+    account_id = uuid4()
+    fake_row = SimpleNamespace(
+        id=digest_id,
+        workspace_id=uuid4(),
+        owner_id=uuid4(),
+        strategy_id=uuid4(),
+        strategy_name="E1-QualityValue",
+        strategy_kind="dsl_rules",
+        as_of="2026-12-25",
+        universe_size=300,
+        top_n=10,
+        signals=[],
+        added=[],
+        dropped=[],
+        rebalance_plan=dict(
+            orders=[
+                dict(instrument_id="CN:SH:600519", name="贵州茅台", side="BUY", delta_qty=100, price=1500.0, notional=150000.0),
+                dict(instrument_id="CN:SZ:000001", name="平安银行", side="SELL", delta_qty=-200, price=12.0, notional=2400.0),
+                dict(instrument_id="CN:SZ:300999", name="金龙鱼", side="BUY", delta_qty=300, price=30.0, notional=9000.0),
+            ]
+        ),
+        deployments_triggered=[],
+        webhook_results=[],
+        status="ok",
+        created_at=None,
+    )
+
+    class FakeDB:
+        def execute(self, *_args, **_kwargs):
+            return SimpleNamespace(first=lambda: fake_row)
+
+    monkeypatch.setattr(paper, "read", lambda *_a, **_kw: dict(id=str(account_id), name="测试模拟盘", session=3))
+    submitted_calls = []
+
+    def fake_submit_order(_db, _space, _user, _acct, key, body):
+        submitted_calls.append((body.side, body.instrument, body.quantity, float(body.limit_price), key))
+        if body.instrument == "CN:SZ:300999":
+            raise ValueError("PAPER_UNSUPPORTED_INSTRUMENT")
+        return f"ord-{len(submitted_calls)}", True
+
+    step_calls = []
+
+    def fake_submit_step(_db, _space, _user, _acct, key, body):
+        step_calls.append((key, body.expected_session))
+        return "step-task-1", True
+
+    monkeypatch.setattr(paper, "submit_order", fake_submit_order)
+    monkeypatch.setattr(paper, "submit_step", fake_submit_step)
+
+    res = daily_signals.execute_rebalance_on_paper(
+        FakeDB(), uuid4(), uuid4(),
+        digest_id=digest_id,
+        account_id=account_id,
+        advance_session=True,
+        price_slippage_pct=1.0,
+    )
+    # SELL must be submitted before BUY
+    assert submitted_calls[0][0] == "sell" and submitted_calls[0][1] == "CN:SZ:000001"
+    assert submitted_calls[0][3] == pytest.approx(11.88)  # 12.0 * (1 - 1%)
+    assert submitted_calls[1][0] == "buy" and submitted_calls[1][1] == "CN:SH:600519"
+    assert submitted_calls[1][3] == pytest.approx(1515.0)  # 1500.0 * (1 + 1%)
+    assert res["submitted_count"] == 2
+    assert res["skipped_count"] == 1
+    assert res["skipped"][0]["code"] == "PAPER_UNSUPPORTED_INSTRUMENT"
+    assert res["step_task_id"] == "step-task-1"
+    assert len(step_calls) == 1 and step_calls[0][1] == 3

@@ -662,3 +662,134 @@ def list_digests(db, space, limit: int = 20) -> list[dict]:
         dict(s=space, lim=max(1, min(int(limit), 100))),
     ).all()
     return [_serialize_digest(r) for r in rows]
+
+
+class ExecuteRebalancePaperRequest(BaseModel, extra="forbid"):
+    account_id: UUID
+    advance_session: bool = False
+    price_slippage_pct: float = Field(default=1.0, ge=0.0, le=10.0)
+
+
+_PAPER_SKIP_REASONS = {
+    "PAPER_UNSUPPORTED_INSTRUMENT": "该股票不在模拟盘历史快照股票池内",
+    "PAPER_INSUFFICIENT_CASH": "模拟盘可用现金不足",
+    "PAPER_INSUFFICIENT_SELLABLE": "模拟盘可卖持仓不足（含T+1限制）",
+    "PAPER_END_OF_DATA": "模拟盘已推进至快照最后一个交易日",
+    "PAPER_STEP_PENDING": "模拟盘存在待执行的推进任务",
+    "PAPER_ORDER_LIMIT": "模拟盘活跃挂单数量达到上限",
+    "IDEMPOTENCY_CONFLICT": "幂等键冲突（同笔订单参数不一致）",
+}
+
+
+def execute_rebalance_on_paper(
+    db,
+    space,
+    user,
+    *,
+    digest_id: UUID,
+    account_id: UUID,
+    advance_session: bool = False,
+    price_slippage_pct: float = 1.0,
+) -> dict:
+    """Submit a saved rebalance plan's orders to a paper account (sell-first, idempotent, best-effort)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    import paper
+
+    row = db.execute(
+        text("SELECT * FROM daily_signal_digests WHERE id=:id AND workspace_id=:s"),
+        dict(id=digest_id, s=space),
+    ).first()
+    if not row:
+        raise ValueError("DIGEST_NOT_FOUND")
+    digest = _serialize_digest(row)
+    plan = digest.get("rebalance_plan") or {}
+    raw_orders = [o for o in (plan.get("orders") or []) if isinstance(o, dict)]
+
+    acct = paper.read(db, space, user, account_id)
+    slip = float(price_slippage_pct) / 100.0
+
+    # Submit SELL orders first so freed capacity / sell reserves are registered before BUY orders
+    ordered = sorted(
+        raw_orders,
+        key=lambda o: (0 if str(o.get("side") or "").upper() == "SELL" else 1, -float(o.get("notional") or 0.0)),
+    )
+
+    submitted: list[dict] = []
+    skipped: list[dict] = []
+    for o in ordered:
+        inst = str(o.get("instrument_id") or "").strip()
+        side = str(o.get("side") or "").strip().lower()
+        if side not in ("buy", "sell") or not inst:
+            continue
+        raw_qty = abs(int(o.get("delta_qty") or 0))
+        qty = min(100000, (raw_qty // 100) * 100)
+        ref_price = float(o.get("ref_price") or o.get("price") or o.get("close") or 0.0)
+        if qty < 100 or ref_price <= 0:
+            skipped.append(dict(instrument_id=inst, side=side.upper(), quantity=raw_qty, code="INVALID_QTY_OR_PRICE", reason="股数不足100股或缺少参考价"))
+            continue
+
+        adj_price = ref_price * (1.0 + slip if side == "buy" else max(0.01, 1.0 - slip))
+        limit_price = Decimal(str(adj_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if limit_price <= 0:
+            limit_price = Decimal("0.01")
+
+        code_short = inst.split(":")[-1]
+        from uuid import NAMESPACE_URL, uuid5
+        client_key = uuid5(NAMESPACE_URL, f"rb:{digest_id}:{side}:{code_short}:{qty}")
+        try:
+            order_req = paper.Order(
+                instrument=inst,
+                side=side,
+                quantity=qty,
+                limit_price=limit_price,
+                tif="DAY",
+            )
+            order_id, created = paper.submit_order(db, space, user, account_id, client_key, order_req)
+            submitted.append(dict(
+                instrument_id=inst,
+                name=str(o.get("name") or ""),
+                side=side.upper(),
+                quantity=qty,
+                limit_price=float(limit_price),
+                order_id=order_id,
+                created=created,
+            ))
+        except ValueError as exc:
+            err_code = str(exc)
+            skipped.append(dict(
+                instrument_id=inst,
+                name=str(o.get("name") or ""),
+                side=side.upper(),
+                quantity=qty,
+                code=err_code,
+                reason=_PAPER_SKIP_REASONS.get(err_code, err_code),
+            ))
+
+    step_task_id: str | None = None
+    step_error: str | None = None
+    if advance_session and submitted:
+        try:
+            latest_acct = paper.read(db, space, user, account_id)
+            cur_sess = int(latest_acct.get("session") or 0)
+            from uuid import NAMESPACE_URL, uuid5
+            step_key = str(uuid5(NAMESPACE_URL, f"rb-step:{digest_id}:s{cur_sess}"))
+            step_task_id, _ = paper.submit_step(
+                db, space, user, account_id, step_key, paper.Step(expected_session=cur_sess)
+            )
+        except ValueError as exc:
+            step_error = str(exc)
+
+    return dict(
+        digest_id=str(digest_id),
+        as_of=digest.get("as_of"),
+        strategy_name=digest.get("strategy_name"),
+        account_id=str(account_id),
+        account_name=str(acct.get("name") or ""),
+        total_orders=len(ordered),
+        submitted_count=len(submitted),
+        skipped_count=len(skipped),
+        submitted=submitted,
+        skipped=skipped,
+        step_task_id=step_task_id,
+        step_error=step_error,
+    )

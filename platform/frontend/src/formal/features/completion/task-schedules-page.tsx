@@ -189,10 +189,53 @@ export function TaskSchedulesPage() {
   const [runningWeekly, setRunningWeekly] = useState(false)
   const [priceModalRow, setPriceModalRow] = useState<Schedule | null>(null)
   const [priceRules, setPriceRules] = useState<PriceRuleRow[]>([])
+  const [execDigest, setExecDigest] = useState<SignalDigest | null>(null)
+  const [execAccountId, setExecAccountId] = useState<string>('')
+  const [execAdvance, setExecAdvance] = useState(true)
+  const [executingPaper, setExecutingPaper] = useState(false)
   const [signalNotice, setSignalNotice] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
   const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
+
+  function openExecPaperModal(digest: SignalDigest) {
+    setExecDigest(digest)
+    const firstId = accounts.data?.items?.[0]?.id ?? ''
+    setExecAccountId((prev) => prev || firstId)
+  }
+
+  async function submitExecPaper() {
+    if (!execDigest || !execAccountId) return
+    setExecutingPaper(true)
+    setSignalNotice(undefined)
+    try {
+      const res = await api<{
+        account_name: string
+        submitted_count: number
+        skipped_count: number
+        step_task_id?: string | null
+        skipped?: { instrument_id: string; reason: string }[]
+      }>(`signals/daily/${execDigest.id}/execute-paper`, {
+        method: 'POST',
+        body: JSON.stringify({ account_id: execAccountId, advance_session: execAdvance, price_slippage_pct: 1.0 }),
+      })
+      const skipNote = res.skipped?.length
+        ? `；跳过示例：${res.skipped.slice(0, 2).map((s) => `${s.instrument_id.replace(/^CN:(SH|SZ|BJ):/, '')}(${s.reason})`).join('、')}`
+        : ''
+      setSignalNotice(
+        `模拟盘「${res.account_name}」跟单完成：已提交 ${res.submitted_count} 笔，跳过 ${res.skipped_count} 笔` +
+          (res.step_task_id ? '，已触发推进 1 个交易日撮合成交' : '') +
+          skipNote,
+      )
+      setExecDigest(null)
+      weekly.reload()
+    } catch (e) {
+      if (e instanceof Error && e.message === '401') onExpired()
+      else setError(true)
+    } finally {
+      setExecutingPaper(false)
+    }
+  }
 
   function openPriceRulesModal(row: Schedule) {
     const p = paramsOf(row)
@@ -816,13 +859,21 @@ export function TaskSchedulesPage() {
                   if (!rb?.orders?.length) return null
                   return (
                     <div style={{ padding: '4px 8px' }}>
-                      <div className="qa-small" style={{ marginBottom: 8 }}>
-                        <strong>调仓执行清单</strong> ·{' '}
-                        {rb.account_name ? `绑定模拟盘：${rb.account_name}` : '参考组合：¥100万模型'} ·
-                        基准权益 ¥{((rb.reference_equity ?? 0) / 10000).toFixed(2)}万 ·
-                        单票目标权重 {(rb.target_weight_pct ?? 0).toFixed(1)}%（保留 {(rb.cash_buffer_pct ?? 5).toFixed(0)}% 现金缓冲） ·
-                        预估单边换手 {(rb.turnover_pct ?? 0).toFixed(2)}% ·
-                        预估交易费 ¥{(rb.est_total_cost ?? 0).toFixed(2)}（佣金 ¥{(rb.est_commission ?? 0).toFixed(2)} + 印花税 ¥{(rb.est_stamp_duty ?? 0).toFixed(2)}）
+                      <div
+                        className="qa-small"
+                        style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}
+                      >
+                        <span>
+                          <strong>调仓执行清单</strong> ·{' '}
+                          {rb.account_name ? `绑定模拟盘：${rb.account_name}` : '参考组合：¥100万模型'} ·
+                          基准权益 ¥{((rb.reference_equity ?? 0) / 10000).toFixed(2)}万 ·
+                          单票目标权重 {(rb.target_weight_pct ?? 0).toFixed(1)}%（保留 {(rb.cash_buffer_pct ?? 5).toFixed(0)}% 现金缓冲） ·
+                          预估单边换手 {(rb.turnover_pct ?? 0).toFixed(2)}% ·
+                          预估交易费 ¥{(rb.est_total_cost ?? 0).toFixed(2)}（佣金 ¥{(rb.est_commission ?? 0).toFixed(2)} + 印花税 ¥{(rb.est_stamp_duty ?? 0).toFixed(2)}）
+                        </span>
+                        <Button size="small" type="primary" onClick={() => openExecPaperModal(r)}>
+                          模拟盘一键跟单
+                        </Button>
                       </div>
                       <Table<RebalanceOrder>
                         size="small"
@@ -1131,6 +1182,35 @@ export function TaskSchedulesPage() {
               </Button>
             </Space>
           ))}
+        </Modal>
+        <Modal
+          title={execDigest ? `模拟盘一键跟单 · ${execDigest.strategy_name} (${execDigest.as_of})` : '模拟盘一键跟单'}
+          open={Boolean(execDigest)}
+          confirmLoading={executingPaper}
+          okText="确认提交挂单"
+          okButtonProps={{ disabled: !execAccountId }}
+          onOk={() => void submitExecPaper()}
+          onCancel={() => setExecDigest(null)}
+        >
+          <Space direction="vertical" style={{ width: '100%' }} size={12}>
+            <div className="qa-small">
+              将本条调仓清单中的 {execDigest?.rebalance_plan?.orders?.length ?? 0} 笔买卖单按「先卖后买、±1%限价滑点、幂等去重」提交至目标模拟盘；不在该模拟盘快照股票池或资金/可卖不足的订单将自动跳过并返回原因。
+            </div>
+            <div>
+              <div className="qa-small" style={{ marginBottom: 4 }}>目标模拟盘账户</div>
+              <Select
+                style={{ width: '100%' }}
+                placeholder="请选择模拟盘账户"
+                value={execAccountId || undefined}
+                onChange={(v) => setExecAccountId(v)}
+                options={(accounts.data?.items ?? []).map((a) => ({ label: a.name, value: a.id }))}
+              />
+            </div>
+            <Space>
+              <Switch checked={execAdvance} onChange={setExecAdvance} />
+              <span className="qa-small">下单后自动推进 1 个交易日触发撮合成交（周报即时更新）</span>
+            </Space>
+          </Space>
         </Modal>
       </Guard>
     </FormalPage>

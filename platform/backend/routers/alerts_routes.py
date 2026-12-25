@@ -229,6 +229,31 @@ def run_daily_signals(req: Request, body: dict | None = None):
     return authenticated(req, 'daily_signals_run', task_handler=execute, permission='strategies.manage')
 
 
+@router.post('/api/v1/signals/daily/{digest_id}/execute-paper')
+def execute_daily_rebalance_on_paper(req: Request, digest_id: UUID, body: dict | None = None):
+    import daily_signals
+    try:
+        parsed = daily_signals.ExecuteRebalancePaperRequest(**(body or {}))
+    except Exception:
+        return reply(req, status=422, code='INVALID_PAPER_EXECUTE_REQUEST')
+    def execute(db, space, user):
+        try:
+            res = daily_signals.execute_rebalance_on_paper(
+                db, space, user,
+                digest_id=digest_id,
+                account_id=parsed.account_id,
+                advance_session=parsed.advance_session,
+                price_slippage_pct=parsed.price_slippage_pct,
+            )
+        except ValueError as err:
+            code = str(err)
+            status = 404 if code in ('DIGEST_NOT_FOUND', 'PAPER_ACCOUNT_MISSING') else 409
+            return reply(req, status=status, code=code)
+        audit(db, req, 'daily_signals_execute_paper', user, space)
+        return reply(req, res, 200)
+    return authenticated(req, 'daily_signals_execute_paper', task_handler=execute, permission='paper.manage')
+
+
 @router.post('/api/v1/signals/intraday/scan')
 def scan_intraday_signals(req: Request, body: dict | None = None):
     import intraday_monitor
