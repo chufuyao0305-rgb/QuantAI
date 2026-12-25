@@ -226,6 +226,16 @@ def get_market_overview(req: Request, as_of: date | None = None, top_n: int = Qu
         return reply(req, market_overview.lake_overview(as_of=as_of, top_n=top_n))
     return authenticated(req, "market_overview", task_handler=lookup, permission="market.read")
 
+@router.get("/api/v1/market/regime")
+def get_market_regime(req: Request, as_of: date | None = None):
+    import market_regime
+    def lookup(db, space, user):
+        data = market_regime.get_market_regime(as_of=as_of.isoformat() if as_of else None)
+        if not data:
+            return reply(req, status=404, code="MARKET_REGIME_UNAVAILABLE")
+        return reply(req, data)
+    return authenticated(req, "market_regime", task_handler=lookup, permission="market.read")
+
 @router.get("/api/v1/market/quotes/stream")
 def stream_market_quotes(
     req: Request,

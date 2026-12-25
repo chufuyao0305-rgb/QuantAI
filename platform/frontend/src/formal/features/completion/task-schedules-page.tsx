@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Alert, Button, Input, Select, Space, Switch, Table, Tag } from 'antd'
+import { Alert, Button, Input, Modal, Select, Space, Switch, Table, Tag } from 'antd'
 import { ThunderboltOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
@@ -8,7 +8,73 @@ import { useFormal } from '../../context'
 import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
 import { fmtCnTime } from '../shared'
 
-type ScheduleKind = 'market_lake_sync' | 'benchmark_sync' | 'daily_signal_push' | 'news_import' | 'alert_evaluate' | 'intraday_monitor'
+type ScheduleKind =
+  | 'market_lake_sync'
+  | 'benchmark_sync'
+  | 'daily_signal_push'
+  | 'news_import'
+  | 'alert_evaluate'
+  | 'intraday_monitor'
+  | 'weekly_review'
+type RiskFlags = {
+  level: 'high' | 'medium' | string
+  tags: string[]
+  headlines?: string[]
+}
+type MarketRegime = {
+  as_of: string
+  regime: string
+  label: string
+  score: number
+  suggested_position_pct: number
+  breadth: {
+    active_count: number
+    advancers: number
+    decliners: number
+    adv_ratio_pct: number
+    turnover_yi: number
+    avg_return_20_pct: number
+  }
+  top_sectors: { industry: string; avg_return_1_pct: number }[]
+  bottom_sectors: { industry: string; avg_return_1_pct: number }[]
+  summary: string
+}
+type WeeklyReviewAccount = {
+  account_id: string
+  account_name: string
+  period_start: string
+  period_end: string
+  equity: number
+  position_ratio_pct: number
+  week_return_pct: number
+  cum_return_pct: number
+  drawdown_pct: number
+  alpha_pct: number | null
+  top_contributors: { instrument_id: string; name: string; period_return_pct: number }[]
+  bottom_contributors: { instrument_id: string; name: string; period_return_pct: number }[]
+  sector_exposure: { industry: string; weight_pct: number }[]
+}
+type WeeklyReviewReport = {
+  generated_at: string
+  lookback_sessions: number
+  benchmark_code: string
+  account_count: number
+  accounts: WeeklyReviewAccount[]
+}
+type IntradayLog = {
+  id: string
+  trade_date: string | null
+  instrument_id: string
+  event_kind: string
+  name: string
+  industry: string
+  price: number | null
+  change_pct: number | null
+  threshold: number | null
+  webhook_ok: boolean
+  triggered_at: string | null
+}
+type PriceRuleRow = { code: string; stopLoss: string; takeProfit: string }
 type SignalItem = {
   instrument_id: string
   name: string
@@ -19,6 +85,7 @@ type SignalItem = {
   roe?: number | null
   debt_to_assets?: number | null
   fundamental_disclosed_at?: string | null
+  risk_flags?: RiskFlags
 }
 type RebalanceOrder = {
   instrument_id: string
@@ -32,6 +99,7 @@ type RebalanceOrder = {
   target_weight: number
   notional: number
   est_cost: number
+  risk_flags?: RiskFlags
 }
 type RebalancePlan = {
   as_of?: string
@@ -94,13 +162,93 @@ export function TaskSchedulesPage() {
   const schedules = useLoad<{ items: Schedule[] }>('task-schedules', 'audit.summary')
   const accounts = useLoad<{ items: { id: string; name: string; integrity_valid: boolean }[] }>('paper-accounts', 'paper.manage')
   const digests = useLoad<{ items: SignalDigest[] }>('signals/daily?limit=10', 'strategies.read')
+  const regime = useLoad<MarketRegime>('market/regime', 'market.read')
+  const weekly = useLoad<WeeklyReviewReport>('reports/weekly-review/preview', 'strategies.read')
+  const intradayLogs = useLoad<{ items: IntradayLog[] }>('signals/intraday/logs?limit=30', 'strategies.read')
   const [saving, setSaving] = useState<string>()
   const [runningSignals, setRunningSignals] = useState(false)
   const [scanningIntraday, setScanningIntraday] = useState(false)
+  const [runningWeekly, setRunningWeekly] = useState(false)
+  const [priceModalRow, setPriceModalRow] = useState<Schedule | null>(null)
+  const [priceRules, setPriceRules] = useState<PriceRuleRow[]>([])
   const [signalNotice, setSignalNotice] = useState<string>()
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({})
   const [error, setError] = useState(false)
   const title = `${tn('nav.tasks')} · ${tn('nav.tasksSchedules')}`
+
+  function openPriceRulesModal(row: Schedule) {
+    const p = paramsOf(row)
+    const sl = (p.stop_loss_prices as Record<string, number> | undefined) ?? {}
+    const tp = (p.take_profit_prices as Record<string, number> | undefined) ?? {}
+    const codes = Array.from(new Set([...Object.keys(sl), ...Object.keys(tp)])).sort()
+    setPriceRules(
+      codes.length > 0
+        ? codes.map((c) => ({
+            code: c,
+            stopLoss: sl[c] != null ? String(sl[c]) : '',
+            takeProfit: tp[c] != null ? String(tp[c]) : '',
+          }))
+        : [{ code: '', stopLoss: '', takeProfit: '' }],
+    )
+    setPriceModalRow(row)
+  }
+
+  async function importHoldingsToPriceRules() {
+    try {
+      const res = await api<{ items: { instrument_id: string; avg_cost: number }[] }>('signals/intraday/holdings')
+      const imported = (res.items ?? []).map((h) => ({
+        code: h.instrument_id,
+        stopLoss: h.avg_cost > 0 ? (h.avg_cost * 0.92).toFixed(2) : '',
+        takeProfit: h.avg_cost > 0 ? (h.avg_cost * 1.15).toFixed(2) : '',
+      }))
+      if (imported.length > 0) setPriceRules(imported)
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+    }
+  }
+
+  async function savePriceRulesModal() {
+    if (!priceModalRow) return
+    const sl: Record<string, number> = {}
+    const tp: Record<string, number> = {}
+    for (const r of priceRules) {
+      const code = r.code.trim().toUpperCase()
+      if (!code) continue
+      const sVal = Number(r.stopLoss)
+      const tVal = Number(r.takeProfit)
+      if (Number.isFinite(sVal) && sVal > 0) sl[code] = sVal
+      if (Number.isFinite(tVal) && tVal > 0) tp[code] = tVal
+    }
+    const base = { ...paramsOf(priceModalRow) }
+    if (Object.keys(sl).length > 0) base.stop_loss_prices = sl
+    else delete base.stop_loss_prices
+    if (Object.keys(tp).length > 0) base.take_profit_prices = tp
+    else delete base.take_profit_prices
+    setPriceModalRow(null)
+    await save(priceModalRow, { params: base })
+  }
+
+  async function triggerWeeklyReview() {
+    setRunningWeekly(true)
+    setSignalNotice(undefined)
+    setError(false)
+    try {
+      const res = await api<{ account_count: number; webhook_results: { ok: boolean }[] }>(
+        'reports/weekly-review/run',
+        { lookback_sessions: 5, benchmark_code: '000300', push_webhook: true },
+        undefined,
+        'POST',
+      )
+      const whOk = (res.webhook_results ?? []).filter((w) => w.ok).length
+      setSignalNotice(`模拟盘周度复盘生成完成（覆盖 ${res.account_count} 个账户，Webhook 推送成功 ${whOk} 次）`)
+      weekly.reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setError(true)
+    } finally {
+      setRunningWeekly(false)
+    }
+  }
 
   async function triggerIntradayScan() {
     setScanningIntraday(true)
@@ -127,6 +275,7 @@ export function TaskSchedulesPage() {
       } else {
         setSignalNotice(`盘中扫描完成（盯盘 ${res.monitored_count} 只，实时行情 ${res.quoted_count ?? 0} 只）：当前无新增异动（当日累计异动 ${(res.triggered ?? []).length} 条）。`)
       }
+      intradayLogs.reload()
     } catch (reason) {
       if (reason === 'expired') onExpired()
       else setError(true)
@@ -214,7 +363,25 @@ export function TaskSchedulesPage() {
       <Guard perm="audit.summary">
         <KpiRow>
           <KpiCard label={tn('tasks.enabled')} value={schedules.data?.items.filter((row) => row.enabled).length ?? '—'} />
+          {regime.data && (
+            <>
+              <KpiCard label="大盘景气度" value={`${regime.data.label} (${regime.data.score.toFixed(0)}/100)`} />
+              <KpiCard label="建议总仓位上限" value={`≤ ${regime.data.suggested_position_pct.toFixed(0)}%`} />
+              <KpiCard
+                label="涨跌家数 / 成交额"
+                value={`${regime.data.breadth.advancers}↑ ${regime.data.breadth.decliners}↓ · ¥${regime.data.breadth.turnover_yi.toFixed(0)}亿`}
+              />
+            </>
+          )}
         </KpiRow>
+        {regime.data && (
+          <Alert
+            type={regime.data.regime === 'bull' ? 'success' : regime.data.regime === 'neutral' ? 'info' : 'warning'}
+            showIcon
+            style={{ marginBottom: 12 }}
+            message={`大盘风向标（${regime.data.as_of}）：${regime.data.summary}`}
+          />
+        )}
         <Alert type="info" showIcon message={t('ui.prefTimezoneNote')} />
         {error && <Alert type="error" showIcon message={t('completion.scheduleError')} />}
         <Panel
@@ -388,13 +555,16 @@ export function TaskSchedulesPage() {
                       const iv = Number(params.interval_minutes ?? 15)
                       const dropPct = Number(params.drop_pct ?? 4.0)
                       const surgePct = Number(params.surge_pct ?? 5.0)
+                      const autoSl = params.auto_cost_stop_loss_pct != null ? Number(params.auto_cost_stop_loss_pct) : ''
                       const pushWh = params.push_webhook !== false
+                      const slCount = Object.keys((params.stop_loss_prices as Record<string, number>) ?? {}).length
+                      const tpCount = Object.keys((params.take_profit_prices as Record<string, number>) ?? {}).length
                       return (
                         <div>
                           <div className="formal-toolbar">
                             <span className="qa-small">间隔(分)</span>
                             <Input
-                              style={{ width: 62 }}
+                              style={{ width: 58 }}
                               type="number"
                               min={5}
                               max={60}
@@ -405,7 +575,7 @@ export function TaskSchedulesPage() {
                             />
                             <span className="qa-small">跌%</span>
                             <Input
-                              style={{ width: 62 }}
+                              style={{ width: 58 }}
                               type="number"
                               step={0.5}
                               min={0.5}
@@ -417,7 +587,7 @@ export function TaskSchedulesPage() {
                             />
                             <span className="qa-small">涨%</span>
                             <Input
-                              style={{ width: 62 }}
+                              style={{ width: 58 }}
                               type="number"
                               step={0.5}
                               min={0.5}
@@ -427,6 +597,22 @@ export function TaskSchedulesPage() {
                               value={surgePct}
                               onChange={(e) => setParam(row, 'surge_pct', Number(e.target.value) || 5.0)}
                             />
+                            <span className="qa-small">成本止损%</span>
+                            <Input
+                              style={{ width: 62 }}
+                              type="number"
+                              step={1}
+                              min={1}
+                              max={30}
+                              placeholder="如 8"
+                              disabled={saving !== undefined}
+                              aria-label="intraday-auto-cost-sl"
+                              value={autoSl}
+                              onChange={(e) => {
+                                const v = Number(e.target.value)
+                                setParam(row, 'auto_cost_stop_loss_pct', Number.isFinite(v) && v >= 1 ? v : null)
+                              }}
+                            />
                             <Switch
                               size="small"
                               checked={pushWh}
@@ -434,13 +620,58 @@ export function TaskSchedulesPage() {
                               onChange={(v) => setParam(row, 'push_webhook', v)}
                             />
                             <span className="qa-small">Webhook</span>
+                            <Button size="small" disabled={saving !== undefined} onClick={() => openPriceRulesModal(row)}>
+                              止损/止盈({slCount}/{tpCount})
+                            </Button>
                             <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
                               {t('completion.scheduleSaveParams')}
                             </Button>
                           </div>
                           <div className="qa-dim qa-small">
-                            仅在工作日 09:30-11:30 / 13:00-15:00 自动监控持仓+自选+策略入选股，当日同类异动仅推送一次防刷屏。
+                            工作日 09:30-11:30 / 13:00-15:00 自动监控持仓+自选+策略入选股；填写「成本止损%」可自动按持仓均价套用动态止损线。
                           </div>
+                        </div>
+                      )
+                    }
+                    if (row.kind === 'weekly_review') {
+                      const lb = Number(params.lookback_sessions ?? 5)
+                      const bench = String(params.benchmark_code ?? '000300')
+                      const pushWh = params.push_webhook !== false
+                      return (
+                        <div className="formal-toolbar">
+                          <span className="qa-small">回看交易日</span>
+                          <Input
+                            style={{ width: 62 }}
+                            type="number"
+                            min={1}
+                            max={30}
+                            disabled={saving !== undefined}
+                            value={lb}
+                            onChange={(e) => setParam(row, 'lookback_sessions', Number(e.target.value) || 5)}
+                          />
+                          <Select
+                            size="small"
+                            style={{ width: 110 }}
+                            value={bench}
+                            disabled={saving !== undefined}
+                            onChange={(v) => setParam(row, 'benchmark_code', v)}
+                            options={[
+                              { value: '000300', label: '沪深300' },
+                              { value: '000905', label: '中证500' },
+                              { value: '000016', label: '上证50' },
+                              { value: '000852', label: '中证1000' },
+                            ]}
+                          />
+                          <Switch
+                            size="small"
+                            checked={pushWh}
+                            disabled={saving !== undefined}
+                            onChange={(v) => setParam(row, 'push_webhook', v)}
+                          />
+                          <span className="qa-small">Webhook</span>
+                          <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
+                            {t('completion.scheduleSaveParams')}
+                          </Button>
                         </div>
                       )
                     }
@@ -600,6 +831,22 @@ export function TaskSchedulesPage() {
                           { title: '目标权重', dataIndex: 'target_weight', width: 90, render: (v) => `${(Number(v) * 100).toFixed(1)}%` },
                           { title: '预估金额', dataIndex: 'notional', width: 110, render: (v) => `¥${(Number(v) / 10000).toFixed(2)}万` },
                           { title: '预估费用', dataIndex: 'est_cost', width: 90, render: (v) => `¥${Number(v).toFixed(2)}` },
+                          {
+                            title: '排雷提示',
+                            width: 170,
+                            render: (_, o) =>
+                              o.risk_flags?.tags?.length ? (
+                                <Space size={4} wrap>
+                                  {o.risk_flags.tags.map((tg) => (
+                                    <Tag key={tg} color={o.risk_flags?.level === 'high' ? 'red' : 'gold'}>
+                                      ⚠ {tg}
+                                    </Tag>
+                                  ))}
+                                </Space>
+                              ) : (
+                                <Tag color="green">无红旗</Tag>
+                              ),
+                          },
                         ]}
                       />
                     </div>
@@ -681,6 +928,182 @@ export function TaskSchedulesPage() {
             />
           </Loadable>
         </Panel>
+
+        <Panel
+          title="模拟盘周度复盘与归因预览（每周五自动推送）"
+          testId="weekly-review-panel"
+          extra={
+            <Button size="small" loading={runningWeekly} onClick={() => void triggerWeeklyReview()}>
+              立即推送周度复盘
+            </Button>
+          }
+        >
+          <Loadable {...weekly}>
+            <Table<WeeklyReviewAccount>
+              size="small"
+              rowKey="account_id"
+              pagination={false}
+              dataSource={weekly.data?.accounts ?? []}
+              columns={[
+                { title: '模拟盘账户', dataIndex: 'account_name', width: 200 },
+                { title: '周期', render: (_, a) => `${a.period_start} ~ ${a.period_end}`, width: 190 },
+                { title: '当前净值', dataIndex: 'equity', width: 110, render: (v: number) => `¥${(v / 10000).toFixed(2)}万` },
+                {
+                  title: '本周收益',
+                  dataIndex: 'week_return_pct',
+                  width: 95,
+                  render: (v: number) => <Tag color={v >= 0 ? 'green' : 'red'}>{v >= 0 ? '+' : ''}{v.toFixed(2)}%</Tag>,
+                },
+                {
+                  title: '超额(沪深300)',
+                  dataIndex: 'alpha_pct',
+                  width: 110,
+                  render: (v: number | null) =>
+                    v != null ? <Tag color={v >= 0 ? 'blue' : 'orange'}>{v >= 0 ? '+' : ''}{v.toFixed(2)}%</Tag> : '—',
+                },
+                { title: '累计收益', dataIndex: 'cum_return_pct', width: 95, render: (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` },
+                { title: '回撤 / 仓位', width: 130, render: (_, a) => `${a.drawdown_pct.toFixed(2)}% / ${a.position_ratio_pct.toFixed(0)}%` },
+                {
+                  title: '贡献 Top & 行业暴露',
+                  render: (_, a) => (
+                    <Space size={4} wrap>
+                      {(a.top_contributors ?? []).slice(0, 2).map((c) => (
+                        <Tag key={c.instrument_id} color="green">
+                          +{c.instrument_id.replace(/^CN:(SH|SZ|BJ):/, '')} {c.name} ({c.period_return_pct >= 0 ? '+' : ''}{c.period_return_pct.toFixed(1)}%)
+                        </Tag>
+                      ))}
+                      {(a.sector_exposure ?? []).slice(0, 2).map((s) => (
+                        <Tag key={s.industry}>{s.industry} {s.weight_pct.toFixed(0)}%</Tag>
+                      ))}
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </Loadable>
+        </Panel>
+
+        <Panel
+          title="盘中异动触发日志（同日同类自动去重）"
+          testId="intraday-logs-panel"
+          extra={
+            <Button size="small" onClick={() => intradayLogs.reload()}>
+              刷新日志
+            </Button>
+          }
+        >
+          <Loadable {...intradayLogs}>
+            <Table<IntradayLog>
+              size="small"
+              rowKey="id"
+              pagination={{ pageSize: 8 }}
+              dataSource={intradayLogs.data?.items ?? []}
+              columns={[
+                { title: '触发时间', dataIndex: 'triggered_at', width: 170, render: (v: string | null) => fmtCnTime(v) },
+                {
+                  title: '事件类型',
+                  dataIndex: 'event_kind',
+                  width: 110,
+                  render: (k: string) => {
+                    const map: Record<string, [string, string]> = {
+                      stop_loss: ['red', '触及止损'],
+                      take_profit: ['green', '触及止盈'],
+                      drop: ['orange', '大幅下跌'],
+                      surge: ['blue', '强势拉升'],
+                    }
+                    const [col, txt] = map[k] ?? ['default', k]
+                    return <Tag color={col}>{txt}</Tag>
+                  },
+                },
+                {
+                  title: '标的',
+                  render: (_, r) => (
+                    <span>
+                      <strong>{r.instrument_id.replace(/^CN:(SH|SZ|BJ):/, '')}</strong> {r.name}
+                      {r.industry ? <Tag style={{ marginLeft: 6 }}>{r.industry}</Tag> : null}
+                    </span>
+                  ),
+                },
+                { title: '触发价', dataIndex: 'price', width: 90, render: (v: number | null) => (v != null ? `¥${v.toFixed(2)}` : '—') },
+                {
+                  title: '涨跌幅',
+                  dataIndex: 'change_pct',
+                  width: 90,
+                  render: (v: number | null) => (v != null ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : '—'),
+                },
+                { title: '阈值', dataIndex: 'threshold', width: 90, render: (v: number | null) => (v != null ? `${v}` : '—') },
+                {
+                  title: '推送状态',
+                  dataIndex: 'webhook_ok',
+                  width: 95,
+                  render: (ok: boolean) => <Tag color={ok ? 'green' : 'default'}>{ok ? '已送达' : '未推送'}</Tag>,
+                },
+              ]}
+            />
+          </Loadable>
+        </Panel>
+
+        <Modal
+          title="个股止损 / 止盈价配置（盘中实时触发企微提醒）"
+          open={priceModalRow !== null}
+          onCancel={() => setPriceModalRow(null)}
+          onOk={() => void savePriceRulesModal()}
+          okText="保存并生效"
+          width={640}
+        >
+          <div style={{ marginBottom: 10 }}>
+            <Space>
+              <Button size="small" onClick={() => void importHoldingsToPriceRules()}>
+                从模拟盘持仓导入（默认 -8% 止损 / +15% 止盈）
+              </Button>
+              <Button
+                size="small"
+                onClick={() => setPriceRules((prev) => [...prev, { code: '', stopLoss: '', takeProfit: '' }])}
+              >
+                + 新增一行
+              </Button>
+            </Space>
+          </div>
+          {priceRules.map((item, idx) => (
+            <Space key={idx} style={{ display: 'flex', marginBottom: 8 }}>
+              <Input
+                style={{ width: 170 }}
+                placeholder="如 CN:SH:600519 或 600519.SH"
+                value={item.code}
+                onChange={(e) =>
+                  setPriceRules((prev) => prev.map((r, i) => (i === idx ? { ...r, code: e.target.value } : r)))
+                }
+              />
+              <Input
+                style={{ width: 130 }}
+                type="number"
+                step={0.01}
+                placeholder="止损价(¥)"
+                value={item.stopLoss}
+                onChange={(e) =>
+                  setPriceRules((prev) => prev.map((r, i) => (i === idx ? { ...r, stopLoss: e.target.value } : r)))
+                }
+              />
+              <Input
+                style={{ width: 130 }}
+                type="number"
+                step={0.01}
+                placeholder="止盈价(¥)"
+                value={item.takeProfit}
+                onChange={(e) =>
+                  setPriceRules((prev) => prev.map((r, i) => (i === idx ? { ...r, takeProfit: e.target.value } : r)))
+                }
+              />
+              <Button
+                size="small"
+                danger
+                onClick={() => setPriceRules((prev) => prev.filter((_, i) => i !== idx))}
+              >
+                删除
+              </Button>
+            </Space>
+          ))}
+        </Modal>
       </Guard>
     </FormalPage>
   )

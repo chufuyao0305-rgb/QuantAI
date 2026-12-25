@@ -9,7 +9,7 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor", "weekly_review")
 ALERT_RULE_LIMIT = 10
 ALERT_ACCOUNT_LIMIT = 20
 NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney", "watchlist_cninfo")
@@ -48,6 +48,7 @@ def catalog():
         dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
         dict(kind="alert_evaluate", days=0, params={}),
         dict(kind="intraday_monitor", days=0, params=dict(interval_minutes=15, drop_pct=4.0, surge_pct=5.0, push_webhook=True)),
+        dict(kind="weekly_review", days=0, params=dict(lookback_sessions=5, benchmark_code="000300", push_webhook=True)),
     ]
 
 
@@ -166,7 +167,7 @@ def validate_params(kind, params, *, enabled, days=None):
             push_webhook=push_wh,
         ), 0
     if kind == "intraday_monitor":
-        allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices"}
+        allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices", "take_profit_prices", "auto_cost_stop_loss_pct"}
         if set(params) - allowed_keys:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         iv = params.get("interval_minutes", 15)
@@ -174,12 +175,16 @@ def validate_params(kind, params, *, enabled, days=None):
         surge_pct = params.get("surge_pct", 5.0)
         push_wh = params.get("push_webhook", True)
         sl_raw = params.get("stop_loss_prices", {})
+        tp_raw = params.get("take_profit_prices", {})
+        auto_sl = params.get("auto_cost_stop_loss_pct", None)
         if (
             type(iv) is not int or not 5 <= iv <= 60
             or isinstance(drop_pct, bool) or not isinstance(drop_pct, (int, float)) or not 0.5 <= float(drop_pct) <= 20.0
             or isinstance(surge_pct, bool) or not isinstance(surge_pct, (int, float)) or not 0.5 <= float(surge_pct) <= 20.0
             or type(push_wh) is not bool
             or not isinstance(sl_raw, dict) or len(sl_raw) > 30
+            or not isinstance(tp_raw, dict) or len(tp_raw) > 30
+            or (auto_sl is not None and (isinstance(auto_sl, bool) or not isinstance(auto_sl, (int, float)) or not 1.0 <= float(auto_sl) <= 30.0))
         ):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         clean_sl: dict[str, float] = {}
@@ -187,6 +192,11 @@ def validate_params(kind, params, *, enabled, days=None):
             if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0:
                 raise ValueError("SCHEDULE_PARAMS_INVALID")
             clean_sl[str(k).strip().upper()] = round(float(v), 4)
+        clean_tp: dict[str, float] = {}
+        for k, v in tp_raw.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) <= 0:
+                raise ValueError("SCHEDULE_PARAMS_INVALID")
+            clean_tp[str(k).strip().upper()] = round(float(v), 4)
         cleaned = dict(
             interval_minutes=iv,
             drop_pct=round(float(drop_pct), 2),
@@ -195,7 +205,25 @@ def validate_params(kind, params, *, enabled, days=None):
         )
         if clean_sl:
             cleaned["stop_loss_prices"] = clean_sl
+        if clean_tp:
+            cleaned["take_profit_prices"] = clean_tp
+        if auto_sl is not None:
+            cleaned["auto_cost_stop_loss_pct"] = round(float(auto_sl), 2)
         return cleaned, 0
+    if kind == "weekly_review":
+        allowed_keys = {"lookback_sessions", "benchmark_code", "push_webhook"}
+        if set(params) - allowed_keys:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        lb = params.get("lookback_sessions", 5)
+        bench = params.get("benchmark_code", "000300")
+        push_wh = params.get("push_webhook", True)
+        if (
+            type(lb) is not int or not 1 <= lb <= 30
+            or bench not in {"000300", "000905", "000016", "000852"}
+            or type(push_wh) is not bool
+        ):
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(lookback_sessions=lb, benchmark_code=bench, push_webhook=push_wh), 0
     raise ValueError("SCHEDULE_KIND_INVALID")
 
 
@@ -272,6 +300,7 @@ def permission_for(kind):
         "benchmark_sync": "pit.manage",
         "daily_signal_push": "strategies.manage",
         "intraday_monitor": "strategies.manage",
+        "weekly_review": "strategies.manage",
     }[kind]
 
 
@@ -375,7 +404,7 @@ def _enqueue_online(db, space, user, key, provider_code):
     return task
 
 
-EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor"})
+EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor", "weekly_review"})
 
 
 def _run_external_sync(kind, params):
@@ -552,6 +581,8 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                     drop_pct=float(params.get("drop_pct", 4.0)),
                     surge_pct=float(params.get("surge_pct", 5.0)),
                     stop_loss_prices=params.get("stop_loss_prices") or {},
+                    take_profit_prices=params.get("take_profit_prices") or {},
+                    auto_cost_stop_loss_pct=params.get("auto_cost_stop_loss_pct"),
                     push_webhook=bool(params.get("push_webhook", True)),
                     force=False,
                 )
@@ -561,6 +592,21 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                 else:
                     wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
                     last_outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                last_outcome = f"failed:{str(exc)[:120]}"
+        elif kind == "weekly_review":
+            import weekly_review
+            try:
+                out = weekly_review.generate_weekly_review(
+                    db, space, user,
+                    lookback_sessions=int(params.get("lookback_sessions", 5)),
+                    benchmark_code=str(params.get("benchmark_code", "000300")),
+                    push_webhook=bool(params.get("push_webhook", True)),
+                )
+                ran_ok = True
+                wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
+                last_outcome = f"accounts:{out['account_count']}:wh_ok:{wh_ok}"
             except Exception as exc:  # noqa: BLE001
                 ran_ok = False
                 last_outcome = f"failed:{str(exc)[:120]}"
@@ -623,6 +669,8 @@ def dispatch_due_nonblocking(db_engine):
                         drop_pct=float(params.get("drop_pct", 4.0)),
                         surge_pct=float(params.get("surge_pct", 5.0)),
                         stop_loss_prices=params.get("stop_loss_prices") or {},
+                        take_profit_prices=params.get("take_profit_prices") or {},
+                        auto_cost_stop_loss_pct=params.get("auto_cost_stop_loss_pct"),
                         push_webhook=bool(params.get("push_webhook", True)),
                         force=False,
                     )
@@ -632,6 +680,22 @@ def dispatch_due_nonblocking(db_engine):
                     else:
                         wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
                         outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
+            except Exception as exc:  # noqa: BLE001
+                ran_ok = False
+                outcome = f"failed:{str(exc)[:120]}"
+        elif kind == "weekly_review":
+            import weekly_review
+            try:
+                with db_engine.begin() as db:
+                    out = weekly_review.generate_weekly_review(
+                        db, space, user,
+                        lookback_sessions=int(params.get("lookback_sessions", 5)),
+                        benchmark_code=str(params.get("benchmark_code", "000300")),
+                        push_webhook=bool(params.get("push_webhook", True)),
+                    )
+                    ran_ok = True
+                    wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
+                    outcome = f"accounts:{out['account_count']}:wh_ok:{wh_ok}"
             except Exception as exc:  # noqa: BLE001
                 ran_ok = False
                 outcome = f"failed:{str(exc)[:120]}"

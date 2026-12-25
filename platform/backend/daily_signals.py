@@ -512,13 +512,31 @@ def run_pipeline(
                     error=str(exc)[:120],
                 ))
 
+    import market_regime
+    import signal_risk_guard
+    regime_cache: dict[str, dict | None] = {}
+
     digests: list[dict] = []
     for strat in targets:
         eval_res = evaluate_strategy_on_lake(
             strat, as_of=as_of, universe_size=universe_size, top_n=top_n
         )
+        day_key = eval_res["as_of"]
+        if day_key not in regime_cache:
+            regime_cache[day_key] = market_regime.get_market_regime(as_of=day_key)
+        regime = regime_cache[day_key]
+
+        # Pre-trade risk screening (recent 7d announcements + fundamental red flags)
+        risk_map = signal_risk_guard.screen_signals_from_db(
+            db, space, eval_res["signals"], as_of=day_key, lookback_days=7
+        )
+        for sig in eval_res["signals"]:
+            rf = risk_map.get(str(sig.get("instrument_id")))
+            if rf:
+                sig["risk_flags"] = rf
+
         cur_ids = [x["instrument_id"] for x in eval_res["signals"]]
-        prev_rows = _previous_signal_rows(db, space, UUID(strat["id"]), eval_res["as_of"])
+        prev_rows = _previous_signal_rows(db, space, UUID(strat["id"]), day_key)
         prev_ids = [str(x["instrument_id"]) for x in prev_rows]
         prev_set, cur_set = set(prev_ids), set(cur_ids)
         added = [x for x in cur_ids if x not in prev_set] if prev_ids else []
@@ -526,18 +544,50 @@ def run_pipeline(
 
         rb_ctx = _resolve_rebalance_context(db, space, user, UUID(strat["id"]), prev_rows)
         dropped_meta = {str(r["instrument_id"]): r for r in prev_rows}
+        cash_buf = float(regime["suggested_cash_buffer"]) if regime and regime.get("suggested_cash_buffer") is not None else 0.05
         rebalance_plan = build_rebalance_plan(
             eval_res["signals"],
-            as_of=eval_res["as_of"],
+            as_of=day_key,
             reference_equity=rb_ctx["reference_equity"],
             current_positions=rb_ctx["current_positions"],
             dropped_meta=dropped_meta,
             reference_mode=rb_ctx["reference_mode"],
             account_name=rb_ctx["account_name"],
+            cash_buffer_ratio=cash_buf,
+        )
+        if regime:
+            rebalance_plan["market_regime"] = dict(
+                regime=regime["regime"],
+                label=regime["label"],
+                score=regime["score"],
+                suggested_position_pct=regime["suggested_position_pct"],
+                breadth=regime["breadth"],
+                top_sectors=regime["top_sectors"],
+                bottom_sectors=regime["bottom_sectors"],
+            )
+        high_cnt = 0
+        med_cnt = 0
+        for order in rebalance_plan.get("orders") or []:
+            rf = risk_map.get(str(order.get("instrument_id")))
+            if rf:
+                order["risk_flags"] = rf
+                if rf.get("level") == "high":
+                    high_cnt += 1
+                else:
+                    med_cnt += 1
+        rebalance_plan["risk_summary"] = dict(
+            flagged_signals=len(risk_map),
+            high_risk_orders=high_cnt,
+            medium_risk_orders=med_cnt,
         )
 
+        dropped_names = {
+            inst_id: str((dropped_meta.get(inst_id) or {}).get("name") or "").strip()
+            for inst_id in dropped
+            if str((dropped_meta.get(inst_id) or {}).get("name") or "").strip()
+        }
         digest_payload = dict(
-            as_of=eval_res["as_of"],
+            as_of=day_key,
             strategy_id=strat["id"],
             strategy_name=strat["name"],
             strategy_kind=strat["kind"],
@@ -546,6 +596,8 @@ def run_pipeline(
             signals=eval_res["signals"],
             added=added,
             dropped=dropped,
+            dropped_names=dropped_names,
+            market_regime=regime,
             rebalance_plan=rebalance_plan,
             deployments_triggered=deployments_triggered,
         )

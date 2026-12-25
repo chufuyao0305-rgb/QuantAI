@@ -29,6 +29,8 @@ class IntradayScanRequest(BaseModel, extra="forbid"):
     drop_pct: float = Field(default=4.0, ge=0.5, le=20.0)
     surge_pct: float = Field(default=5.0, ge=0.5, le=20.0)
     stop_loss_prices: dict[str, float] = Field(default_factory=dict)
+    take_profit_prices: dict[str, float] = Field(default_factory=dict)
+    auto_cost_stop_loss_pct: float | None = Field(default=None, ge=1.0, le=30.0)
     max_codes: int = Field(default=25, ge=1, le=50)
     push_webhook: bool = True
     force: bool = True
@@ -135,8 +137,103 @@ def fetch_realtime_quotes(instrument_ids: list[str], timeout: int = 10) -> list[
     return parse_tencent_qt_payload(raw)
 
 
-def collect_monitor_instruments(db, workspace_id, owner_id, *, stop_loss_prices: dict[str, float] | None = None, max_codes: int = 25) -> list[str]:
-    """Collect unique canonical instrument IDs from holdings, watchlists, latest daily signals, and stop-loss overrides."""
+def _normalize_price_map(raw: dict[str, float] | None) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in (raw or {}).items():
+        if not v or float(v) <= 0:
+            continue
+        rk = str(k).strip().upper()
+        if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", rk):
+            digits, mkt = rk.split(".")
+            rk = f"CN:{mkt}:{digits}"
+        out[rk] = float(v)
+    return out
+
+
+def resolve_paper_cost_basis(db, workspace_id, owner_id) -> dict[str, dict]:
+    """Compute weighted-average cost basis across the user's paper accounts for active holdings."""
+    from collections import defaultdict
+    from decimal import Decimal as D
+
+    accts = db.execute(
+        text("SELECT id, name FROM paper_accounts WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC LIMIT 20"),
+        dict(s=workspace_id, u=owner_id),
+    ).all()
+    qty_sum: dict[str, int] = defaultdict(int)
+    cost_val: dict[str, D] = defaultdict(lambda: D(0))
+    for acct in accts:
+        rows = db.execute(
+            text("SELECT payload FROM paper_ledger WHERE account_id=:id ORDER BY seq"),
+            dict(id=acct.id),
+        ).all()
+        held: dict[str, int] = defaultdict(int)
+        avg: dict[str, D] = {}
+        for r in rows:
+            p = r.payload or {}
+            inst = p.get("instrument")
+            q_delta = int(p.get("quantity_delta") or 0)
+            c_delta = D(str(p.get("cash_delta") or 0))
+            if not inst or q_delta == 0:
+                continue
+            prev_q = held[inst]
+            new_q = prev_q + q_delta
+            if q_delta > 0 and new_q > 0:
+                avg[inst] = (avg.get(inst, D(0)) * prev_q + abs(c_delta)) / D(new_q)
+            held[inst] = new_q
+            if new_q <= 0:
+                avg.pop(inst, None)
+        for inst, q in held.items():
+            if q > 0 and avg.get(inst, D(0)) > 0:
+                qty_sum[inst] += q
+                cost_val[inst] += avg[inst] * D(q)
+    out: dict[str, dict] = {}
+    for inst, q in qty_sum.items():
+        if q > 0:
+            out[inst] = dict(instrument_id=inst, quantity=q, avg_cost=round(float(cost_val[inst] / D(q)), 4))
+    return out
+
+
+def list_intraday_logs(db, workspace_id, limit: int = 50) -> list[dict]:
+    rows = db.execute(
+        text("""
+            SELECT id, trade_date, instrument_id, event_kind, name, industry,
+                   price, change_pct, threshold, webhook_results, created_at
+            FROM intraday_alert_logs
+            WHERE workspace_id=:s
+            ORDER BY created_at DESC, id DESC
+            LIMIT :lim
+        """),
+        dict(s=workspace_id, lim=max(1, min(int(limit), 200))),
+    ).all()
+    items = []
+    for r in rows:
+        wh = r.webhook_results if isinstance(r.webhook_results, list) else json.loads(r.webhook_results or "[]")
+        items.append(dict(
+            id=str(r.id),
+            trade_date=r.trade_date.isoformat() if r.trade_date else None,
+            instrument_id=r.instrument_id,
+            event_kind=r.event_kind,
+            name=r.name or "",
+            industry=r.industry or "",
+            price=float(r.price) if r.price is not None else None,
+            change_pct=float(r.change_pct) if r.change_pct is not None else None,
+            threshold=float(r.threshold) if r.threshold is not None else None,
+            webhook_ok=any(bool(x.get("ok")) for x in wh),
+            triggered_at=r.created_at.isoformat() if r.created_at else None,
+        ))
+    return items
+
+
+def collect_monitor_instruments(
+    db,
+    workspace_id,
+    owner_id,
+    *,
+    stop_loss_prices: dict[str, float] | None = None,
+    take_profit_prices: dict[str, float] | None = None,
+    max_codes: int = 25,
+) -> list[str]:
+    """Collect unique canonical instrument IDs from holdings, watchlists, latest daily signals, and stop/TP overrides."""
     out: list[str] = []
     seen: set[str] = set()
 
@@ -151,6 +248,8 @@ def collect_monitor_instruments(db, workspace_id, owner_id, *, stop_loss_prices:
 
     for k in (stop_loss_prices or {}).keys():
         _add(k)
+    for k in (take_profit_prices or {}).keys():
+        _add(k)
     for code in news_entity_linker.collect_focus_codes(db, workspace_id, owner_id, max_codes=max_codes):
         _add(code)
     return out
@@ -162,18 +261,12 @@ def detect_anomalies(
     drop_pct: float = 4.0,
     surge_pct: float = 5.0,
     stop_loss_prices: dict[str, float] | None = None,
+    take_profit_prices: dict[str, float] | None = None,
     industry_lookup: Callable[[str, str | None], str | None] | None = None,
 ) -> list[dict]:
-    """Evaluate real-time quotes against drop/surge/stop-loss rules."""
-    sl_map: dict[str, float] = {}
-    for k, v in (stop_loss_prices or {}).items():
-        if not v or float(v) <= 0:
-            continue
-        raw_k = str(k).strip().upper()
-        if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", raw_k):
-            digits, mkt = raw_k.split(".")
-            raw_k = f"CN:{mkt}:{digits}"
-        sl_map[raw_k] = float(v)
+    """Evaluate real-time quotes against drop/surge/stop-loss/take-profit rules."""
+    sl_map = _normalize_price_map(stop_loss_prices)
+    tp_map = _normalize_price_map(take_profit_prices)
     hits: list[dict] = []
     for q in quotes:
         inst = q["instrument_id"]
@@ -197,6 +290,9 @@ def detect_anomalies(
         sl = sl_map.get(inst)
         if sl is not None and price <= sl:
             hits.append(dict(base, event_kind="stop_loss", threshold=round(sl, 4)))
+        tp = tp_map.get(inst)
+        if tp is not None and price >= tp:
+            hits.append(dict(base, event_kind="take_profit", threshold=round(tp, 4)))
         if chg <= -abs(float(drop_pct)):
             hits.append(dict(base, event_kind="drop", threshold=round(-abs(float(drop_pct)), 2)))
         elif chg >= abs(float(surge_pct)):
@@ -212,6 +308,8 @@ def run_scan(
     drop_pct: float = 4.0,
     surge_pct: float = 5.0,
     stop_loss_prices: dict[str, float] | None = None,
+    take_profit_prices: dict[str, float] | None = None,
+    auto_cost_stop_loss_pct: float | None = None,
     max_codes: int = 25,
     push_webhook: bool = True,
     force: bool = False,
@@ -232,8 +330,22 @@ def run_scan(
             webhook_results=[],
         )
 
+    merged_sl = _normalize_price_map(stop_loss_prices)
+    if auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0:
+        try:
+            cost_basis = resolve_paper_cost_basis(db, space, user)
+            factor = max(0.5, 1.0 - float(auto_cost_stop_loss_pct) / 100.0)
+            for inst, info in cost_basis.items():
+                if inst not in merged_sl and info.get("avg_cost", 0) > 0:
+                    merged_sl[inst] = round(float(info["avg_cost"]) * factor, 4)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Auto cost stop-loss resolution skipped: %s", exc)
+
     instruments = collect_monitor_instruments(
-        db, space, user, stop_loss_prices=stop_loss_prices, max_codes=max_codes
+        db, space, user,
+        stop_loss_prices=merged_sl,
+        take_profit_prices=take_profit_prices,
+        max_codes=max_codes,
     )
     if not instruments:
         return dict(
@@ -260,7 +372,8 @@ def run_scan(
         quotes,
         drop_pct=drop_pct,
         surge_pct=surge_pct,
-        stop_loss_prices=stop_loss_prices,
+        stop_loss_prices=merged_sl,
+        take_profit_prices=take_profit_prices,
         industry_lookup=ind_lookup,
     )
 

@@ -242,6 +242,8 @@ def scan_intraday_signals(req: Request, body: dict | None = None):
             drop_pct=parsed.drop_pct,
             surge_pct=parsed.surge_pct,
             stop_loss_prices=parsed.stop_loss_prices,
+            take_profit_prices=parsed.take_profit_prices,
+            auto_cost_stop_loss_pct=parsed.auto_cost_stop_loss_pct,
             max_codes=parsed.max_codes,
             push_webhook=parsed.push_webhook,
             force=parsed.force,
@@ -249,3 +251,56 @@ def scan_intraday_signals(req: Request, body: dict | None = None):
         audit(db, req, 'intraday_monitor_scan', user, space)
         return reply(req, res, 200)
     return authenticated(req, 'intraday_monitor_scan', task_handler=execute, permission='strategies.manage')
+
+
+@router.get('/api/v1/signals/intraday/logs')
+def list_intraday_logs(req: Request, limit: int = Query(50, ge=1, le=200)):
+    import intraday_monitor
+    def lookup(db, space, user):
+        return reply(req, dict(items=intraday_monitor.list_intraday_logs(db, space, limit=limit)))
+    return authenticated(req, 'intraday_monitor_logs', task_handler=lookup, permission='strategies.read')
+
+
+@router.get('/api/v1/signals/intraday/holdings')
+def list_intraday_holdings(req: Request):
+    import intraday_monitor
+    def lookup(db, space, user):
+        basis = intraday_monitor.resolve_paper_cost_basis(db, space, user)
+        return reply(req, dict(items=list(basis.values())))
+    return authenticated(req, 'intraday_monitor_holdings', task_handler=lookup, permission='strategies.read')
+
+
+@router.get('/api/v1/reports/weekly-review/preview')
+def preview_weekly_review(
+    req: Request,
+    lookback_sessions: int = Query(5, ge=1, le=30),
+    benchmark_code: str = Query('000300', pattern=r'^(000300|000905|000016|000852)$'),
+):
+    import weekly_review
+    def lookup(db, space, user):
+        return reply(req, weekly_review.generate_weekly_review(
+            db, space, user,
+            lookback_sessions=lookback_sessions,
+            benchmark_code=benchmark_code,
+            push_webhook=False,
+        ))
+    return authenticated(req, 'weekly_review_preview', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/reports/weekly-review/run')
+def run_weekly_review(req: Request, body: dict | None = None):
+    import weekly_review
+    try:
+        parsed = weekly_review.WeeklyReviewRequest(**(body or {}))
+    except Exception:
+        return reply(req, status=422, code='INVALID_WEEKLY_REVIEW_REQUEST')
+    def execute(db, space, user):
+        res = weekly_review.generate_weekly_review(
+            db, space, user,
+            lookback_sessions=parsed.lookback_sessions,
+            benchmark_code=parsed.benchmark_code,
+            push_webhook=parsed.push_webhook,
+        )
+        audit(db, req, 'weekly_review_run', user, space)
+        return reply(req, res, 200)
+    return authenticated(req, 'weekly_review_run', task_handler=execute, permission='strategies.manage')

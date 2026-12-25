@@ -106,6 +106,7 @@ def test_webhook_digest_and_schedule_alert_formatting_and_hmac():
         ],
         added=["CN:SH:600519"],
         dropped=["CN:SZ:000001"],
+        dropped_names={"CN:SZ:000001": "平安银行"},
         deployments_triggered=[dict(name="Paper-Auto", status="ok", orders=2)],
     )
     wecom = alert_webhooks.format_digest_payload("wecom", digest)
@@ -116,11 +117,12 @@ def test_webhook_digest_and_schedule_alert_formatting_and_hmac():
     assert "收 ¥1580.50" in content
     assert "UNKNOWN" not in content
     assert "+ 新入选" in content and "600519 贵州茅台" in content
-    assert "- 移出" in content and "000001" in content
+    assert "- 移出" in content and "000001 平安银行" in content
 
     feishu = alert_webhooks.format_digest_payload("feishu", digest)
     assert feishu["msgtype"] == "text"
     assert "E1-QualityValue" in feishu["content"]["text"]
+    assert "移出: 000001 平安银行" in feishu["content"]["text"]
 
     generic = alert_webhooks.format_digest_payload("generic", digest)
     assert generic["event"] == "quantai.daily_signal.digest"
@@ -214,3 +216,36 @@ def test_build_rebalance_plan_and_wecom_checklist_formatting():
     assert "主模拟盘" in md
     assert "卖" in md and "000001 平安银行" in md
     assert "买" in md and "688825 长鑫科技" in md
+
+
+def test_wecom_rebalance_checklist_shows_all_orders_within_byte_limit():
+    orders = [
+        dict(
+            instrument_id=f"CN:SH:600{i:03d}",
+            name=f"样本股{i}",
+            side="SELL" if i <= 2 else "BUY",
+            delta_qty=-1000 if i <= 2 else 1000,
+            notional=95000.0,
+        )
+        for i in range(1, 13)
+    ]
+    wecom = alert_webhooks.format_digest_payload("wecom", dict(
+        as_of="2026-12-25",
+        strategy_name="E1-QualityValue",
+        universe_size=500,
+        signals=[dict(instrument_id=f"CN:SH:600{i:03d}", name=f"样本股{i}", industry="电子", close=20.0, pe_ttm=15.0, roe=0.25) for i in range(1, 11)],
+        added=[],
+        dropped=[],
+        rebalance_plan=dict(
+            reference_equity=1_000_000.0,
+            target_weight_pct=9.5,
+            turnover_pct=25.0,
+            est_total_cost=280.0,
+            orders=orders,
+        ),
+    ))
+    md = wecom["markdown"]["content"]
+    for i in range(1, 13):
+        assert f"600{i:03d} 样本股{i}" in md
+    assert "另有" not in md
+    assert len(md.encode("utf-8")) <= 4096
