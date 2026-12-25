@@ -125,8 +125,8 @@ def compare_strategy_regime_timing(req: Request, strategy_id: UUID, body: dict |
 
     def run_cmp(db, space, user):
         row = db.execute(
-            text("SELECT id, name, kind, params FROM strategies WHERE id=:id AND workspace_id=:s AND owner_id=:u"),
-            dict(id=strategy_id, s=space, u=user),
+            text("SELECT id, name, kind, params FROM strategies WHERE id=:id AND workspace_id=:s"),
+            dict(id=strategy_id, s=space),
         ).first()
         if not row:
             return reply(req, status=404, code='STRATEGY_NOT_FOUND')
