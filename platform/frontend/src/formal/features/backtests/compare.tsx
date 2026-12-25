@@ -8,6 +8,7 @@ import { CompareModals } from './compare-modals'
 import { CompareReportsPanel } from './compare-reports-panel'
 import { CompareRunsPanel } from './compare-runs-panel'
 import { CompareStrategyPanels } from './compare-strategy-panels'
+import { PortfolioAllocatePanel } from './portfolio-allocate-panel'
 
 export function BacktestComparePage() {
   const { tn, tf, t } = useCompareLabels()
@@ -87,6 +88,7 @@ export function BacktestComparePage() {
           onReproduceRun={(row) => void c.reproduceRun(row)}
           onCancelRun={c.cancelRun}
         />
+        <PortfolioAllocatePanel runItems={c.runItems} selected={c.selected} />
         <CompareReportsPanel
           busy={c.busy}
           reports={c.reports}

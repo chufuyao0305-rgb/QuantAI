@@ -95,9 +95,10 @@ S_{\text{live}} &= 0.15 \times 92 + 0.08 \times 86 + 0.07 \times 86 + 0.15 \time
   - 新增 `fundamental_anomalies.py` + `GET /api/v1/fundamentals/anomalies`：基于 5 年 20 季度 PIT 季报湖（严格 `disclosed_at <= as_of` 零前瞻），亚秒级扫描全市场 **5,667 只沪深京 A 股**，精准输出 ROE 骤降 / 净利同比骤降 / 盈利现金流背离 / 高负债跃升 / 净利率下滑 5 大红旗与 2 大正向改善信号（实测检出 `high=3009 / medium=638 / positive=580`）。
 - **AI 投研（`86.00 → 89.00`，+3.00）**：
   - `POST /api/v1/fundamentals/compare`：支持 2–6 只标的 PIT 财报横向对比与可选 DeepSeek 中文综合点评（带离线规则降级）；测试站 `600519 / 000858 / 000002` 实网返回 **200**，`mode='deepseek_live'`，`leader='CN:SH:600519'`，单次费用 **`0.002258 CNY`**。
-- **产品交互及业务闭环（`96.00 → 97.50`，+1.50）**：
-  - 前端 `task-schedules-page.tsx` 补齐 `daily_signal_push` / `weekly_review` 定时参数 `AI简评` / `AI点评` 开关、日报行内 DeepSeek 盘后简评卡片、周度复盘「AI 复盘预览」一键触发与结构化点评展示。
-- **阶段 G 综合加权得分**：`90.035 + 0.15×4.00 + 0.07×4.00 + 0.15×3.00 + 0.05×1.50` = **`91.44 / 100（准 L5）`**。
+- **产品交互及业务闭环（`96.00 → 98.50`，+2.50）**：
+  - 前端 `task-schedules-page.tsx` 补齐 `daily_signal_push` / `weekly_review` 定时参数 `AI简评` / `AI点评` 开关、日报行内 DeepSeek 盘后简评卡片、周度复盘「AI 复盘预览」一键触发与结构化点评展示；
+  - 新增 3 个正式可视化交互面板并完成测试站 Chrome 端到端实测（4 页面均 0 Console 报错）：① `quant/factor-decay-panel.tsx`（因子研究页 8 因子滚动 IC 衰减健康诊断）；② `backtests/portfolio-allocate-panel.tsx`（回测对比页 4 套多策略配权方案与相关性矩阵台）；③ `screening/fundamental-anomalies-panel.tsx`（条件选股页 5,667 股 PIT 财报异动排雷扫描 + 多股横向 DeepSeek 对比卡片）。
+- **阶段 G 综合加权得分**：`90.035 + 0.15×4.00 + 0.07×4.00 + 0.15×3.00 + 0.05×2.50` = **`91.49 / 100（准 L5）`**。
 - **剩余待运行验证项（`U`，决定完整 L5 商业级定级的最后两项）**：① 跨月连续 20+ 交易日无人值守长稳观测（已由 `QuantAI-Test-DailyHealthCheck` 自动累积 `health-history.jsonl`）；② 商业合规数据源接入与北交所历史估值补齐（商用化阶段按需采购）。
 
 ---

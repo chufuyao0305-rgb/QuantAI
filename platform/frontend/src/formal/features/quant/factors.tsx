@@ -3,6 +3,7 @@ import { useLoad, Loadable, Panel } from '../../kit'
 import { FormalPage, Guard } from '../../components'
 import { Button, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
+import { FactorDecayPanel } from './factor-decay-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -39,6 +40,7 @@ export function QuantFactorsPage() {
       }
     >
       <Guard perm="datasets.read">
+        <FactorDecayPanel />
         <Loadable loading={loading} error={error} reload={reload}>
           <Panel title={tf('ui.factorList')} flush testId="quant-factors-panel">
             <Table<FactorRow>

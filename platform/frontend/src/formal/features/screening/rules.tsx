@@ -8,6 +8,7 @@ import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { ACTIVE, errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
 import { CrossSectionScreenPanel } from './cross-section-panel'
+import { FundamentalAnomaliesPanel } from './fundamental-anomalies-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -95,6 +96,7 @@ export function ScreeningRulesPage() {
           <KpiCard label={tf('ui.runActive')} value={items.filter((r) => ACTIVE.includes(r.status)).length} />
         </KpiRow>
         <CrossSectionScreenPanel onSubmitted={reload} />
+        <FundamentalAnomaliesPanel />
         <details style={{ marginBottom: 16 }}>
           <summary className="qa-dim" style={{ cursor: 'pointer', fontSize: 12, marginBottom: 8 }}>
             开发 / 回归测试：旧单快照与合成宇宙规则选股（{t('screenRun')}）
