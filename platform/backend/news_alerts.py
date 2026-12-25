@@ -67,10 +67,11 @@ def annotate(content):
 
 
 class Import(BaseModel,extra='forbid'):
-    source:Literal['fixture','cninfo','eastmoney','cls','wallstreetcn']='fixture'
+    source:Literal['fixture','cninfo','eastmoney','cls','wallstreetcn','watchlist_cninfo']='fixture'
     fixture_version:Literal['synthetic-news-v1','synthetic-news-v2']='synthetic-news-v1'
     code:str|None=Field(default=None,pattern=r'^\d{6}\.(SH|SZ)$')
     limit:int=Field(default=20,ge=1,le=50,strict=True)
+    only_a_share:bool=False
 
     @model_validator(mode='after')
     def valid(self):
@@ -147,7 +148,10 @@ def submit_task(db,space,user,key,operation,inputs):
 def submit_import(db,space,user,key,body):
     lock(db,space)
     if body.source=='fixture': inputs=dict(fixture_version=body.fixture_version,rows=fixtures(body.fixture_version),synthetic=True,external_calls=0)
-    else: inputs=dict(source=body.source,code=body.code,limit=body.limit,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
+    else:
+        inputs=dict(source=body.source,code=body.code,limit=body.limit,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
+        if body.only_a_share:
+            inputs['only_a_share']=True
     identifier,created=submit_task(db,space,user,key,'news_import',inputs)
     if created: db.execute(text('INSERT INTO news_imports VALUES (:id,CAST(:i AS jsonb),:h)'),dict(id=identifier,i=encoded(inputs),h=digest(inputs)))
     return identifier,created
@@ -208,22 +212,52 @@ def topics(db, space, user, as_of=None):
                 as_of=cutoff.isoformat(), synthetic=synthetic)
 
 
-def public_rows(source,code,limit,retrieved,fetch=None):
-    """Fetch a bounded public page and shape it like fixture rows (summary and link only)."""
-    if fetch is None:
+def public_rows(source,code,limit,retrieved,fetch=None,*,db=None,workspace_id=None,owner_id=None,only_a_share=False,catalog=None):
+    """Fetch a bounded public page and shape it like fixture rows (summary and link only).
+
+    Automatically links mentioned A-share stocks (`instruments`) from title/summary using
+    the local instruments catalog, supports `only_a_share` noise filtering on broad
+    telegraph streams, and supports `watchlist_cninfo` batch announcement sync for focus stocks.
+    """
+    import news_entity_linker
+
+    if source=='watchlist_cninfo':
         import public_news
-        fetch=public_news.fetch
+        focus_codes=news_entity_linker.collect_focus_codes(db,workspace_id,owner_id,max_codes=15) if db is not None else []
+        if not focus_codes:
+            return []
+        per_stock=max(1,min(3,limit))
+        batch_fetcher=(lambda c, lim: fetch('cninfo', c, lim)) if fetch is not None else None
+        raw_items=public_news.cninfo_announcements_batch(focus_codes,limit_per_stock=per_stock,fetcher=batch_fetcher).get('items',[])[:limit]
+    else:
+        if fetch is None:
+            import public_news
+            fetch=public_news.fetch
+        raw_items=fetch(source,code,limit)
+
+    cat=catalog if catalog is not None else news_entity_linker.get_catalog(db=db,workspace_id=workspace_id)
     rows=[]
-    for raw in fetch(source,code,limit):
-        published=aware(raw['published_at'])
-        # cninfo only dates announcements; treat them as known by the end of that day, never after retrieval.
-        date_only=source=='cninfo' and (published.hour,published.minute,published.second)==(0,0,0)
-        available=published.replace(hour=23,minute=59,second=59) if date_only else published
+    for raw in raw_items:
+        raw_published=aware(raw['published_at'])
+        # CNINFO evening disclosures carry next-day announcement dates (00:00:00+08:00);
+        # once retrieved from the public site, the announcement is already public as of `retrieved`.
+        eff_source=raw.get('source_id') or ('cninfo' if source=='watchlist_cninfo' else source)
+        date_only=eff_source=='cninfo' and (raw_published.hour,raw_published.minute,raw_published.second)==(0,0,0)
+        published=min(raw_published,retrieved)
+        available=raw_published.replace(hour=23,minute=59,second=59) if date_only else raw_published
         available=max(published,min(available,retrieved))
-        summary=raw['summary'] or ''
+        summary=raw.get('summary') or ''
+        linked=news_entity_linker.extract_instruments(
+            raw.get('title') or '',
+            summary,
+            existing=raw.get('instruments') or [],
+            catalog=cat,
+        )
+        if only_a_share and source in ('cls','wallstreetcn') and not linked:
+            continue
         content=dict(title={'zh':raw['title'],'en':raw['title']},summary={'zh':summary,'en':summary},body=None,
-                     rights='summary_link_only',instruments=raw['instruments'],origin=PUBLIC_ORIGIN,language='zh',provider=raw['source_id'])
-        rows.append(dict(content=content,source=dict(source_id=raw['source_id'],canonical_uri=raw['url'],
+                     rights='summary_link_only',instruments=linked,origin=PUBLIC_ORIGIN,language='zh',provider=eff_source)
+        rows.append(dict(content=content,source=dict(source_id=eff_source,canonical_uri=raw['url'],
                                                      published_at=published.isoformat(),available_at=available.isoformat())))
     return rows
 
@@ -234,15 +268,22 @@ def import_news(db,task,fetch=None):
     if digest(r.inputs)!=r.sha256 or r.sha256!=r.input_hash or not public and r.inputs['rows']!=fixtures(r.inputs['fixture_version']): raise ValueError('NEWS_IMPORT_INTEGRITY')
     if public:
         retrieved=datetime.now(UTC)
-        try: rows=public_rows(r.inputs['source'],r.inputs['code'],r.inputs['limit'],retrieved,fetch)
+        try:
+            rows=public_rows(
+                r.inputs['source'],r.inputs['code'],r.inputs['limit'],retrieved,fetch,
+                db=db,workspace_id=r.workspace_id,owner_id=r.owner_id,
+                only_a_share=bool(r.inputs.get('only_a_share',False)),
+            )
         except ValueError as error: raise ValueError(str(error) if str(error).startswith('NEWS_') else 'NEWS_FETCH_FAILED') from None
     else: rows=r.inputs['rows']
     lock(db,r.workspace_id)
-    added=added_sources=0;members=[]
+    added=added_sources=linked_items=0;members=[];high_impact_new=[]
     for entry in rows:
         content=entry['content'];annotation=annotate(content);fingerprint=digest(content)
         if content['rights']=='summary_link_only' and content['body'] is not None: raise ValueError('NEWS_RETENTION_INVALID')
+        if content.get('instruments'): linked_items+=1
         identifier=db.scalar(text('INSERT INTO news_items(workspace_id,owner_id,content,sha256,annotation,annotation_sha256) VALUES (:s,:u,CAST(:c AS jsonb),:h,CAST(:a AS jsonb),:ah) ON CONFLICT(workspace_id,owner_id,sha256) DO NOTHING RETURNING id'),dict(s=r.workspace_id,u=r.owner_id,c=encoded(content),h=fingerprint,a=encoded(annotation),ah=digest(annotation)))
+        is_new=bool(identifier)
         if identifier: added+=1
         else: identifier=db.scalar(text('SELECT id FROM news_items WHERE workspace_id=:s AND owner_id=:u AND sha256=:h'),dict(s=r.workspace_id,u=r.owner_id,h=fingerprint))
         source=entry['source']
@@ -254,7 +295,24 @@ def import_news(db,task,fetch=None):
         item(db,r.workspace_id,r.owner_id,identifier)
         db.execute(text('INSERT INTO news_import_members VALUES (:t,:s) ON CONFLICT DO NOTHING'),dict(t=task,s=source_id))
         members.append(dict(item_id=str(identifier),source_id=str(source_id)))
-    if public: return dict(kind='public_news_import',source=r.inputs['source'],code=r.inputs['code'],fetched=len(rows),added_items=added,added_sources=added_sources,members=members,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
+        if is_new and public and r.inputs.get('source')=='watchlist_cninfo':
+            import news_events
+            ev=news_events.classify_event(content['title']['zh'],content['summary']['zh'],source['source_id'])
+            if ev.get('impact_level')=='high':
+                high_impact_new.append(dict(
+                    title=content['title']['zh'],
+                    url=source['canonical_uri'],
+                    instruments=content.get('instruments') or [],
+                    event_type=ev['event_type'],
+                    event_label_zh=ev['event_label_zh'],
+                ))
+    if high_impact_new:
+        try:
+            import alert_webhooks
+            alert_webhooks.dispatch_news_events(db,r.workspace_id,high_impact_new)
+        except Exception:
+            pass
+    if public: return dict(kind='public_news_import',source=r.inputs['source'],code=r.inputs['code'],fetched=len(rows),linked_items=linked_items,added_items=added,added_sources=added_sources,high_impact_pushed=len(high_impact_new),members=members,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
     return dict(kind='synthetic_news_import',fixture_version=r.inputs['fixture_version'],added_items=added,added_sources=added_sources,members=members,synthetic=True,external_calls=0)
 
 

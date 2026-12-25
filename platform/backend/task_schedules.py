@@ -12,7 +12,7 @@ import tasks
 KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push")
 ALERT_RULE_LIMIT = 10
 ALERT_ACCOUNT_LIMIT = 20
-NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney")
+NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney", "watchlist_cninfo")
 PER_STOCK_NEWS = ("cninfo", "eastmoney")
 CODE_PATTERN = re.compile(r"^(?:(?:60|68)[0-9]{4}[.]SH|(?:00|30)[0-9]{4}[.]SZ)$")
 
@@ -66,10 +66,13 @@ def validate_params(kind, params, *, enabled, days=None):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return {}, 0
     if kind == "news_import":
+        if set(params) - {"source", "limit", "code", "only_a_share"}:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
         source = params.get("source", "cls")
         limit = params.get("limit", 20)
         code = params.get("code")
-        if source not in NEWS_SOURCES or type(limit) is not int or not 1 <= limit <= 50:
+        only_a_share = params.get("only_a_share", False)
+        if source not in NEWS_SOURCES or type(limit) is not int or not 1 <= limit <= 50 or type(only_a_share) is not bool:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         if (source in PER_STOCK_NEWS) != (code is not None):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
@@ -78,6 +81,8 @@ def validate_params(kind, params, *, enabled, days=None):
         cleaned = dict(source=source, limit=limit)
         if code is not None:
             cleaned["code"] = code
+        if only_a_share:
+            cleaned["only_a_share"] = True
         if enabled and source in PER_STOCK_NEWS and not code:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return cleaned, 0
@@ -447,7 +452,12 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                 task, _ = tasks.submit(db, space, user, key, None, source="fixture")
         elif kind == "news_import":
             import news_alerts
-            body = news_alerts.Import(source=params["source"], code=params.get("code"), limit=params.get("limit", 20))
+            body = news_alerts.Import(
+                source=params["source"],
+                code=params.get("code"),
+                limit=params.get("limit", 20),
+                only_a_share=bool(params.get("only_a_share", False)),
+            )
             task, _ = news_alerts.submit_import(db, space, user, key, body)
         elif kind == "online_sync":
             task = _enqueue_online(db, space, user, key, params.get("provider_code"))

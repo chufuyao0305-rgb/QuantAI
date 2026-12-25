@@ -474,3 +474,68 @@ def dispatch_schedule_alert(db, space, kind: str, outcome: str, *, opener=None) 
         outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
     return outcomes
 
+
+def format_news_events_payload(channel: str, events: list[dict], source_label: str = "焦点股巨潮公告") -> dict:
+    """Format high-impact focus-stock announcements for WeCom, Feishu, or Generic JSON."""
+    items = events[:8]
+    if channel == "wecom":
+        parts = [
+            f"### QuantAI {source_label} · 重大事件速递",
+            f"<font color=\"comment\">新发现 {len(events)} 条高优先级公告（展示前 {len(items)} 条）</font>",
+        ]
+        rows = []
+        for idx, ev in enumerate(items, 1):
+            codes = "、".join(_short_code(c) for c in (ev.get("instruments") or [])[:3]) or "全市场"
+            label = ev.get("event_label_zh") or ev.get("event_type") or "公告"
+            color = "warning" if ev.get("event_type") == "risk_regulatory" else "info"
+            title = str(ev.get("title") or "")[:64]
+            url = ev.get("url") or ""
+            link = f"[{title}]({url})" if url else title
+            rows.append(f"> {idx}. <font color=\"{color}\">[{label}]</font> **{codes}** · {link}")
+        parts.append("\n".join(rows))
+        parts.append("<font color=\"comment\">注：来源于公开信息披露，仅作量化风控研究参考。</font>")
+        return {"msgtype": "markdown", "markdown": {"content": "\n\n".join(parts)}}
+
+    lines = [f"[QuantAI {source_label}] 新发现 {len(events)} 条高优先级公告"]
+    for idx, ev in enumerate(items, 1):
+        codes = ",".join(_short_code(c) for c in (ev.get("instruments") or [])[:3]) or "全市场"
+        label = ev.get("event_label_zh") or ev.get("event_type") or "公告"
+        lines.append(f"{idx}. [{label}] {codes} {str(ev.get('title') or '')[:64]} {ev.get('url') or ''}".strip())
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
+    return {"event": "quantai.news.high_impact", "source": source_label, "items": items}
+
+
+def dispatch_news_events(db, space, events: list[dict], *, source_label: str = "焦点股巨潮公告", opener=None) -> list[dict]:
+    """Best-effort push of newly ingested high-impact focus-stock announcements."""
+    if not events:
+        return []
+    rows = db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+    if not rows:
+        return []
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = _post_json(
+                row.url,
+                format_news_events_payload(row.channel, events, source_label=source_label),
+                row.secret,
+                opener=opener,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+            LOG.warning("News event webhook %s failed: %s", row.id, detail)
+        db.execute(
+            text("""
+                UPDATE alert_webhooks
+                SET last_status=:st, last_error=:err, last_sent_at=now()
+                WHERE id=:id
+            """),
+            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
+        )
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+

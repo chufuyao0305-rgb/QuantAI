@@ -87,15 +87,36 @@ def _identity(code):
     return match[1], match[2], f"CN:{match[2]}:{match[1]}"
 
 
+_CNINFO_ORG_CACHE: dict[str, object] = {"ts": 0.0, "by_code": {}}
+
+
+def _cninfo_org_id(digits: str) -> str:
+    import time
+
+    now = time.monotonic()
+    by_code: dict[str, str] = _CNINFO_ORG_CACHE["by_code"]  # type: ignore[assignment]
+    if not by_code or (now - float(_CNINFO_ORG_CACHE["ts"])) > 3600.0:
+        stocks = _json(_get("https://www.cninfo.com.cn/new/data/szse_stock.json",
+                            {"Referer": "https://www.cninfo.com.cn/"})).get("stockList")
+        if not isinstance(stocks, list):
+            raise Rejected("NEWS_RESPONSE_REJECTED")
+        fresh = {
+            str(s.get("code")): str(s.get("orgId"))
+            for s in stocks
+            if isinstance(s, dict) and isinstance(s.get("code"), str) and isinstance(s.get("orgId"), str) and s.get("orgId")
+        }
+        _CNINFO_ORG_CACHE["by_code"] = fresh
+        _CNINFO_ORG_CACHE["ts"] = now
+        by_code = fresh
+    org = by_code.get(digits)
+    if not org:
+        raise Rejected("NEWS_SYMBOL_UNKNOWN")
+    return org
+
+
 def cninfo(code, limit):
     digits, market, instrument = _identity(code)
-    stocks = _json(_get("https://www.cninfo.com.cn/new/data/szse_stock.json",
-                        {"Referer": "https://www.cninfo.com.cn/"})).get("stockList")
-    if not isinstance(stocks, list):
-        raise Rejected("NEWS_RESPONSE_REJECTED")
-    org = next((s.get("orgId") for s in stocks if isinstance(s, dict) and s.get("code") == digits), None)
-    if not isinstance(org, str) or not org:
-        raise Rejected("NEWS_SYMBOL_UNKNOWN")
+    org = _cninfo_org_id(digits)
     form = urlencode(dict(stock=f"{digits},{org}", tabName="fulltext", pageSize=str(limit), pageNum="1",
                           column="szse" if market == "SZ" else "sse", category="", plate="", seDate="",
                           searchkey="", secid="", sortName="", sortType="", isHLtitle="true")).encode()

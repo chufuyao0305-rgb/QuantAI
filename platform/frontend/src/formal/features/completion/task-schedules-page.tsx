@@ -167,44 +167,71 @@ export function TaskSchedulesPage() {
                     if (row.kind === 'news_import') {
                       const source = String(params.source ?? 'cls')
                       const perStock = source === 'cninfo' || source === 'eastmoney'
+                      const isStream = source === 'cls' || source === 'wallstreetcn'
+                      const onlyAShare = Boolean(params.only_a_share)
                       return (
-                        <div className="formal-toolbar">
-                          <Select
-                            style={{ width: 130 }}
-                            value={source}
-                            disabled={saving !== undefined}
-                            aria-label={t('completion.schedule.newsSource')}
-                            onChange={(value) => {
-                              const key = scheduleKey(row)
-                              const next: Record<string, unknown> = { ...paramsOf(row), source: value }
-                              if (value !== 'cninfo' && value !== 'eastmoney') delete next.code
-                              setDrafts((current) => ({ ...current, [key]: next }))
-                            }}
-                            options={['cls', 'wallstreetcn', 'cninfo', 'eastmoney'].map((value) => ({ value, label: value }))}
-                          />
-                          {perStock && (
-                            <Input
-                              style={{ width: 110 }}
-                              placeholder="600519.SH"
+                        <div>
+                          <div className="formal-toolbar">
+                            <Select
+                              style={{ width: 155 }}
+                              value={source}
                               disabled={saving !== undefined}
-                              aria-label={t('completion.schedule.newsCode')}
-                              value={String(params.code ?? '')}
-                              onChange={(e) => setParam(row, 'code', e.target.value.trim().toUpperCase() || undefined)}
+                              aria-label={t('completion.schedule.newsSource')}
+                              onChange={(value) => {
+                                const key = scheduleKey(row)
+                                const next: Record<string, unknown> = { ...paramsOf(row), source: value }
+                                if (value !== 'cninfo' && value !== 'eastmoney') delete next.code
+                                if (value !== 'cls' && value !== 'wallstreetcn') delete next.only_a_share
+                                setDrafts((current) => ({ ...current, [key]: next }))
+                              }}
+                              options={[
+                                { value: 'watchlist_cninfo', label: '焦点股巨潮公告' },
+                                { value: 'cls', label: '财联社电报' },
+                                { value: 'wallstreetcn', label: '华尔街见闻' },
+                                { value: 'cninfo', label: '巨潮单股公告' },
+                                { value: 'eastmoney', label: '东财单股新闻' },
+                              ]}
                             />
-                          )}
-                          <Input
-                            style={{ width: 70 }}
-                            type="number"
-                            min={1}
-                            max={50}
-                            disabled={saving !== undefined}
-                            aria-label={t('completion.schedule.newsLimit')}
-                            value={Number(params.limit ?? 20)}
-                            onChange={(e) => setParam(row, 'limit', Number(e.target.value) || 20)}
-                          />
-                          <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
-                            {t('completion.scheduleSaveParams')}
-                          </Button>
+                            {perStock && (
+                              <Input
+                                style={{ width: 110 }}
+                                placeholder="600519.SH"
+                                disabled={saving !== undefined}
+                                aria-label={t('completion.schedule.newsCode')}
+                                value={String(params.code ?? '')}
+                                onChange={(e) => setParam(row, 'code', e.target.value.trim().toUpperCase() || undefined)}
+                              />
+                            )}
+                            <Input
+                              style={{ width: 66 }}
+                              type="number"
+                              min={1}
+                              max={50}
+                              disabled={saving !== undefined}
+                              aria-label={t('completion.schedule.newsLimit')}
+                              value={Number(params.limit ?? 20)}
+                              onChange={(e) => setParam(row, 'limit', Number(e.target.value) || 20)}
+                            />
+                            {isStream && (
+                              <Space size={4}>
+                                <Switch
+                                  size="small"
+                                  checked={onlyAShare}
+                                  disabled={saving !== undefined}
+                                  onChange={(checked) => setParam(row, 'only_a_share', checked)}
+                                />
+                                <span className="qa-small">仅A股</span>
+                              </Space>
+                            )}
+                            <Button size="small" disabled={saving !== undefined} onClick={() => void save(row, { params })}>
+                              {t('completion.scheduleSaveParams')}
+                            </Button>
+                          </div>
+                          <div className="qa-dim qa-small">
+                            {source === 'watchlist_cninfo'
+                              ? '自动聚合模拟盘持仓、自选股与策略入选股拉取巨潮公告，发现监管/业绩/重组等高危重大公告自动推送 Webhook。'
+                              : '入库时自动识别标题/摘要中的 A 股代码与简称并关联至个股与预警；勾选「仅A股」可过滤无关社会杂讯。'}
+                          </div>
                         </div>
                       )
                     }
