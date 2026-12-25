@@ -20,6 +20,38 @@ type SignalItem = {
   debt_to_assets?: number | null
   fundamental_disclosed_at?: string | null
 }
+type RebalanceOrder = {
+  instrument_id: string
+  name: string
+  industry?: string
+  side: 'BUY' | 'SELL'
+  close?: number | null
+  current_qty: number
+  target_qty: number
+  delta_qty: number
+  target_weight: number
+  notional: number
+  est_cost: number
+}
+type RebalancePlan = {
+  as_of?: string
+  reference_mode?: string
+  account_name?: string | null
+  reference_equity?: number
+  cash_buffer_pct?: number
+  target_count?: number
+  target_weight_pct?: number
+  buy_orders?: number
+  sell_orders?: number
+  buy_notional?: number
+  sell_notional?: number
+  turnover_pct?: number
+  est_commission?: number
+  est_stamp_duty?: number
+  est_transfer_fee?: number
+  est_total_cost?: number
+  orders?: RebalanceOrder[]
+}
 type SignalDigest = {
   id: string
   as_of: string
@@ -31,6 +63,7 @@ type SignalDigest = {
   signals: SignalItem[]
   added: string[]
   dropped: string[]
+  rebalance_plan?: RebalancePlan
   webhook_results: { webhook_id: string; name?: string; channel: string; ok: boolean; detail: string }[]
   created_at: string | null
 }
@@ -409,6 +442,62 @@ export function TaskSchedulesPage() {
               rowKey="id"
               pagination={{ pageSize: 5 }}
               dataSource={digests.data?.items ?? []}
+              expandable={{
+                rowExpandable: (r) => Boolean(r.rebalance_plan?.orders?.length),
+                expandedRowRender: (r) => {
+                  const rb = r.rebalance_plan
+                  if (!rb?.orders?.length) return null
+                  return (
+                    <div style={{ padding: '4px 8px' }}>
+                      <div className="qa-small" style={{ marginBottom: 8 }}>
+                        <strong>调仓执行清单</strong> ·{' '}
+                        {rb.account_name ? `绑定模拟盘：${rb.account_name}` : '参考组合：¥100万模型'} ·
+                        基准权益 ¥{((rb.reference_equity ?? 0) / 10000).toFixed(2)}万 ·
+                        单票目标权重 {(rb.target_weight_pct ?? 0).toFixed(1)}%（保留 {(rb.cash_buffer_pct ?? 5).toFixed(0)}% 现金缓冲） ·
+                        预估单边换手 {(rb.turnover_pct ?? 0).toFixed(2)}% ·
+                        预估交易费 ¥{(rb.est_total_cost ?? 0).toFixed(2)}（佣金 ¥{(rb.est_commission ?? 0).toFixed(2)} + 印花税 ¥{(rb.est_stamp_duty ?? 0).toFixed(2)}）
+                      </div>
+                      <Table<RebalanceOrder>
+                        size="small"
+                        rowKey={(o) => `${o.side}-${o.instrument_id}`}
+                        pagination={false}
+                        dataSource={rb.orders}
+                        columns={[
+                          {
+                            title: '方向',
+                            dataIndex: 'side',
+                            width: 70,
+                            render: (s: 'BUY' | 'SELL') => (
+                              <Tag color={s === 'BUY' ? 'green' : 'orange'}>{s === 'BUY' ? '买入' : '卖出'}</Tag>
+                            ),
+                          },
+                          {
+                            title: '标的',
+                            render: (_, o) => (
+                              <span>
+                                <strong>{o.instrument_id.replace(/^CN:(SH|SZ|BJ):/, '')}</strong> {o.name}
+                                {o.industry && o.industry !== 'UNKNOWN' ? <Tag style={{ marginLeft: 6 }}>{o.industry}</Tag> : null}
+                              </span>
+                            ),
+                          },
+                          { title: '收盘价', dataIndex: 'close', width: 90, render: (v) => (v != null ? `¥${Number(v).toFixed(2)}` : '—') },
+                          { title: '现持仓', dataIndex: 'current_qty', width: 90, render: (v) => `${Number(v).toLocaleString()}股` },
+                          { title: '目标持仓', dataIndex: 'target_qty', width: 95, render: (v) => `${Number(v).toLocaleString()}股` },
+                          {
+                            title: '建议买卖',
+                            dataIndex: 'delta_qty',
+                            width: 100,
+                            render: (v) => `${Number(v) > 0 ? '+' : ''}${Number(v).toLocaleString()}股`,
+                          },
+                          { title: '目标权重', dataIndex: 'target_weight', width: 90, render: (v) => `${(Number(v) * 100).toFixed(1)}%` },
+                          { title: '预估金额', dataIndex: 'notional', width: 110, render: (v) => `¥${(Number(v) / 10000).toFixed(2)}万` },
+                          { title: '预估费用', dataIndex: 'est_cost', width: 90, render: (v) => `¥${Number(v).toFixed(2)}` },
+                        ]}
+                      />
+                    </div>
+                  )
+                },
+              }}
               columns={[
                 { title: '基准收盘日', dataIndex: 'as_of', width: 110 },
                 {
@@ -426,7 +515,8 @@ export function TaskSchedulesPage() {
                     <Space size={[4, 4]} wrap>
                       {(r.signals ?? []).slice(0, 6).map((s) => (
                         <Tag key={s.instrument_id} color="blue">
-                          {s.instrument_id.replace('CN:', '')} {s.name}
+                          {s.instrument_id.replace(/^CN:(SH|SZ|BJ):/, '')} {s.name}
+                          {s.industry && s.industry !== 'UNKNOWN' ? ` [${s.industry}]` : ''}
                           {s.roe != null ? ` · ROE ${(s.roe * 100).toFixed(1)}%` : ''}
                           {s.pe_ttm != null ? ` · PE ${s.pe_ttm.toFixed(1)}` : ''}
                         </Tag>
@@ -436,15 +526,28 @@ export function TaskSchedulesPage() {
                   ),
                 },
                 {
-                  title: '调仓变动',
-                  width: 150,
-                  render: (_, r) => (
-                    <Space size={4} wrap>
-                      {r.added?.length > 0 && <Tag color="green">+{r.added.length} 新入选</Tag>}
-                      {r.dropped?.length > 0 && <Tag color="orange">-{r.dropped.length} 移出</Tag>}
-                      {!r.added?.length && !r.dropped?.length && <span className="qa-dim">首次/无变动</span>}
-                    </Space>
-                  ),
+                  title: '调仓清单与预估成本',
+                  width: 220,
+                  render: (_, r) => {
+                    const rb = r.rebalance_plan
+                    if (rb?.orders?.length) {
+                      return (
+                        <Space size={4} wrap>
+                          {(rb.buy_orders ?? 0) > 0 && <Tag color="green">买 {rb.buy_orders} 笔</Tag>}
+                          {(rb.sell_orders ?? 0) > 0 && <Tag color="orange">卖 {rb.sell_orders} 笔</Tag>}
+                          <Tag>换手 {(rb.turnover_pct ?? 0).toFixed(1)}%</Tag>
+                          <Tag>费 ¥{(rb.est_total_cost ?? 0).toFixed(0)}</Tag>
+                        </Space>
+                      )
+                    }
+                    return (
+                      <Space size={4} wrap>
+                        {r.added?.length > 0 && <Tag color="green">+{r.added.length} 新入选</Tag>}
+                        {r.dropped?.length > 0 && <Tag color="orange">-{r.dropped.length} 移出</Tag>}
+                        {!r.added?.length && !r.dropped?.length && <span className="qa-dim">首次/无变动</span>}
+                      </Space>
+                    )
+                  },
                 },
                 {
                   title: 'Webhook 推送',

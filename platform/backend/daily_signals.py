@@ -44,10 +44,155 @@ def _serialize_digest(row) -> dict:
         signals=_j(row.signals, []),
         added=_j(row.added, []),
         dropped=_j(row.dropped, []),
+        rebalance_plan=_j(getattr(row, "rebalance_plan", None), {}),
         deployments_triggered=_j(row.deployments_triggered, []),
         webhook_results=_j(row.webhook_results, []),
         status=row.status,
         created_at=row.created_at.isoformat() if row.created_at else None,
+    )
+
+
+def _a_share_target_qty(instrument_id: str, budget: float, price: float) -> int:
+    """Compute A-share compliant lot-rounded share count (100-share board lot; STAR 688 min 200)."""
+    if price <= 0 or budget <= 0:
+        return 0
+    raw_lots = int(budget // (price * 100.0))
+    qty = raw_lots * 100
+    digits = str(instrument_id).split(":")[-1]
+    if digits.startswith("688") and 0 < qty < 200:
+        return 0
+    return qty
+
+
+def _estimate_trade_fees(side: str, notional: float) -> tuple[float, float, float]:
+    """A-share 2026 standard fee schedule: 0.025% commission (min 5 CNY), 0.05% sell stamp duty, 0.001% transfer."""
+    if notional <= 0:
+        return 0.0, 0.0, 0.0
+    commission = max(5.0, notional * 0.00025)
+    stamp_duty = notional * 0.0005 if side == "SELL" else 0.0
+    transfer_fee = notional * 0.00001
+    return round(commission, 2), round(stamp_duty, 2), round(transfer_fee, 2)
+
+
+def build_rebalance_plan(
+    signals: list[dict],
+    *,
+    as_of: str,
+    reference_equity: float = 1_000_000.0,
+    current_positions: dict[str, int] | None = None,
+    dropped_meta: dict[str, dict] | None = None,
+    reference_mode: str = "model_1m",
+    account_name: str | None = None,
+    cash_buffer_ratio: float = 0.05,
+) -> dict:
+    """Generate an actionable A-share rebalance checklist with target weights, lot-rounded orders, turnover & fees."""
+    equity = max(0.0, float(reference_equity or 0.0))
+    investable = equity * max(0.0, min(1.0, 1.0 - float(cash_buffer_ratio)))
+    priced_signals = [s for s in (signals or []) if s.get("instrument_id") and (s.get("close") or 0) > 0]
+    n_targets = len(priced_signals)
+    target_weight = round((1.0 - cash_buffer_ratio) / n_targets, 6) if n_targets > 0 else 0.0
+    per_budget = investable / n_targets if n_targets > 0 else 0.0
+
+    cur_pos = {str(k): int(v) for k, v in (current_positions or {}).items() if int(v) > 0}
+    target_by_id: dict[str, dict] = {}
+    for s in priced_signals:
+        inst = str(s["instrument_id"])
+        close = float(s["close"])
+        t_qty = _a_share_target_qty(inst, per_budget, close)
+        target_by_id[inst] = dict(
+            instrument_id=inst,
+            name=str(s.get("name") or ""),
+            industry=str(s.get("industry") or ""),
+            close=round(close, 4),
+            target_qty=t_qty,
+            target_weight=target_weight,
+        )
+
+    orders: list[dict] = []
+    buy_notional = 0.0
+    sell_notional = 0.0
+    total_comm = 0.0
+    total_stamp = 0.0
+    total_transfer = 0.0
+
+    # 1. Sells first (dropped positions or trimmed holdings)
+    extra_meta = dropped_meta or {}
+    for inst, cur_qty in sorted(cur_pos.items()):
+        tgt = target_by_id.get(inst)
+        t_qty = tgt["target_qty"] if tgt is not None else 0
+        if t_qty < cur_qty:
+            delta = cur_qty - t_qty
+            meta = tgt or extra_meta.get(inst) or {}
+            close = float(meta.get("close") or 0.0)
+            notional = round(delta * close, 2)
+            comm, stamp, xfer = _estimate_trade_fees("SELL", notional)
+            sell_notional += notional
+            total_comm += comm
+            total_stamp += stamp
+            total_transfer += xfer
+            orders.append(dict(
+                instrument_id=inst,
+                name=str(meta.get("name") or ""),
+                industry=str(meta.get("industry") or ""),
+                side="SELL",
+                close=round(close, 4) if close else None,
+                current_qty=cur_qty,
+                target_qty=t_qty,
+                delta_qty=-delta,
+                target_weight=tgt["target_weight"] if tgt is not None else 0.0,
+                notional=notional,
+                est_cost=round(comm + stamp + xfer, 2),
+            ))
+
+    # 2. Buys (new entries or top-ups)
+    for s in priced_signals:
+        inst = str(s["instrument_id"])
+        tgt = target_by_id[inst]
+        cur_qty = cur_pos.get(inst, 0)
+        t_qty = tgt["target_qty"]
+        if t_qty > cur_qty:
+            delta = t_qty - cur_qty
+            close = tgt["close"]
+            notional = round(delta * close, 2)
+            comm, stamp, xfer = _estimate_trade_fees("BUY", notional)
+            buy_notional += notional
+            total_comm += comm
+            total_stamp += stamp
+            total_transfer += xfer
+            orders.append(dict(
+                instrument_id=inst,
+                name=tgt["name"],
+                industry=tgt["industry"],
+                side="BUY",
+                close=close,
+                current_qty=cur_qty,
+                target_qty=t_qty,
+                delta_qty=delta,
+                target_weight=tgt["target_weight"],
+                notional=notional,
+                est_cost=round(comm + stamp + xfer, 2),
+            ))
+
+    turnover_ratio = ((buy_notional + sell_notional) / (2.0 * equity)) if equity > 0 else 0.0
+    est_total = round(total_comm + total_stamp + total_transfer, 2)
+    return dict(
+        as_of=as_of,
+        reference_mode=reference_mode,
+        account_name=account_name,
+        reference_equity=round(equity, 2),
+        cash_buffer_pct=round(cash_buffer_ratio * 100.0, 2),
+        target_count=n_targets,
+        target_weight_pct=round(target_weight * 100.0, 2),
+        buy_orders=sum(1 for o in orders if o["side"] == "BUY"),
+        sell_orders=sum(1 for o in orders if o["side"] == "SELL"),
+        buy_notional=round(buy_notional, 2),
+        sell_notional=round(sell_notional, 2),
+        turnover_pct=round(turnover_ratio * 100.0, 2),
+        est_commission=round(total_comm, 2),
+        est_stamp_duty=round(total_stamp, 2),
+        est_transfer_fee=round(total_transfer, 2),
+        est_total_cost=est_total,
+        orders=orders,
     )
 
 
@@ -238,7 +383,7 @@ def evaluate_strategy_on_lake(
     )
 
 
-def _previous_signal_ids(db, space, strategy_id: UUID, current_as_of: str) -> list[str]:
+def _previous_signal_rows(db, space, strategy_id: UUID, current_as_of: str) -> list[dict]:
     prev = db.execute(
         text("""
             SELECT signals FROM daily_signal_digests
@@ -251,7 +396,54 @@ def _previous_signal_ids(db, space, strategy_id: UUID, current_as_of: str) -> li
     if not prev or not prev.signals:
         return []
     raw = prev.signals if isinstance(prev.signals, list) else json.loads(prev.signals)
-    return [str(x.get("instrument_id")) for x in raw if isinstance(x, dict) and x.get("instrument_id")]
+    return [x for x in raw if isinstance(x, dict) and x.get("instrument_id")]
+
+
+def _resolve_rebalance_context(db, space, user, strategy_id: UUID, prev_rows: list[dict]) -> dict:
+    """Resolve real linked paper account equity & holdings, or fall back to 1M CNY model portfolio."""
+    try:
+        dep = db.execute(
+            text("""
+                SELECT account_id FROM strategy_deployments
+                WHERE workspace_id=:s AND owner_id=:u AND strategy_id=:sid AND status='active'
+                ORDER BY created_at DESC LIMIT 1
+            """),
+            dict(s=space, u=user, sid=strategy_id),
+        ).first()
+        if dep is not None:
+            import paper
+            acct = paper.read(db, space, user, dep.account_id)
+            cur_pos = {
+                str(p["instrument"]): int(p["quantity"])
+                for p in (acct.get("positions") or [])
+                if int(p.get("quantity") or 0) > 0
+            }
+            return dict(
+                reference_equity=float(acct.get("equity") or 1_000_000.0),
+                current_positions=cur_pos,
+                reference_mode="linked_account",
+                account_name=str(acct.get("name") or ""),
+            )
+    except Exception:
+        pass
+
+    # Model 1M CNY portfolio: assume prior session's signals were held at equal 95%/N weight
+    model_equity = 1_000_000.0
+    model_pos: dict[str, int] = {}
+    priced_prev = [r for r in prev_rows if (r.get("close") or 0) > 0]
+    if priced_prev:
+        per_budget = (model_equity * 0.95) / len(priced_prev)
+        for r in priced_prev:
+            inst = str(r["instrument_id"])
+            qty = _a_share_target_qty(inst, per_budget, float(r["close"]))
+            if qty > 0:
+                model_pos[inst] = qty
+    return dict(
+        reference_equity=model_equity,
+        current_positions=model_pos,
+        reference_mode="model_1m",
+        account_name=None,
+    )
 
 
 def run_pipeline(
@@ -326,10 +518,23 @@ def run_pipeline(
             strat, as_of=as_of, universe_size=universe_size, top_n=top_n
         )
         cur_ids = [x["instrument_id"] for x in eval_res["signals"]]
-        prev_ids = _previous_signal_ids(db, space, UUID(strat["id"]), eval_res["as_of"])
+        prev_rows = _previous_signal_rows(db, space, UUID(strat["id"]), eval_res["as_of"])
+        prev_ids = [str(x["instrument_id"]) for x in prev_rows]
         prev_set, cur_set = set(prev_ids), set(cur_ids)
         added = [x for x in cur_ids if x not in prev_set] if prev_ids else []
         dropped = [x for x in prev_ids if x not in cur_set] if prev_ids else []
+
+        rb_ctx = _resolve_rebalance_context(db, space, user, UUID(strat["id"]), prev_rows)
+        dropped_meta = {str(r["instrument_id"]): r for r in prev_rows}
+        rebalance_plan = build_rebalance_plan(
+            eval_res["signals"],
+            as_of=eval_res["as_of"],
+            reference_equity=rb_ctx["reference_equity"],
+            current_positions=rb_ctx["current_positions"],
+            dropped_meta=dropped_meta,
+            reference_mode=rb_ctx["reference_mode"],
+            account_name=rb_ctx["account_name"],
+        )
 
         digest_payload = dict(
             as_of=eval_res["as_of"],
@@ -341,6 +546,7 @@ def run_pipeline(
             signals=eval_res["signals"],
             added=added,
             dropped=dropped,
+            rebalance_plan=rebalance_plan,
             deployments_triggered=deployments_triggered,
         )
 
@@ -352,13 +558,13 @@ def run_pipeline(
             text("""
                 INSERT INTO daily_signal_digests
                     (workspace_id, owner_id, as_of, strategy_id, strategy_name, strategy_kind,
-                     universe_size, top_n, signals, added, dropped, deployments_triggered,
-                     webhook_results, status)
+                     universe_size, top_n, signals, added, dropped, rebalance_plan,
+                     deployments_triggered, webhook_results, status)
                 VALUES
                     (:space, :user, CAST(:as_of AS date), :sid, :sname, :skind,
                      :usize, :top_n, CAST(:signals AS jsonb), CAST(:added AS jsonb),
-                     CAST(:dropped AS jsonb), CAST(:deps AS jsonb),
-                     CAST(:wh AS jsonb), :status)
+                     CAST(:dropped AS jsonb), CAST(:rb AS jsonb),
+                     CAST(:deps AS jsonb), CAST(:wh AS jsonb), :status)
                 RETURNING *
             """),
             dict(
@@ -373,6 +579,7 @@ def run_pipeline(
                 signals=json.dumps(eval_res["signals"], ensure_ascii=False),
                 added=json.dumps(added, ensure_ascii=False),
                 dropped=json.dumps(dropped, ensure_ascii=False),
+                rb=json.dumps(rebalance_plan, ensure_ascii=False),
                 deps=json.dumps(deployments_triggered, ensure_ascii=False),
                 wh=json.dumps(webhook_results, ensure_ascii=False),
                 status="ok",

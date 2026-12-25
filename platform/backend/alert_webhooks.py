@@ -394,6 +394,30 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
             changes.append(f"<font color=\"warning\">- 移出</font>：{'、'.join(_fmt_item(x) for x in dropped[:8])}")
         if changes:
             parts.append("\n".join(changes))
+
+        rb = digest.get("rebalance_plan") or {}
+        rb_orders = rb.get("orders") or []
+        if rb_orders:
+            eq_wan = float(rb.get("reference_equity") or 0.0) / 10000.0
+            ref_label = rb.get("account_name") or f"参考资金 ¥{eq_wan:.1f}万"
+            rb_head = (
+                f"**调仓执行清单**（{ref_label} · 单票目标 {float(rb.get('target_weight_pct') or 0):.1f}% · "
+                f"预估换手 {float(rb.get('turnover_pct') or 0):.1f}% · 预估费用 ¥{float(rb.get('est_total_cost') or 0):.0f}）"
+            )
+            rb_lines = [rb_head]
+            for o in rb_orders[:8]:
+                code = _short_code(o.get("instrument_id"))
+                nm = str(o.get("name") or "").strip()
+                qty = abs(int(o.get("delta_qty") or 0))
+                amt_wan = float(o.get("notional") or 0.0) / 10000.0
+                if o.get("side") == "SELL":
+                    rb_lines.append(f"> <font color=\"warning\">卖</font> **{code} {nm}**　{qty:,}股（≈¥{amt_wan:.2f}万）")
+                else:
+                    rb_lines.append(f"> <font color=\"info\">买</font> **{code} {nm}**　{qty:,}股（≈¥{amt_wan:.2f}万）")
+            if len(rb_orders) > 8:
+                rb_lines.append(f"> <font color=\"comment\">… 另有 {len(rb_orders) - 8} 笔调仓明细见平台</font>")
+            parts.append("\n".join(rb_lines))
+
         if deps:
             dep_summary = "、".join(f"{d.get('name')}({d.get('status')}/{d.get('orders', 0)}单)" for d in deps[:5])
             parts.append(f"**自动模拟盘**：{dep_summary}")
@@ -424,6 +448,16 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
         lines.append(f"新入选: {', '.join(_fmt_item(x) for x in added[:8])}")
     if dropped:
         lines.append(f"移出: {', '.join(_fmt_item(x) for x in dropped[:8])}")
+    rb = digest.get("rebalance_plan") or {}
+    rb_orders = rb.get("orders") or []
+    if rb_orders:
+        lines.append(
+            f"调仓清单(换手 {float(rb.get('turnover_pct') or 0):.1f}% | 预估费 ¥{float(rb.get('est_total_cost') or 0):.0f}): "
+            + "; ".join(
+                f"{'卖' if o.get('side') == 'SELL' else '买'}{_short_code(o.get('instrument_id'))} {abs(int(o.get('delta_qty') or 0))}股"
+                for o in rb_orders[:6]
+            )
+        )
     if deps:
         dep_summary = ", ".join(f"{d.get('name')}:{d.get('status')}({d.get('orders', 0)}单)" for d in deps[:5])
         lines.append(f"自动模拟盘: {dep_summary}")

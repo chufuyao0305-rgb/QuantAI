@@ -162,3 +162,55 @@ def test_task_schedules_validate_daily_signal_push():
     assert cleaned["push_webhook"] is False
     assert "daily_signal_push" in [s["kind"] for s in task_schedules.catalog()]
     assert task_schedules.permission_for("daily_signal_push") == "strategies.manage"
+
+
+def test_build_rebalance_plan_and_wecom_checklist_formatting():
+    signals = [
+        dict(instrument_id="CN:SH:688825", name="长鑫科技", industry="电子", close=37.41, pe_ttm=18.2, roe=0.96),
+        dict(instrument_id="CN:SZ:300502", name="新易盛", industry="通信", close=161.8, pe_ttm=15.5, roe=0.49),
+    ]
+    plan = daily_signals.build_rebalance_plan(
+        signals,
+        as_of="2026-12-24",
+        reference_equity=1_000_000.0,
+        current_positions={"CN:SZ:000001": 10000, "CN:SZ:300502": 1000},
+        dropped_meta={"CN:SZ:000001": dict(name="平安银行", industry="银行", close=12.0)},
+        reference_mode="linked_account",
+        account_name="主模拟盘",
+    )
+    assert plan["target_count"] == 2
+    assert plan["target_weight_pct"] == 47.5
+    assert plan["sell_orders"] == 1
+    assert plan["buy_orders"] == 2
+    # All orders must be 100-share A-share board lots
+    for o in plan["orders"]:
+        assert abs(o["delta_qty"]) % 100 == 0
+    # Sell order for 000001: 10000 * 12 = 120,000 -> stamp duty 0.05% = 60.0
+    assert plan["sell_notional"] == 120000.0
+    assert plan["est_stamp_duty"] == 60.0
+    assert plan["est_total_cost"] > 60.0
+    assert plan["turnover_pct"] > 0
+
+    # STAR market 688xxx with budget < 200 shares must round down to 0
+    small_plan = daily_signals.build_rebalance_plan(
+        [dict(instrument_id="CN:SH:688825", name="长鑫科技", industry="电子", close=100.0)],
+        as_of="2026-12-24",
+        reference_equity=15000.0,
+    )
+    assert small_plan["orders"] == []
+
+    # WeCom digest formatting includes rebalance checklist
+    wecom = alert_webhooks.format_digest_payload("wecom", dict(
+        as_of="2026-12-24",
+        strategy_name="E1-QualityValue",
+        universe_size=500,
+        signals=signals,
+        added=["CN:SH:688825"],
+        dropped=["CN:SZ:000001"],
+        rebalance_plan=plan,
+    ))
+    md = wecom["markdown"]["content"]
+    assert "调仓执行清单" in md
+    assert "主模拟盘" in md
+    assert "卖" in md and "000001 平安银行" in md
+    assert "买" in md and "688825 长鑫科技" in md
