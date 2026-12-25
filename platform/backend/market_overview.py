@@ -112,6 +112,13 @@ def compute_overview(items: list[dict], *, as_of: str, engine: str, top_n: int =
     )
 
 
+def clear_cache() -> None:
+    global _sw_cache
+    with _lock:
+        _sw_cache = None
+        _overview_cache.clear()
+
+
 def _get_sw_lookup():
     global _sw_cache
     now = time.monotonic()
@@ -120,13 +127,13 @@ def _get_sw_lookup():
             return _sw_cache[1]
     import official_market_data as omd
 
-    rows = omd.load_sw_history()
-    if not rows:
+    lookup = omd.get_cached_industry_lookup()
+    if lookup is None:
         try:
-            rows = omd.fetch_sw_industry_history()
+            omd.fetch_sw_industry_history()
+            lookup = omd.get_cached_industry_lookup()
         except Exception:
-            rows = []
-    lookup = omd.build_sw_lookup(rows) if rows else None
+            lookup = None
     if lookup is not None:
         with _lock:
             _sw_cache = (time.monotonic(), lookup)

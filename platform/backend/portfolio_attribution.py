@@ -39,12 +39,25 @@ def compute_industry_exposure(weights: dict[str, float], sw_rows: list[dict], as
             items=[],
         )
 
+    fallback = omd.load_fallback_industries()
     buckets: dict[str, dict] = {}
     classified = 0.0
     unclassified = 0.0
     unclassified_syms: list[str] = []
     for sym, w in sorted(active.items()):
         info = omd.sw_industry_as_of(sw_rows, sym, as_of=as_of)
+        if info is None:
+            try:
+                norm_code = omd.normalize_a_share_code(sym)
+            except ValueError:
+                norm_code = ""
+            # Only fall back for newly listed stocks completely absent from SW history (preserve PIT semantics).
+            if norm_code and norm_code in fallback and not any(r.get("code") == norm_code for r in sw_rows):
+                fb_name = fallback[norm_code]
+                info = dict(
+                    l1_code=omd.SW_L1_CODE_BY_NAME.get(fb_name, "FALLBACK"),
+                    l1_name=fb_name,
+                )
         if info is None:
             unclassified += w
             unclassified_syms.append(sym)

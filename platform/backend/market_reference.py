@@ -441,9 +441,7 @@ def sync_catalog(db, space, source: str = "auto") -> dict:
     sw_lookup = None
     try:
         import official_market_data as omd
-        sw_rows = omd.load_sw_history()
-        if sw_rows:
-            sw_lookup = omd.build_sw_lookup(sw_rows)
+        sw_lookup = omd.get_cached_industry_lookup()
     except Exception:
         sw_lookup = None
 

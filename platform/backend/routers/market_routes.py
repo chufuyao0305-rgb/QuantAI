@@ -541,3 +541,57 @@ def read_lake_fundamentals_history(req: Request, instrument_id: str, as_of: str 
     return authenticated(req, 'lake_fundamentals_read', task_handler=lookup, permission='market.read')
 
 
+class IndustrySyncRequest(BaseModel):
+    refresh_sw: bool = False
+    max_fetch: int = Field(default=80, ge=0, le=300)
+    backfill_catalog: bool = True
+
+
+@router.post('/api/v1/pit-lake/industries/sync')
+def sync_pit_lake_industries(req: Request, body: IndustrySyncRequest):
+    import market_overview
+    import official_market_data as omd
+    import pit_lake_engine
+
+    def run(db, space, user):
+        sw_refreshed = False
+        if body.refresh_sw or not omd.load_sw_history():
+            omd.fetch_sw_industry_history()
+            sw_refreshed = True
+
+        # Collect active listed A-share symbols from latest PIT lake cross-section
+        panel = pit_lake_engine.query_lake_cross_section()
+        symbols = [str(x["instrument_id"]) for x in (panel.get("items") or []) if x.get("instrument_id")]
+        db_rows = db.execute(
+            text("SELECT id, local_symbol, industry FROM instruments WHERE workspace_id=:space AND status!='delisted'"),
+            dict(space=space),
+        ).all()
+
+        res = omd.sync_missing_industries(symbols, max_fetch=body.max_fetch)
+
+        catalog_updated = 0
+        if body.backfill_catalog:
+            lookup = omd.get_cached_industry_lookup()
+            if lookup is not None:
+                updates = []
+                for r in db_rows:
+                    cur_ind = str(r.industry or "").strip()
+                    if not cur_ind or cur_ind.upper() == "UNKNOWN":
+                        resolved = lookup(str(r.local_symbol), None)
+                        if resolved:
+                            updates.append(dict(id=r.id, space=space, ind=resolved))
+                if updates:
+                    db.execute(
+                        text("UPDATE instruments SET industry=:ind WHERE workspace_id=:space AND id=:id"),
+                        updates,
+                    )
+                    catalog_updated = len(updates)
+
+        pit_lake_engine.clear_cross_section_cache()
+        market_overview.clear_cache()
+        audit(db, req, 'pit_lake_sync_industries', user, space)
+        return reply(req, dict(sw_refreshed=sw_refreshed, catalog_updated=catalog_updated, **res))
+
+    return authenticated(req, 'pit_lake_sync_industries', task_handler=run, permission='pit.manage')
+
+

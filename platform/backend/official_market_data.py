@@ -169,8 +169,243 @@ def fetch_sw_industry_history(timeout: int = 60, root: str | Path | None = None)
     return rows
 
 
-def build_sw_lookup(rows: list[dict]):
-    """Build an O(1)-indexed PIT lookup closure `(symbol, as_of) -> l1_name | None`."""
+SW_L1_CODE_BY_NAME = {name: code for code, name in SW_L1_NAMES.items() if code not in ("210000", "440000")}
+
+# Deterministic mapping from Eastmoney sub-industry labels (`f127`) to SW 2021 Level-1 industry names.
+_EM_TO_SW_L1_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("银行", ("银行",)),
+    ("非银金融", ("证券", "保险", "多元金融", "信托", "期货", "券商")),
+    ("电子", ("半导体", "消费电子", "光学光电子", "元件", "电子元件", "电子化学品", "集成电路", "芯片", "印制电路", "面板")),
+    ("通信", ("通信设备", "通信服务", "光通信", "电信", "算力网络")),
+    ("计算机", ("软件开发", "IT服务", "计算机设备", "互联网服务", "网络安全", "人工智能")),
+    ("传媒", ("游戏", "影视", "文化传媒", "广告营销", "出版", "广播电视", "数字媒体")),
+    ("汽车", ("汽车整车", "汽车零部件", "汽车服务", "摩托车", "商用车", "乘用车")),
+    ("电力设备", ("光伏", "风电", "电池", "电网设备", "电机", "电源设备", "储能", "输变电", "电气设备")),
+    ("机械设备", ("通用设备", "专用设备", "工程机械", "自动化设备", "轨交设备", "仪器仪表", "机器人", "机床", "农机")),
+    ("国防军工", ("航天航空", "航海装备", "军工", "船舶制造", "航空装备", "兵器")),
+    ("医药生物", ("化学制药", "中药", "生物制品", "医疗器械", "医疗服务", "医药商业", "创新药", "疫苗", "CXO")),
+    ("基础化工", ("化学制品", "化学原料", "化纤", "农化制品", "塑料", "橡胶", "非金属材料", "涂料", "氟化工", "化肥")),
+    ("有色金属", ("贵金属", "工业金属", "小金属", "能源金属", "有色", "稀土", "黄金", "铜", "铝", "锂", "钨", "钼")),
+    ("钢铁", ("钢铁", "特钢", "普钢")),
+    ("煤炭", ("煤炭", "焦炭")),
+    ("石油石化", ("石油", "采掘", "油气", "炼化", "油服")),
+    ("公用事业", ("电力", "燃气", "水务", "供热")),
+    ("环保", ("环保", "环境治理", "固废", "水处理")),
+    ("建筑材料", ("水泥", "玻璃", "装修建材", "耐火材料", "建材")),
+    ("建筑装饰", ("基础建设", "房屋建设", "专业工程", "装修装饰", "工程建设", "工程咨询", "园林")),
+    ("房地产", ("房地产", "物业管理", "园区开发")),
+    ("交通运输", ("航运", "港口", "航空机场", "物流", "铁路公路", "快递", "高速", "公交")),
+    ("食品饮料", ("酿酒", "白酒", "食品", "饮料", "乳品", "调味", "啤酒", "零食")),
+    ("家用电器", ("家电", "白色家电", "黑色家电", "小家电", "厨卫电器", "照明")),
+    ("纺织服饰", ("纺织", "服装", "家纺", "鞋帽", "饰品")),
+    ("轻工制造", ("造纸", "包装", "家居", "文娱用品", "家具", "印刷", "珠宝首饰")),
+    ("美容护理", ("美容护理", "化妆品", "个护", "医美")),
+    ("农林牧渔", ("农牧饲渔", "种植业", "养殖", "饲料", "渔业", "林业", "种子", "农产品")),
+    ("商贸零售", ("商业百货", "零售", "贸易", "电商", "超市", "专业连锁")),
+    ("社会服务", ("旅游", "酒店", "餐饮", "教育", "人力资源", "体育", "景区", "专业服务")),
+    ("综合", ("综合",)),
+)
+
+
+def map_eastmoney_to_sw_l1(raw_industry: str | None) -> str:
+    """Normalize an Eastmoney sub-industry label into one of the 31 SW 2021 Level-1 names."""
+    label = str(raw_industry or "").strip()
+    if not label or label in ("-", "--", "UNKNOWN", "未知"):
+        return ""
+    if label in SW_L1_CODE_BY_NAME:
+        return label
+    for sw_name, keywords in _EM_TO_SW_L1_KEYWORDS:
+        if any(kw in label for kw in keywords):
+            return sw_name
+    return label
+
+
+def load_fallback_industries(root: str | Path | None = None) -> dict[str, str]:
+    path = _reference_dir(root) / "industry_fallback.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items() if k and v}
+    except (ValueError, OSError):
+        pass
+    return {}
+
+
+def save_fallback_industries(mapping: dict[str, str], root: str | Path | None = None) -> Path:
+    path = _reference_dir(root) / "industry_fallback.json"
+    cleaned = {str(k).zfill(6): str(v).strip() for k, v in sorted(mapping.items()) if k and str(v).strip()}
+    _atomic_write_json(path, cleaned)
+    return path
+
+
+def sw_history_age_days(root: str | Path | None = None) -> float | None:
+    path = _reference_dir(root) / "sw_industry_history.json"
+    if not path.exists():
+        return None
+    try:
+        mtime = path.stat().st_mtime
+        return max(0.0, (datetime.now().timestamp() - mtime) / 86400.0)
+    except OSError:
+        return None
+
+
+def _eastmoney_secid(symbol: str) -> str:
+    code = normalize_a_share_code(symbol)
+    mkt = "1" if code.startswith(("60", "68", "90")) else "0"
+    return f"{mkt}.{code}"
+
+
+def fetch_eastmoney_industry(symbol: str, timeout: int = 10) -> str | None:
+    """Fetch a single A-share stock's industry from Eastmoney public datacenter API and map to SW L1."""
+    import time
+
+    code = normalize_a_share_code(symbol)
+    dc_url = "https://datacenter-web.eastmoney.com/api/data/v1/get?" + urlencode({
+        "reportName": "RPT_DMSK_FN_INCOME",
+        "columns": "SECURITY_CODE,INDUSTRY_NAME",
+        "filter": f'(SECURITY_CODE="{code}")',
+        "pageSize": "1",
+    })
+    dc_req = Request(
+        dc_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://data.eastmoney.com/",
+            "Connection": "close",
+        },
+    )
+    for attempt in range(2):
+        try:
+            with urlopen(dc_req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            rows = (payload.get("result") or {}).get("data") or []
+            if rows and isinstance(rows[0], dict):
+                mapped = map_eastmoney_to_sw_l1(rows[0].get("INDUSTRY_NAME"))
+                if mapped:
+                    return mapped
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.2)
+
+    secid = _eastmoney_secid(code)
+    url = f"https://push2.eastmoney.com/api/qt/stock/get?{urlencode({'secid': secid, 'fields': 'f57,f58,f127'})}"
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://quote.eastmoney.com/",
+            "Connection": "close",
+        },
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        mapped = map_eastmoney_to_sw_l1((payload.get("data") or {}).get("f127"))
+        return mapped or None
+    except Exception:
+        return None
+
+
+def sync_missing_industries(
+    symbols: list[str],
+    *,
+    root: str | Path | None = None,
+    fetcher=None,
+    max_fetch: int = 80,
+) -> dict:
+    """Fill industry classification for newly listed stocks absent from official SW 2021 history."""
+    import time
+
+    sw_rows = load_sw_history(root=root)
+    sw_codes = {str(r.get("code") or "").zfill(6) for r in sw_rows if r.get("code")}
+    fallback = load_fallback_industries(root=root)
+
+    norm_codes: list[str] = []
+    seen: set[str] = set()
+    for sym in symbols or []:
+        try:
+            code = normalize_a_share_code(sym)
+        except ValueError:
+            continue
+        if code not in seen:
+            seen.add(code)
+            norm_codes.append(code)
+
+    missing = [c for c in norm_codes if c not in sw_codes and c not in fallback]
+    fetch_fn = fetcher or fetch_eastmoney_industry
+    added: dict[str, str] = {}
+    failed: list[str] = []
+    for idx, code in enumerate(missing[:max(0, int(max_fetch))]):
+        if fetcher is None and idx > 0:
+            time.sleep(0.12)
+        try:
+            ind = fetch_fn(code)
+        except Exception:
+            ind = None
+        if ind:
+            mapped = map_eastmoney_to_sw_l1(ind)
+            if mapped:
+                fallback[code] = mapped
+                added[code] = mapped
+                continue
+        failed.append(code)
+
+    if added:
+        save_fallback_industries(fallback, root=root)
+
+    still_unknown = [c for c in norm_codes if c not in sw_codes and c not in fallback]
+    total = len(norm_codes)
+    covered = total - len(still_unknown)
+    return dict(
+        total_symbols=total,
+        sw_codes=len(sw_codes),
+        fallback_total=len(fallback),
+        fallback_added=len(added),
+        added_map=added,
+        unknown_remaining=len(still_unknown),
+        unknown_sample=still_unknown[:10],
+        coverage_pct=round(covered * 100.0 / total, 2) if total else 100.0,
+    )
+
+
+_LOCAL_LOOKUP_CACHE: dict[str, tuple[tuple[float, float], object]] = {}
+
+
+def get_cached_industry_lookup(root: str | Path | None = None):
+    """Return a fast local-only `(symbol, as_of) -> l1_name | None` closure cached by file mtime.
+
+    Never makes external network calls so hot cross-section queries and offline tests stay deterministic.
+    """
+    ref_dir = _reference_dir(root)
+    sw_path = ref_dir / "sw_industry_history.json"
+    fb_path = ref_dir / "industry_fallback.json"
+    sw_mtime = sw_path.stat().st_mtime if sw_path.exists() else 0.0
+    fb_mtime = fb_path.stat().st_mtime if fb_path.exists() else 0.0
+    if sw_mtime == 0.0 and fb_mtime == 0.0:
+        return None
+    key = str(ref_dir.resolve())
+    sig = (sw_mtime, fb_mtime)
+    cached = _LOCAL_LOOKUP_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    rows = load_sw_history(root=root) if sw_mtime else []
+    fallback = load_fallback_industries(root=root) if fb_mtime else {}
+    if not rows and not fallback:
+        return None
+    lookup = build_sw_lookup(rows, fallback=fallback)
+    _LOCAL_LOOKUP_CACHE[key] = (sig, lookup)
+    return lookup
+
+
+def build_sw_lookup(rows: list[dict], fallback: dict[str, str] | None = None):
+    """Build an O(1)-indexed PIT lookup closure `(symbol, as_of) -> l1_name | None`.
+
+    Strictly honours PIT `start_date <= as_of` for every code present in official SW history;
+    falls back to `fallback[code]` only for newly listed stocks not yet included in SW history.
+    """
     by_code: dict[str, list[tuple[str, str]]] = {}
     for r in rows:
         code = str(r.get("code") or "")
@@ -181,6 +416,7 @@ def build_sw_lookup(rows: list[dict]):
             by_code.setdefault(code, []).append((start, l1_name))
     for entries in by_code.values():
         entries.sort(key=lambda x: x[0])
+    fb = {str(k).zfill(6): str(v) for k, v in (fallback or {}).items() if k and v}
 
     def _lookup(symbol: str, as_of: str | None = None) -> str | None:
         try:
@@ -189,7 +425,7 @@ def build_sw_lookup(rows: list[dict]):
             return None
         entries = by_code.get(code)
         if not entries:
-            return None
+            return fb.get(code)
         cutoff = str(as_of)[:10] if as_of else None
         chosen = None
         for start, name in entries:

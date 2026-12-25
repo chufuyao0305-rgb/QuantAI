@@ -72,7 +72,11 @@ def evaluate_strategy_on_lake(
     5,500+ A-shares) whenever all required indicators are present on the cross-section; falls back
     to `pit_backtest.load_from_lake` for custom-window indicators.
     """
-    cs = pit_lake_engine.query_lake_cross_section(as_of=as_of)
+    import market_overview
+    cs = pit_lake_engine.query_lake_cross_section(
+        as_of=as_of,
+        industry_lookup=market_overview._get_sw_lookup(),
+    )
     resolved_as_of = str(cs.get("as_of") or as_of or "")[:10]
     if not resolved_as_of:
         raise ValueError("PIT_LAKE_EMPTY")

@@ -411,7 +411,7 @@ def _attach_metadata(
             amount = float(row["close"]) * float(row["volume"])
 
         industry = meta.get("industry")
-        if not industry and industry_lookup is not None:
+        if (not industry or str(industry).strip().upper() == "UNKNOWN") and industry_lookup is not None:
             try:
                 industry = industry_lookup(inst, as_of_iso)
             except Exception:
@@ -591,6 +591,11 @@ def _read_latest_fundamentals_pit(fund_dir: Path, as_of_iso: str, instruments: s
     return out
 
 
+def clear_cross_section_cache() -> None:
+    with _cs_lock:
+        _cs_cache.clear()
+
+
 def query_lake_cross_section(
     as_of: str | date | None = None,
     instruments: list[str] | None = None,
@@ -599,10 +604,17 @@ def query_lake_cross_section(
 ) -> dict:
     """Query the local PIT Parquet lake and compute cross-sectional metrics as of `as_of`."""
     root = pit_lake.lake_root()
+    effective_lookup = industry_lookup
+    if effective_lookup is None:
+        try:
+            import official_market_data as omd
+            effective_lookup = omd.get_cached_industry_lookup()
+        except Exception:
+            effective_lookup = None
     sig = _lake_signature(root)
     as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
     inst_key = tuple(sorted(str(x) for x in instruments)) if instruments else None
-    cache_key = (str(root), sig, as_of_key, inst_key, int(lookback_days), industry_lookup is not None)
+    cache_key = (str(root), sig, as_of_key, inst_key, int(lookback_days), id(effective_lookup) if effective_lookup is not None else 0)
     if _CS_CACHE_TTL > 0:
         with _cs_lock:
             cached = _cs_cache.get(cache_key)
@@ -614,7 +626,7 @@ def query_lake_cross_section(
                 as_of=as_of,
                 instruments=instruments,
                 lookback_days=lookback_days,
-                industry_lookup=industry_lookup,
+                industry_lookup=effective_lookup,
             )
             if len(_cs_cache) > 64:
                 _cs_cache.clear()
@@ -625,7 +637,7 @@ def query_lake_cross_section(
         as_of=as_of,
         instruments=instruments,
         lookback_days=lookback_days,
-        industry_lookup=industry_lookup,
+        industry_lookup=effective_lookup,
     )
 
 
@@ -1030,8 +1042,11 @@ def sync_market_tdx_range(
             meta_error = str(exc)[:160]
         try:
             import official_market_data as omd
-            if not omd.load_sw_history():
+            age = omd.sw_history_age_days()
+            if age is None or age >= 7.0:
                 omd.fetch_sw_industry_history()
+            if bulk_meta:
+                omd.sync_missing_industries(list(bulk_meta.keys()), max_fetch=30)
         except Exception:
             pass
 
