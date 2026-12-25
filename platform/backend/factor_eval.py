@@ -507,12 +507,15 @@ def evaluate_lake_factor_decay(
     ref = pit_lake_reference.load_manifest()
     if not ref:
         raise ValueError("LAKE_REFERENCE_MISSING")
-    max_cov = str(ref.get("max_date") or ref.get("end_date") or "")[:10]
+    max_cov = str(ref.get("last_session") or ref.get("max_date") or ref.get("end_date") or "")[:10]
+    min_cov = str(ref.get("first_session") or "")[:10]
     cov_end = date.fromisoformat(max_cov) if max_cov else date.today()
     req_end = date.fromisoformat(str(as_of)[:10]) if as_of else cov_end
     end_dt = min(req_end, cov_end)
     eff_sessions = max(int(recent_window) + int(horizon) + 25, min(int(lookback_days), 500))
     start_dt = end_dt - timedelta(days=int(eff_sessions * 1.6) + 15)
+    if min_cov:
+        start_dt = max(start_dt, date.fromisoformat(min_cov))
     ds = pit_backtest.load_from_lake(
         start_dt,
         end_dt,
