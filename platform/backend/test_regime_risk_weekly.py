@@ -276,3 +276,80 @@ def test_slow_timing_guard_pe5y_and_weekly_anchor(tmp_path):
     assert comp_up["cap_triggered"] is True
     assert comp_up["target_position_pct"] == 95.0
     assert comp_up["cash_buffer_ratio"] == pytest.approx(0.05)
+
+
+def test_build_slow_timing_schedule_and_dsl_backtest_comparison():
+    """Verify causal slow-variable timing schedule & paired A/B DSL backtest comparison."""
+    from datetime import date, timedelta
+
+    # Build 280 synthetic weekday bars: steady uptrend for first 255 days, then sharp downtrend
+    bars_idx = []
+    d = date(2024, 1, 2)
+    for i in range(280):
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+        close = 3000.0 + i * 5.0 if i < 255 else 4275.0 - (i - 255) * 45.0
+        pe_val = 15.0 if i >= 250 else (10.0 + (i % 11))
+        bars_idx.append(dict(date=d.isoformat(), close=round(close, 2), pe_ttm=pe_val))
+        d += timedelta(days=1)
+
+    sample_dates = [bars_idx[252]["date"], bars_idx[-1]["date"]]
+    sched = market_regime.build_slow_timing_schedule(
+        sample_dates,
+        weekly_anchor=False,
+        benchmark_bars_override={"000300": bars_idx},
+    )
+    assert sched[sample_dates[0]] == pytest.approx(0.95)
+    assert sched[sample_dates[1]] < sched[sample_dates[0]]
+
+    # Build a 30-session A-share dataset: first 10 days up, next 20 days down
+    ds_dates = [b["date"] for b in bars_idx[250:280]]
+    rows = []
+    for sym, base_px in (("CN:SH:600000", 10.0), ("CN:SZ:000001", 12.0)):
+        px = base_px
+        for idx_i, dt in enumerate(ds_dates):
+            chg = 1.015 if idx_i < 10 else 0.975
+            open_px = round(px, 2)
+            close_px = round(px * chg, 2)
+            rows.append(dict(
+                instrument=sym,
+                date=dt,
+                open=open_px,
+                high=round(max(open_px, close_px) * 1.005, 2),
+                low=round(min(open_px, close_px) * 0.995, 2),
+                close=close_px,
+                volume_shares=1_000_000.0,
+                adj_factor=1.0,
+            ))
+            px = close_px
+
+    dataset = dict(
+        universe={"CN:SH:600000": date(2020, 1, 1), "CN:SZ:000001": date(2020, 1, 1)},
+        bars=rows,
+        valuations=[],
+        fundamentals=[],
+    )
+    strategy = dict(
+        kind="dsl_rules",
+        params=dict(
+            entry_logic="all",
+            entry_rules=[dict(indicator="return_1", op="gt", value=-0.5)],
+            rank_by="return_5",
+            rank_order="desc",
+            top_n=2,
+            hold_days=3,
+            max_position_weight=0.5,
+        ),
+    )
+    # Explicit causal schedule: full 95% in uptrend, 0% defensive cash during drawdown
+    timing_map = {dt: (0.95 if i < 9 else 0.0) for i, dt in enumerate(ds_dates)}
+    cmp_res = market_regime.compare_dsl_regime_timing(
+        strategy, dataset, initial_cash=100000.0, regime_timing_schedule=timing_map
+    )
+    base_m = cmp_res["baseline"]
+    timed_m = cmp_res["with_regime_timing"]
+    assert timed_m["ending_equity"] > base_m["ending_equity"]
+    assert abs(timed_m["max_drawdown_pct"]) < abs(base_m["max_drawdown_pct"])
+    assert cmp_res["delta"]["max_drawdown_improvement_pp"] > 0.0
+    assert cmp_res["delta"]["total_return_pp"] > 0.0
+

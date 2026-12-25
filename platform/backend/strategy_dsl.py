@@ -60,6 +60,7 @@ class DslParams(BaseModel, extra="forbid"):
     stop_loss_pct: float | None = Field(default=None, ge=0.01, le=0.5)
     take_profit_pct: float | None = Field(default=None, ge=0.02, le=2.0)
     max_position_weight: float = Field(default=0.5, ge=0.05, le=1.0)
+    regime_timing: bool = False
 
 
 def validate_params(raw: dict) -> dict:
@@ -191,7 +192,13 @@ def _matches(indicators: dict, rules: list[dict], logic: str) -> bool:
     return all(checks) if logic == "all" else any(checks)
 
 
-def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
+def run_dsl(
+    strategy: dict,
+    dataset: dict,
+    initial_cash: float = 100000.0,
+    *,
+    regime_timing_schedule: dict[str, float] | None = None,
+):
     """Execute a declarative DSL strategy under A-share PIT rules (causal signals at t-1, open fills at t)."""
     import pit_backtest
 
@@ -234,7 +241,16 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
     kernel = backtest_engine_unified.CNBacktestKernel(ordered_symbols, initial_cash, st_flags)
     since_rebalance = params["hold_days"]
 
-    for day in days:
+    timing_sched: dict[str, float] = {}
+    if params.get("regime_timing"):
+        if regime_timing_schedule is not None:
+            timing_sched = {str(k)[:10]: max(0.0, min(0.95, float(v))) for k, v in regime_timing_schedule.items()}
+        else:
+            import market_regime
+            timing_sched = market_regime.build_slow_timing_schedule(days)
+
+    for day_idx, day in enumerate(days):
+        prev_day = days[day_idx - 1] if day_idx > 0 else None
         # 1. Check stop-loss / take-profit / exit_rules using strictly prior close (index - 1)
         forced_exits: set[str] = set()
         eligible_today = pit_backtest.members_on(dataset, day)
@@ -294,7 +310,8 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
 
             reverse = params["rank_order"] == "desc"
             eligible.sort(key=lambda item: (-item[0] if reverse else item[0], item[1]))
-            selected = eligible[: params["top_n"]]
+            gross_cap = timing_sched.get(prev_day, 0.95) if (params.get("regime_timing") and prev_day) else 0.95
+            selected = [] if gross_cap <= 0.0 else eligible[: params["top_n"]]
             target_set = {sym for _, sym, _ in selected}
             sig_dates = {sym: s_date for _, sym, s_date in selected}
 
@@ -309,14 +326,30 @@ def run_dsl(strategy: dict, dataset: dict, initial_cash: float = 100000.0):
                 sig_at = by_instrument[sym][idx - 1]["date"] + "T15:00:00+08:00" if idx > 0 else None
                 kernel.try_sell(sym, kernel.held(sym), bar, day, signal_at=sig_at)
 
-            # Buy / top-up selected names up to capped equal weight
+            # Trim overweight retained holdings & buy/top-up selected names up to capped equal weight
             if selected:
                 est_equity = kernel.cash + sum(
                     kernel.held(s) * (by_day[s][day][1]["open"] if day in by_day[s] else kernel.last_close.get(s, 0.0))
                     for s in ordered_symbols if kernel.held(s) > 0
                 )
-                per_weight = min(params["max_position_weight"], 0.95 / len(selected))
+                per_weight = min(params["max_position_weight"], gross_cap / len(selected))
                 target_budget = est_equity * per_weight
+                if params.get("regime_timing") and gross_cap < 0.95:
+                    for _, sym, _ in selected:
+                        held_q = kernel.held(sym)
+                        if held_q <= 0:
+                            continue
+                        bar = by_day[sym][day][1]
+                        open_px = bar["open"]
+                        if open_px <= 0:
+                            continue
+                        excess_val = held_q * open_px - target_budget
+                        trim_shares = (int(excess_val // open_px) // 100) * 100
+                        if trim_shares >= 100:
+                            kernel.try_sell(
+                                sym, trim_shares, bar, day,
+                                signal_at=sig_dates[sym] + "T15:00:00+08:00",
+                            )
                 for _, sym, _ in selected:
                     bar = by_day[sym][day][1]
                     cur_val = kernel.held(sym) * bar["open"]

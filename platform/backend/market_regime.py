@@ -344,3 +344,126 @@ def get_market_regime(as_of: str | None = None) -> dict | None:
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Failed to compute market regime: %s", exc)
         return None
+
+
+def build_slow_timing_schedule(
+    dates: list[str],
+    *,
+    benchmarks: tuple[tuple[str, str], ...] = TIMING_BENCHMARKS,
+    root: str | Path | None = None,
+    weekly_anchor: bool = True,
+    benchmark_bars_override: dict[str, list[dict]] | None = None,
+) -> dict[str, float]:
+    """Build a strictly causal `{as_of_date: target_equity_ratio}` map for backtesting.
+
+    For each date `d` in `dates`, computes the composite slow-variable timing equity ratio
+    using only index bars on or before `d` (so a backtest at session `t` uses `dates[t-1]`).
+    Returns values in `[TIMING_MIN_EQUITY_POS, TIMING_MAX_EQUITY_POS]`.
+    """
+    if benchmark_bars_override is not None:
+        raw_series = {
+            code: sorted(
+                (b for b in (bars or []) if b.get("date") and b.get("close") is not None and float(b["close"]) > 0),
+                key=lambda b: str(b["date"])[:10],
+            )
+            for code, bars in benchmark_bars_override.items()
+        }
+    else:
+        import official_market_data as omd
+        raw_series = {}
+        for code, _ in benchmarks:
+            bars = omd.load_benchmark_daily(code, root=root)
+            if bars:
+                raw_series[code] = sorted(
+                    (b for b in bars if b.get("date") and b.get("close") is not None and float(b["close"]) > 0),
+                    key=lambda b: str(b["date"])[:10],
+                )
+
+    if not raw_series:
+        return {}
+
+    # Pre-index each series' dates for O(log N) prefix lookup
+    from bisect import bisect_right
+    date_index = {code: [str(b["date"])[:10] for b in bars] for code, bars in raw_series.items()}
+    eval_cache: dict[tuple[str, int], dict | None] = {}
+
+    def _eval_cached(code: str, idx: int) -> dict | None:
+        key = (code, idx)
+        if key not in eval_cache:
+            eval_cache[key] = _eval_index_at(raw_series[code], idx)
+        return eval_cache[key]
+
+    schedule: dict[str, float] = {}
+    for raw_d in sorted({str(d)[:10] for d in dates if d}):
+        vals: list[float] = []
+        for code, bars in raw_series.items():
+            pos = bisect_right(date_index[code], raw_d) - 1
+            if pos < 249:
+                continue
+            target_idx = _find_weekly_anchor_idx(bars, pos) if weekly_anchor else pos
+            ev = _eval_cached(code, target_idx) or _eval_cached(code, pos)
+            if ev is not None:
+                vals.append(float(ev["raw_target_pct"]) / 100.0)
+        if vals:
+            avg_pos = sum(vals) / len(vals)
+            eff = max(TIMING_MIN_EQUITY_POS, min(TIMING_MAX_EQUITY_POS, avg_pos))
+            schedule[raw_d] = round(eff, 4)
+    return schedule
+
+
+def compare_dsl_regime_timing(
+    strategy: dict,
+    dataset: dict,
+    *,
+    initial_cash: float = 100000.0,
+    regime_timing_schedule: dict[str, float] | None = None,
+) -> dict:
+    """Run paired A/B DSL backtest (baseline vs slow-variable regime timing) on the same dataset."""
+    import backtest_metrics
+    import strategy_dsl
+
+    base_params = dict(strategy.get("params") or {})
+    base_strat = dict(strategy, params=dict(base_params, regime_timing=False))
+    timed_strat = dict(strategy, params=dict(base_params, regime_timing=True))
+
+    b_orders, b_eq, b_cash, b_blocked, _ = strategy_dsl.run_dsl(base_strat, dataset, initial_cash=initial_cash)
+    t_orders, t_eq, t_cash, t_blocked, _ = strategy_dsl.run_dsl(
+        timed_strat, dataset, initial_cash=initial_cash, regime_timing_schedule=regime_timing_schedule
+    )
+
+    def _summarize(orders, eq):
+        m = backtest_metrics.compute(eq, orders, float(initial_cash))
+        vals = m.get("values") or {}
+        def _v(key, default=0.0):
+            item = vals.get(key) or {}
+            num = item.get("value")
+            return float(num) if num is not None else float(default)
+        ending = float(eq[-1]["equity"]) if eq else float(initial_cash)
+        return dict(
+            total_return_pct=round(_v("total_return") * 100.0, 2),
+            annual_return_pct=round(_v("annual_return") * 100.0, 2),
+            max_drawdown_pct=round(_v("max_drawdown") * 100.0, 2),
+            sharpe=round(_v("sharpe"), 3),
+            trade_count=len(orders),
+            ending_equity=round(ending, 2),
+        )
+
+    base_summary = _summarize(b_orders, b_eq)
+    timed_summary = _summarize(t_orders, t_eq)
+    avg_cap = (
+        round(sum(regime_timing_schedule.values()) / len(regime_timing_schedule) * 100.0, 1)
+        if regime_timing_schedule
+        else None
+    )
+    return dict(
+        baseline=base_summary,
+        with_regime_timing=timed_summary,
+        delta=dict(
+            total_return_pp=round(timed_summary["total_return_pct"] - base_summary["total_return_pct"], 2),
+            max_drawdown_improvement_pp=round(
+                abs(base_summary["max_drawdown_pct"]) - abs(timed_summary["max_drawdown_pct"]), 2
+            ),
+            sharpe_delta=round(timed_summary["sharpe"] - base_summary["sharpe"], 3),
+            avg_timing_position_pct=avg_cap,
+        ),
+    )

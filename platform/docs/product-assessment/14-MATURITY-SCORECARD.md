@@ -37,6 +37,23 @@ S_{\text{live}} &= 0.15 \times 92 + 0.08 \times 86 + 0.07 \times 86 + 0.15 \time
 
 > **剩余待运行验证项（`U`，决定从 `87.60 (L4)` 向 `L5 / 90+` 商业级演进的核心项）**：① 跨月连续调度观测（验证每日 18:00 `market_lake_sync` → 18:30 `daily_signal_push` 连续 20+ 交易日无人值守稳定性）；② 商业合规数据源接入（Wind/Tushare Pro/聚宽等）与北交所历史估值补齐（商用化阶段按需采购）。
 
+### 阶段 F：盘后风控与执行闭环实测重评（2026-12-25，测试站 `10.0.7.94` 实测 + 本地 29 项单测全绿，`87.60 → 88.71 (L4+)`）
+
+> **实测核验范围**：`c30173f..9a9115f` 共 9 个提交（35 个文件，+5,353 / −198 行，迁移 `058`–`061`）。已确认测试站 `10.0.7.94` 三容器（`quantai-test-api` / `quantai-test-web` / `quantai-test-worker`）全部 `healthy`、Alembic 处于 `061_intraday_take_profit (head)`、代码已同步至 `9a9115f`（`execute_rebalance_on_paper=True`）。
+
+| 增量功能 | 主要实现与实测证据 | 维度得分变化 |
+| --- | --- | --- |
+| 全模块行业覆盖 | 申万 2021 + 东方财富兜底行业补齐（`bc6118f`，`test_industry_enrichment.py` 4 passed） | 金融数据中心：`92.00 → 93.00` (+1.00) |
+| 资讯实体链接与自选公告预警 | `news_entity_linker.py` 实体消歧、噪音过滤、`watchlist_cninfo` 公告预警（`test_news_entity_linker.py` 5 passed；测试站 `news_import` 18:15 `submitted`） | 市场行情及个股研究：`86.00 → 88.00` (+2.00) |
+| 慢变量市场择时 | `market_regime.py`：Guard PE5Y + SlowTrend 周度锚定，联动调仓计划与企微卡片（`test_regime_risk_weekly.py` 6 passed） | 量化研究：`83.00 → 85.00` (+2.00) |
+| 盘前风控守卫与周度复盘 | `signal_risk_guard.py` 候选风险筛查；`weekly_review.py` 与调度迁移 `060`（单测全绿；`weekly_review` 已启用待周末首次触发） | 策略及回测：`88.00 → 88.50` (+0.50) |
+| A 股调仓清单 + 盘中监控 + 账户风控 | 100 股手数清单（迁移 `058`，测试站 20 条 `daily_signal_digests` 最新 3 策略 `has_plan=True`）；`daily_signal_push` 18:30:06 实测 `digests:2:deps:2:wh_ok:2`；`intraday_monitor` 14:00:45 实测 `monitored:25` 且当日真实捕获 10 条 `drop`/`stop_loss` 告警；账户回撤与单日亏损规则（`test_account_risk_alerts.py` 3 passed） | 投资组合、模拟交易及风控：`90.00 → 95.00` (+5.00) |
+| 一键模拟执行与全调度 UI | `daily_signals.py` + `task-schedules-page.tsx`（前端 `npm run typecheck` 0 错，`test_daily_signals.py` 6 passed），闭合盘后信号 → 择时控仓 → 风控拦截 → 手数清单 → 一键模拟执行 → 盘中监控闭环 | 产品交互及业务闭环：`91.00 → 94.00` (+3.00) |
+| 工程与迁移基线 | 4 个可逆迁移（`058`–`061`）+ 6 个纯单测文件 **29 passed（5.85s）** + 前端 `typecheck` 通过 | 技术架构及平台工程：`94.00 → 94.50` (+0.50) |
+
+- **阶段 F 综合加权得分**：`87.60 + 0.15 + 0.16 + 0.30 + 0.075 + 0.25 + 0.15 + 0.025` = **`88.71 / 100（L4+）`**。
+- **剩余待运行验证项（`U`）**：① `test_alert_schedules.py` 需在隔离 `qa_test` PostgreSQL 环境中回归；② `weekly_review` 周末首次定时触发与连续 20+ 交易日无人值守长稳观测；③ 商业合规数据源接入与北交所历史估值补齐（商用化阶段按需采购）。
+
 ---
 
 ## 一、初评基线：10 大维度与 31 个子模块成熟度明细表（`fbe7443` 历史存档）
