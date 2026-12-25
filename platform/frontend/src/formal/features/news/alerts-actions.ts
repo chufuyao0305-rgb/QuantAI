@@ -94,9 +94,10 @@ export function createAlertsActions(ctx: AlertsActionContext) {
   }
 
   function cfg() {
+    const accountLevel = ['cash_available', 'account_drawdown', 'daily_loss'].includes(ctx.kind)
     return {
       kind: ctx.kind,
-      instrument: ctx.kind === 'cash_available' ? null : ctx.symbol,
+      instrument: accountLevel ? null : ctx.symbol,
       threshold: ctx.threshold,
       comparator: ctx.kind === 'news_label' ? 'gte' : ctx.compare,
       label: ctx.kind === 'news_label' ? ctx.label : null,

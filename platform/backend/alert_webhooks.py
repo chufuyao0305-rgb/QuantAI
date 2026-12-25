@@ -177,24 +177,56 @@ def delete_webhook(db, space, webhook_id) -> None:
         raise ValueError("WEBHOOK_MISSING")
 
 
+_METRIC_LABELS_ZH = {
+    "price_close": "收盘价",
+    "position_weight": "持仓占比",
+    "cash_available": "可用现金",
+    "account_drawdown": "账户最大回撤",
+    "daily_loss": "账户单日亏损",
+    "news_label": "资讯情绪计数",
+}
+_RATIO_METRICS = frozenset({"position_weight", "account_drawdown", "daily_loss"})
+
+
+def _fmt_metric_val(metric: str, val) -> str:
+    if metric in _RATIO_METRICS:
+        try:
+            return f"{float(val) * 100:.2f}%"
+        except (TypeError, ValueError):
+            return str(val)
+    return str(val)
+
+
 def format_payload(channel: str, event: dict) -> dict:
     """Format an alert event for WeCom, Feishu, or Generic JSON webhook."""
-    title = f"[QuantAI 预警] {event.get('rule_name', 'Alert')}"
-    inst = event.get("instrument") or "ACCOUNT"
-    metric = event.get("metric", "")
-    val = event.get("value", "")
-    comp = ">=" if event.get("comparator") == "gte" else "<="
-    thresh = event.get("threshold", "")
-    observed = event.get("observed_at", "")
+    rule_name = event.get("rule_name", "Alert")
+    inst_raw = event.get("instrument")
+    inst = _short_code(inst_raw) if inst_raw else "模拟盘账户"
+    metric = str(event.get("metric", ""))
+    metric_zh = _METRIC_LABELS_ZH.get(metric, metric)
+    val_str = _fmt_metric_val(metric, event.get("value", ""))
+    thresh_str = _fmt_metric_val(metric, event.get("threshold", ""))
+    comp = "≥" if event.get("comparator") == "gte" else "≤"
+    observed = str(event.get("observed_at", ""))[:19].replace("T", " ")
     mode = "合成演示" if event.get("synthetic") else "真实 A 股"
-    lines = [
-        f"**{title}**" if channel == "wecom" else title,
-        f"标的: {inst} ({mode})",
-        f"指标: {metric} = {val} (阈值 {comp} {thresh})",
-        f"时点: {observed}",
-    ]
     if channel == "wecom":
-        return {"msgtype": "markdown", "markdown": {"content": "\n> ".join(lines)}}
+        content = "\n\n".join([
+            f"### QuantAI 风控预警 · {rule_name}",
+            "\n".join([
+                f"> **监控对象**：{inst}（{mode}）",
+                f"> **触发指标**：<font color=\"warning\">{metric_zh} {val_str}</font>（阈值 {comp} {thresh_str}）",
+                f"> **观测时点**：{observed}",
+            ]),
+            "<font color=\"comment\">注：来源于模拟盘规则预警引擎自动评估。</font>",
+        ])
+        return {"msgtype": "markdown", "markdown": {"content": content}}
+    title = f"[QuantAI 预警] {rule_name}"
+    lines = [
+        title,
+        f"监控对象: {inst} ({mode})",
+        f"触发指标: {metric_zh} = {val_str} (阈值 {comp} {thresh_str})",
+        f"观测时点: {observed}",
+    ]
     if channel == "feishu":
         return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
     return {"event": "quantai.alert.triggered", **event}

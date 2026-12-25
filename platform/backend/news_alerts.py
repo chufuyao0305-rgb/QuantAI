@@ -79,8 +79,12 @@ class Import(BaseModel,extra='forbid'):
         return self
 
 
+ACCOUNT_LEVEL_KINDS=('cash_available','account_drawdown','daily_loss')
+RISK_METRIC_KINDS=('account_drawdown','daily_loss')
+
+
 class RuleConfig(BaseModel,extra='forbid'):
-    kind:Literal['price_close','position_weight','cash_available','news_label']
+    kind:Literal['price_close','position_weight','cash_available','account_drawdown','daily_loss','news_label']
     instrument:str|None=Field(default=None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$')
     comparator:Literal['gte','lte']='gte'
     threshold:D=Field(ge=0,le=10000000,decimal_places=6,allow_inf_nan=False)
@@ -89,11 +93,11 @@ class RuleConfig(BaseModel,extra='forbid'):
 
     @model_validator(mode='after')
     def valid(self):
-        if (self.kind=='cash_available')!=(self.instrument is None): raise ValueError('instrument')
+        if (self.kind in ACCOUNT_LEVEL_KINDS)!=(self.instrument is None): raise ValueError('instrument')
         if self.kind=='news_label':
             if self.label is None or self.lookback_days is None or self.comparator!='gte' or not 1<=self.threshold<=20 or self.threshold!=self.threshold.to_integral_value(): raise ValueError('news threshold')
         elif self.label is not None or self.lookback_days is not None: raise ValueError('news fields')
-        if self.kind=='position_weight' and self.threshold>1: raise ValueError('weight')
+        if self.kind in ('position_weight','account_drawdown','daily_loss') and self.threshold>1: raise ValueError('ratio')
         if self.kind=='price_close' and self.threshold<=0: raise ValueError('price')
         return self
 
@@ -397,7 +401,10 @@ def frozen(db,space,user,body):
     if any(v['account_id']!=a['id'] for v in selected): raise ValueError('ALERT_ACCOUNT_MISMATCH')
     articles=news(db,space,user,cutoff,limit=50)['items'] if any(v['config']['kind']=='news_label' for v in selected) else []
     is_synth=bool(a.get('synthetic',True))
-    return dict(account=a,versions=selected,news=articles,as_of=cutoff.isoformat(),synthetic=is_synth,external_calls=0)
+    out=dict(account=a,versions=selected,news=articles,as_of=cutoff.isoformat(),synthetic=is_synth,external_calls=0)
+    if any(v['config']['kind'] in RISK_METRIC_KINDS for v in selected):
+        out['risk']=paper.risk_metrics(db,space,user,body.account_id)
+    return out
 
 
 def submit_evaluation(db,space,user,key,body):
@@ -444,6 +451,16 @@ def observe(inputs,v):
         source.update(instrument=symbol,ledger_sha256=a['ledger_sha256'],market_value=p['market_value'],equity=a['equity'])
     elif kind=='cash_available':
         value=D(a['available_cash']);source.update(ledger_sha256=a['ledger_sha256'])
+    elif kind=='account_drawdown':
+        risk=inputs.get('risk') or {}
+        value=D(str(risk.get('drawdown','0')))
+        source.update(ledger_sha256=a['ledger_sha256'],equity=str(risk.get('equity',a['equity'])),
+                      peak_equity=str(risk.get('peak_equity',a['equity'])),peak_session=int(risk.get('peak_session',0)))
+    elif kind=='daily_loss':
+        risk=inputs.get('risk') or {}
+        value=D(str(risk.get('daily_loss','0')))
+        source.update(ledger_sha256=a['ledger_sha256'],equity=str(risk.get('equity',a['equity'])),
+                      prev_equity=str(risk.get('prev_equity',a['equity'])))
     else:
         since=cutoff-timedelta(days=cfg['lookback_days'])
         visible=[n for n in inputs['news'] if symbol in n['content']['instruments'] and n['annotation']['label']==cfg['label']

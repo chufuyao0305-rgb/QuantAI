@@ -459,3 +459,51 @@ def history(db,space,user,identifier,before=None,limit=50):
     read(db,space,user,identifier)
     rows=db.execute(text('SELECT seq,payload,sha256 FROM paper_ledger WHERE account_id=:id AND (CAST(:before AS integer) IS NULL OR seq<:before) ORDER BY seq DESC LIMIT :limit'),dict(id=identifier,before=before,limit=limit)).all()
     return dict(items=[dict(payload=r.payload,sha256=r.sha256) for r in rows],next_cursor=rows[-1].seq if len(rows)==limit else None)
+
+
+def risk_metrics(db,space,user,identifier):
+    """Deterministically replay the immutable paper_ledger to compute account drawdown & daily loss."""
+    a=db.execute(text('SELECT * FROM paper_accounts WHERE id=:id AND workspace_id=:s AND owner_id=:u FOR SHARE'),dict(id=identifier,s=space,u=user)).first()
+    if not a: raise ValueError('PAPER_ACCOUNT_MISSING')
+    entries=db.execute(text('SELECT payload FROM paper_ledger WHERE account_id=:id ORDER BY seq'),dict(id=a.id)).all()
+    dates=a.snapshot['dates']
+    marks_by_date=defaultdict(dict)
+    for b in a.snapshot['bars']:
+        marks_by_date[b['date']][b['instrument_id']]=D(str(b['close']))
+
+    cash=D(0);held=defaultdict(int)
+    session_equities={0:D(a.initial_cash)}
+    for row in entries:
+        p=row.payload
+        cash+=D(p['cash_delta'])
+        if p.get('instrument'):
+            held[p['instrument']]+=int(p['quantity_delta'])
+        if p['kind']=='session_close':
+            s=int(p['session'])
+            day_marks=marks_by_date.get(dates[s],{})
+            session_equities[s]=cash+sum(qty*day_marks.get(inst,D(0)) for inst,qty in held.items() if qty)
+
+    cur_s=int(a.session)
+    cur_marks=marks_by_date.get(dates[cur_s],{})
+    cur_equity=cash+sum(qty*cur_marks.get(inst,D(0)) for inst,qty in held.items() if qty)
+    session_equities[cur_s]=cur_equity
+
+    ordered=[session_equities[s] for s in sorted(session_equities) if s<=cur_s]
+    peak_session=0;peak_equity=D(a.initial_cash)
+    for s in sorted(session_equities):
+        if s<=cur_s and session_equities[s]>peak_equity:
+            peak_equity=session_equities[s];peak_session=s
+    prev_equity=session_equities.get(cur_s-1,D(a.initial_cash)) if cur_s>0 else D(a.initial_cash)
+
+    drawdown=max(D(0),(peak_equity-cur_equity)/peak_equity) if peak_equity>0 else D(0)
+    daily_loss=max(D(0),(prev_equity-cur_equity)/prev_equity) if prev_equity>0 else D(0)
+    return dict(
+        session=cur_s,
+        equity=amount(cur_equity),
+        peak_equity=amount(peak_equity),
+        peak_session=peak_session,
+        prev_equity=amount(prev_equity),
+        drawdown=amount(drawdown),
+        daily_loss=amount(daily_loss),
+        sessions_observed=len(ordered),
+    )

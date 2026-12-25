@@ -79,19 +79,19 @@ export function AlertRulesPanel({ ctrl }: Props) {
           style={{ width: 190 }}
         />
         <Select
-          style={{ width: 190 }}
+          style={{ width: 200 }}
           aria-label={t('m4cKind')}
           value={kind}
           onChange={(v) => {
             setKind(v)
-            setThreshold('1')
+            setThreshold(v === 'account_drawdown' ? '0.05' : v === 'daily_loss' ? '0.03' : '1')
           }}
-          options={['price_close', 'position_weight', 'cash_available', 'news_label'].map((k) => ({
+          options={['price_close', 'position_weight', 'cash_available', 'account_drawdown', 'daily_loss', 'news_label'].map((k) => ({
             value: k,
             label: metric(k),
           }))}
         />
-        {kind !== 'cash_available' && (
+        {!['cash_available', 'account_drawdown', 'daily_loss'].includes(kind) && (
           <Input
             style={{ width: 160 }}
             aria-label={t('paperSymbol')}
@@ -105,8 +105,8 @@ export function AlertRulesPanel({ ctrl }: Props) {
           addonBefore={t('m4cThreshold')}
           type="number"
           min="0"
-          max={kind === 'position_weight' ? 1 : kind === 'news_label' ? 20 : 10000000}
-          step={kind === 'news_label' ? 1 : 0.000001}
+          max={['position_weight', 'account_drawdown', 'daily_loss'].includes(kind) ? 1 : kind === 'news_label' ? 20 : 10000000}
+          step={kind === 'news_label' ? 1 : ['account_drawdown', 'daily_loss'].includes(kind) ? 0.01 : 0.000001}
           value={threshold}
           onChange={(e) => setThreshold(e.target.value)}
           style={{ width: 210 }}
