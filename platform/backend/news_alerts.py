@@ -1,4 +1,5 @@
 """Synthetic and public news, frozen rule observations and independent in-app delivery."""
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime,timezone,timedelta
 from decimal import Decimal as D
@@ -12,14 +13,19 @@ import paper,tasks
 
 UTC=timezone.utc
 TZ=timezone(timedelta(hours=8))
-LABELS=('positive','negative','mixed','unassessed')
+LABELS=('positive','negative','mixed','neutral','unassessed')
 WORDS={'positive':['approved','expansion'],'negative':['cancelled','delay']}
 ALGORITHM='synthetic-keywords-v1'
 CN_WORDS={'positive':['增长','预增','扭亏','中标','获批','回购','增持','分红','签署','突破','上调','创新高'],
           'negative':['下滑','预亏','亏损','减持','处罚','立案','诉讼','违规','下调','终止','风险提示','退市','冻结','质押']}
-CN_ALGORITHM='cn-keywords-v1'
+CN_V1_ALGORITHM='cn-keywords-v1'
+CN_V2_ALGORITHM='cn-finance-v2'
+CN_ALGORITHM='cn-finance-v3'
+CN_LEXICON_VERSIONS={CN_V2_ALGORITHM:'v2',CN_ALGORITHM:'v3'}
+INDEX_BACKFILL_LIMIT=500
 PUBLIC_ORIGIN='public_scraped'
 PUBLIC_RESTRICTIONS=['scraped_public_unlicensed','personal_only','summary_link_only']
+FOCUS_CODES_LIMIT=50
 RULE_ALGORITHM='paper-observation-threshold-v1'
 
 
@@ -45,18 +51,32 @@ def fixtures(version):
     return rows
 
 
-def annotate_cn(content):
+def annotate_cn_v1(content):
     text_value=' '.join((content['title']['zh'],content['summary']['zh']))
     counts={term:text_value.count(term) for words in CN_WORDS.values() for term in words}
     positive={t for t in CN_WORDS['positive'] if counts[t]};negative={t for t in CN_WORDS['negative'] if counts[t]}
     label='mixed' if positive and negative else 'positive' if positive else 'negative' if negative else 'unassessed'
-    return dict(algorithm=CN_ALGORITHM,dictionary_sha256=digest(CN_WORDS),label=label,matched_terms=sorted(positive|negative),
+    return dict(algorithm=CN_V1_ALGORITHM,dictionary_sha256=digest(CN_WORDS),label=label,matched_terms=sorted(positive|negative),
                 coverage=dict(matched_occurrences=sum(counts.values()),token_count=len(text_value)),
                 synthetic=False,external_calls=0,not_live_sentiment=True)
 
 
-def annotate(content):
-    if content.get('origin')==PUBLIC_ORIGIN: return annotate_cn(content)
+def annotate_cn(content,algorithm=CN_ALGORITHM):
+    import news_events
+    title,summary=content['title']['zh'],content['summary']['zh'];version=CN_LEXICON_VERSIONS[algorithm]
+    r=news_events.analyze(title,summary,content.get('provider') or '',version=version,linked=bool(content.get('instruments')))
+    return dict(algorithm=algorithm,dictionary_sha256=news_events.lexicon_sha256(version),label=r['label'],score=r['score'],
+                event_type=r['event_type'],impact_level=r['impact_level'],matched_terms=r['sentiment_terms'],
+                negated_terms=r['negated_terms'],event_terms=r['event_terms'],
+                coverage=dict(matched_occurrences=r['occurrences'],token_count=len(' '.join((title,summary)))),
+                synthetic=False,external_calls=0,not_live_sentiment=True)
+
+
+def annotate(content,algorithm=None):
+    """Annotate new content with the current algorithm; pass a stored algorithm to re-derive it for verification."""
+    if content.get('origin')==PUBLIC_ORIGIN:
+        if algorithm==CN_V1_ALGORITHM: return annotate_cn_v1(content)
+        return annotate_cn(content,algorithm if algorithm in CN_LEXICON_VERSIONS else CN_ALGORITHM)
     text_value=' '.join((content['title']['en'],content['summary']['en'],(content['body'] or {}).get('en','')))
     tokens=re.findall('[a-z]+',text_value.lower())
     positive=set(tokens)&set(WORDS['positive']);negative=set(tokens)&set(WORDS['negative'])
@@ -72,10 +92,16 @@ class Import(BaseModel,extra='forbid'):
     code:str|None=Field(default=None,pattern=r'^\d{6}\.(SH|SZ)$')
     limit:int=Field(default=20,ge=1,le=50,strict=True)
     only_a_share:bool=False
+    codes:list[str]|None=Field(default=None,min_length=1,max_length=FOCUS_CODES_LIMIT)
+    since:datetime|None=None
 
     @model_validator(mode='after')
     def valid(self):
         if (self.source in ('cninfo','eastmoney'))!=(self.code is not None): raise ValueError('code')
+        if (self.codes is None)!=(self.since is None): raise ValueError('codes')
+        if self.codes is not None:
+            if self.source!='watchlist_cninfo' or len(set(self.codes))!=len(self.codes) or any(not re.fullmatch(r'\d{6}\.(SH|SZ)',c) for c in self.codes): raise ValueError('codes')
+            if self.since.tzinfo is None or self.since.utcoffset() is None: raise ValueError('since')
         return self
 
 
@@ -88,7 +114,7 @@ class RuleConfig(BaseModel,extra='forbid'):
     instrument:str|None=Field(default=None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$')
     comparator:Literal['gte','lte']='gte'
     threshold:D=Field(ge=0,le=10000000,decimal_places=6,allow_inf_nan=False)
-    label:Literal['positive','negative','mixed','unassessed']|None=None
+    label:Literal['positive','negative','mixed','neutral','unassessed']|None=None
     lookback_days:int|None=Field(default=None,ge=1,le=30,strict=True)
 
     @model_validator(mode='after')
@@ -156,6 +182,8 @@ def submit_import(db,space,user,key,body):
         inputs=dict(source=body.source,code=body.code,limit=body.limit,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
         if body.only_a_share:
             inputs['only_a_share']=True
+        if body.codes is not None:
+            inputs.update(codes=body.codes,since=body.since.astimezone(UTC).isoformat(),external_calls=len(body.codes))
     identifier,created=submit_task(db,space,user,key,'news_import',inputs)
     if created: db.execute(text('INSERT INTO news_imports VALUES (:id,CAST(:i AS jsonb),:h)'),dict(id=identifier,i=encoded(inputs),h=digest(inputs)))
     return identifier,created
@@ -171,7 +199,7 @@ def item(db,space,user,identifier,as_of=None,source_ids=None):
     cutoff=aware(as_of or datetime.now(UTC))
     row=db.execute(text('SELECT * FROM news_items WHERE id=:id AND workspace_id=:s AND owner_id=:u'),dict(id=identifier,s=space,u=user)).first()
     if not row: raise ValueError('NEWS_ITEM_MISSING')
-    if digest(row.content)!=row.sha256 or digest(row.annotation)!=row.annotation_sha256 or annotate(row.content)!=row.annotation: raise ValueError('NEWS_ITEM_INTEGRITY')
+    if digest(row.content)!=row.sha256 or digest(row.annotation)!=row.annotation_sha256 or annotate(row.content,row.annotation.get('algorithm'))!=row.annotation: raise ValueError('NEWS_ITEM_INTEGRITY')
     if row.content['rights']=='summary_link_only' and row.content['body'] is not None: raise ValueError('NEWS_RETENTION_INVALID')
     sources=[]
     for r in db.execute(text('SELECT * FROM news_sources WHERE item_id=:id ORDER BY id'),dict(id=identifier)):
@@ -182,64 +210,157 @@ def item(db,space,user,identifier,as_of=None,source_ids=None):
                 sources=sorted(sources,key=lambda p:(aware(p['available_at']),p['id'])),as_of=cutoff.isoformat())
 
 
-def news(db,space,user,as_of=None,instrument=None,label=None,before=None,limit=20):
-    cutoff=aware(as_of or datetime.now(UTC));visible=[]
-    for identifier in db.scalars(text('SELECT id FROM news_items WHERE workspace_id=:s AND owner_id=:u AND (CAST(:before AS uuid) IS NULL OR id<:before) ORDER BY id DESC'),dict(s=space,u=user,before=before)):
-        try: value=item(db,space,user,identifier,cutoff)
+def derived(content,annotation):
+    """Event type, impact and score for the query index; v2 annotations carry them, older ones are re-derived."""
+    if 'event_type' in annotation: return annotation['event_type'],annotation['impact_level'],annotation['score']
+    import news_events
+    title=content['title'].get('zh') or content['title'].get('en') or ''
+    summary=content['summary'].get('zh') or content['summary'].get('en') or ''
+    r=news_events.analyze(title,summary,content.get('provider') or '',linked=bool(content.get('instruments')))
+    return r['event_type'],r['impact_level'],r['score']
+
+
+def index_item(db,identifier,content,annotation):
+    event,impact,score=derived(content,annotation)
+    db.execute(text("""UPDATE news_items i SET
+        instruments=ARRAY(SELECT jsonb_array_elements_text(i.content->'instruments')),label=i.annotation->>'label',
+        provider=coalesce(i.content->>'provider',(SELECT s.source_id FROM news_sources s WHERE s.item_id=i.id ORDER BY (s.payload->>'available_at')::timestamptz,s.id LIMIT 1)),
+        first_available_at=(SELECT min((s.payload->>'available_at')::timestamptz) FROM news_sources s WHERE s.item_id=i.id),
+        first_published_at=(SELECT min((s.payload->>'published_at')::timestamptz) FROM news_sources s WHERE s.item_id=i.id),
+        event_type=:event,impact_level=:impact,sentiment_score=:score WHERE i.id=:id"""),dict(id=identifier,event=event,impact=impact,score=score))
+
+
+def ensure_index(db,space,user):
+    """Fill index columns for rows written before migration 065 (bounded per call)."""
+    for row in db.execute(text('SELECT id,content,annotation FROM news_items WHERE workspace_id=:s AND owner_id=:u AND (event_type IS NULL OR first_available_at IS NULL) LIMIT :n'),dict(s=space,u=user,n=INDEX_BACKFILL_LIMIT)):
+        index_item(db,row.id,row.content,row.annotation)
+
+
+def referenced_items(db):
+    """Items frozen into alert evaluation inputs; their annotation is part of that evidence and must stay as stored."""
+    return {r[0] for r in db.execute(text("SELECT DISTINCT n->>'id' FROM alert_evaluations e,jsonb_array_elements(e.inputs->'news') n"))}
+
+
+def reannotate_public(db,apply=False,limit=None):
+    """Re-label verified public items with the current algorithm, skipping items referenced by alert evaluations."""
+    keep=referenced_items(db);stats=dict(scanned=0,upgraded=0,referenced=0,integrity_failed=0);changes=Counter()
+    rows=db.execute(text("""SELECT id,content,sha256,annotation,annotation_sha256 FROM news_items
+        WHERE content->>'origin'=:origin AND annotation->>'algorithm'<>:algorithm ORDER BY id LIMIT :n"""),
+        dict(origin=PUBLIC_ORIGIN,algorithm=CN_ALGORITHM,n=limit)).all()
+    for row in rows:
+        stats['scanned']+=1
+        if str(row.id) in keep: stats['referenced']+=1;continue
+        if digest(row.content)!=row.sha256 or digest(row.annotation)!=row.annotation_sha256 or annotate(row.content,row.annotation.get('algorithm'))!=row.annotation:
+            stats['integrity_failed']+=1;continue
+        fresh=annotate(row.content);changes[(row.annotation['label'],fresh['label'])]+=1;stats['upgraded']+=1
+        if apply:
+            db.execute(text('UPDATE news_items SET annotation=CAST(:a AS jsonb),annotation_sha256=:h WHERE id=:id'),dict(a=encoded(fresh),h=digest(fresh),id=row.id))
+            index_item(db,row.id,row.content,fresh)
+    return dict(stats,algorithm=CN_ALGORITHM,applied=apply,label_changes=[dict(before=a,after=b,count=n) for (a,b),n in sorted(changes.items())])
+
+
+def news(db,space,user,as_of=None,instrument=None,label=None,before=None,limit=20,*,source=None,event_type=None,impact=None,query=None,since=None,public_only=False):
+    """Visible items, newest first by first availability, keyset-paged by item id."""
+    cutoff=aware(as_of or datetime.now(UTC));ensure_index(db,space,user)
+    where=['workspace_id=:s','owner_id=:u','first_available_at<=:cutoff'];params=dict(s=space,u=user,cutoff=cutoff,limit=limit)
+    if before:
+        anchor=db.scalar(text('SELECT first_available_at FROM news_items WHERE id=:id AND workspace_id=:s AND owner_id=:u'),dict(id=before,s=space,u=user))
+        if anchor is None: raise ValueError('NEWS_CURSOR_MISSING')
+        where.append('(first_available_at,id)<(:anchor,:before)');params.update(anchor=anchor,before=before)
+    if instrument: where.append('instruments @> ARRAY[CAST(:instrument AS text)]');params['instrument']=instrument
+    if label: where.append('label=:label');params['label']=label
+    if source: where.append('EXISTS (SELECT 1 FROM news_sources ns WHERE ns.item_id=news_items.id AND ns.source_id=:source)');params['source']=source
+    if event_type: where.append('event_type=:event_type');params['event_type']=event_type
+    if impact: where.append('impact_level=:impact');params['impact']=impact
+    if since: where.append('first_available_at>=:since');params['since']=aware(since)
+    if public_only: where.append("content->>'origin'=:origin");params['origin']=PUBLIC_ORIGIN
+    if query:
+        where.append("(content->'title'->>'zh' ILIKE :query ESCAPE '\\' OR content->'summary'->>'zh' ILIKE :query ESCAPE '\\')")
+        params['query']='%'+re.sub(r'([\\%_])',r'\\\1',query)+'%'
+    visible=[]
+    for identifier in db.scalars(text(f"SELECT id FROM news_items WHERE {' AND '.join(where)} ORDER BY first_available_at DESC,id DESC LIMIT :limit"),params):
+        try: visible.append(item(db,space,user,identifier,cutoff))
         except ValueError as error:
-            if str(error)=='NEWS_ITEM_MISSING': continue
-            raise
-        if instrument and instrument not in value['content']['instruments'] or label and value['annotation']['label']!=label: continue
-        visible.append(value)
-        if len(visible)==limit: break
+            if str(error)!='NEWS_ITEM_MISSING': raise
     return dict(items=visible,next_cursor=visible[-1]['id'] if len(visible)==limit else None,as_of=cutoff.isoformat(),
                 synthetic=all(v['content'].get('origin')!=PUBLIC_ORIGIN for v in visible))
 
 
-def topics(db, space, user, as_of=None):
-    cutoff = aware(as_of or datetime.now(UTC))
-    grouped = {}
-    cursor = None
-    synthetic = True
-    while True:
-        page = news(db, space, user, cutoff, before=cursor, limit=50)
-        synthetic = synthetic and page["synthetic"]
-        for entry in page["items"]:
-            for symbol in set(entry["content"]["instruments"]):
-                counts = grouped.setdefault(symbol, dict(positive=0, negative=0, mixed=0, unassessed=0))
-                counts[entry["annotation"]["label"]] += 1
-        cursor = page["next_cursor"]
-        if not cursor:
-            break
-    return dict(items=[dict(instrument=symbol, total=sum(counts.values()), **counts)
-                       for symbol, counts in sorted(grouped.items())],
-                as_of=cutoff.isoformat(), synthetic=synthetic)
+def topics(db,space,user,as_of=None,days=None):
+    """Per-instrument coverage, sentiment balance and heat (last 24h against the prior 20-day daily average)."""
+    import news_events,news_entity_linker
+    cutoff=aware(as_of or datetime.now(UTC));ensure_index(db,space,user)
+    window="(CAST(:days AS integer) IS NULL OR first_available_at>CAST(:cutoff AS timestamptz)-make_interval(days=>CAST(:days AS integer)))"
+    params=dict(s=space,u=user,cutoff=cutoff,days=days)
+    base=f"FROM news_items WHERE workspace_id=:s AND owner_id=:u AND first_available_at<=:cutoff"
+    rows=db.execute(text(f"""SELECT inst,
+        count(*) FILTER (WHERE {window}) AS total,
+        count(*) FILTER (WHERE {window} AND label='positive') AS positive,
+        count(*) FILTER (WHERE {window} AND label='negative') AS negative,
+        count(*) FILTER (WHERE {window} AND label='mixed') AS mixed,
+        count(*) FILTER (WHERE {window} AND label='neutral') AS neutral,
+        count(*) FILTER (WHERE {window} AND label='unassessed') AS unassessed,
+        count(*) FILTER (WHERE {window} AND impact_level='high') AS high_impact,
+        count(*) FILTER (WHERE first_available_at>CAST(:cutoff AS timestamptz)-interval '1 day') AS last_24h,
+        count(*) FILTER (WHERE first_available_at<=CAST(:cutoff AS timestamptz)-interval '1 day' AND first_available_at>CAST(:cutoff AS timestamptz)-interval '21 days') AS prior_20d,
+        max(first_available_at) FILTER (WHERE {window}) AS latest_at
+        {base.replace('FROM news_items','FROM news_items, unnest(instruments) AS inst')}
+        GROUP BY inst HAVING count(*) FILTER (WHERE {window})>0 ORDER BY total DESC,inst LIMIT 300"""),params).mappings().all()
+    names=news_entity_linker.instrument_names([r['inst'] for r in rows],db=db,workspace_id=space)
+    items=[]
+    for r in rows:
+        baseline=r['prior_20d']/20
+        items.append(dict(instrument=r['inst'],name=names.get(r['inst']),total=r['total'],positive=r['positive'],negative=r['negative'],
+                          mixed=r['mixed'],neutral=r['neutral'],unassessed=r['unassessed'],high_impact=r['high_impact'],
+                          last_24h=r['last_24h'],heat=round(r['last_24h']/baseline,2) if baseline else None,
+                          sentiment_index=round(100*(r['positive']-r['negative'])/r['total']) if r['total'] else 0,
+                          latest_at=r['latest_at'].isoformat() if r['latest_at'] else None))
+    events=db.execute(text(f"SELECT coalesce(event_type,'general') AS kind,count(*) AS n,count(*) FILTER (WHERE impact_level='high') AS high {base} AND {window} GROUP BY 1 ORDER BY 2 DESC"),params).all()
+    labels=dict(db.execute(text(f"SELECT coalesce(label,'unassessed'),count(*) {base} AND {window} GROUP BY 1"),params).all())
+    public=db.scalar(text(f"SELECT count(*) {base} AND {window} AND content->>'origin'=:origin"),dict(params,origin=PUBLIC_ORIGIN))
+    summary=dict(by_event=[dict(event_type=e.kind,label_zh=news_events.EVENT_LABELS_ZH.get(e.kind,e.kind),label_en=news_events.EVENT_LABELS_EN.get(e.kind,e.kind),count=e.n) for e in events],
+                 by_sentiment=labels,high_impact_count=sum(e.high for e in events))
+    return dict(items=items,as_of=cutoff.isoformat(),days=days,synthetic=not public,event_summary=summary)
 
 
-def public_rows(source,code,limit,retrieved,fetch=None,*,db=None,workspace_id=None,owner_id=None,only_a_share=False,catalog=None):
+def public_rows(source,code,limit,retrieved,fetch=None,*,db=None,workspace_id=None,owner_id=None,only_a_share=False,catalog=None,
+                codes=None,since=None,stats=None):
     """Fetch a bounded public page and shape it like fixture rows (summary and link only).
 
     Automatically links mentioned A-share stocks (`instruments`) from title/summary using
     the local instruments catalog, supports `only_a_share` noise filtering on broad
     telegraph streams, and supports `watchlist_cninfo` batch announcement sync for focus stocks.
+    With frozen `codes` and `since` (scheduled sync) every stock is read from `since` onwards with
+    up to `limit` announcements each; otherwise the latest few per current focus stock are sampled.
     """
     import news_entity_linker
 
+    live=fetch is None
     if source=='watchlist_cninfo':
         import public_news
-        focus_codes=news_entity_linker.collect_focus_codes(db,workspace_id,owner_id,max_codes=15) if db is not None else []
+        if codes is not None:
+            focus_codes,per_stock=list(codes),limit
+        else:
+            focus_codes=news_entity_linker.collect_focus_codes(db,workspace_id,owner_id,max_codes=15) if db is not None else []
+            per_stock=max(1,min(3,limit))
         if not focus_codes:
             return []
-        per_stock=max(1,min(3,limit))
-        batch_fetcher=(lambda c, lim: fetch('cninfo', c, lim)) if fetch is not None else None
-        raw_items=public_news.cninfo_announcements_batch(focus_codes,limit_per_stock=per_stock,fetcher=batch_fetcher).get('items',[])[:limit]
+        if fetch is not None: batch_fetcher=lambda c,lim: fetch('cninfo',c,lim)
+        elif since is not None: batch_fetcher=lambda c,lim: public_news.cninfo(c,lim,since=since)
+        else: batch_fetcher=None
+        batch=public_news.cninfo_announcements_batch(focus_codes,limit_per_stock=per_stock,fetcher=batch_fetcher)
+        if batch['errors'] and len(batch['errors'])==len(focus_codes):
+            first=batch['errors'][0]['error']
+            raise ValueError(first if first.startswith('NEWS_') else 'NEWS_FETCH_FAILED')
+        if stats is not None: stats.update(codes=len(focus_codes),failed_codes=[e['code'] for e in batch['errors']])
+        raw_items=batch['items'] if codes is not None else batch['items'][:limit]
     else:
         if fetch is None:
             import public_news
             fetch=public_news.fetch
         raw_items=fetch(source,code,limit)
 
-    cat=catalog if catalog is not None else news_entity_linker.get_catalog(db=db,workspace_id=workspace_id)
+    cat=catalog if catalog is not None else news_entity_linker.get_catalog(db=db,workspace_id=workspace_id,allow_remote=live)
     rows=[]
     for raw in raw_items:
         raw_published=aware(raw['published_at'])
@@ -266,37 +387,84 @@ def public_rows(source,code,limit,retrieved,fetch=None,*,db=None,workspace_id=No
     return rows
 
 
-def import_news(db,task,fetch=None):
+def known_link(db,space,user,source):
+    """An item already holding this exact public link (it may have been merged from another wire)."""
+    row=db.execute(text('SELECT i.id,i.sha256,i.content FROM news_sources ns JOIN news_items i ON i.id=ns.item_id WHERE i.workspace_id=:s AND i.owner_id=:u AND ns.source_id=:src AND ns.canonical_uri=:uri LIMIT 1'),
+                   dict(s=space,u=user,src=source['source_id'],uri=source['canonical_uri'])).first()
+    return (row.id,row.sha256,row.content) if row else None
+
+
+def near_duplicate(db,space,user,content,source):
+    """The same event wired by another public source within the dedup window; announcements are never merged."""
+    import news_dedup
+    if source['source_id']=='cninfo': return None
+    moment=aware(source['available_at'])
+    rows=db.execute(text("""SELECT i.id,i.sha256,i.content FROM news_items i
+        WHERE i.workspace_id=:s AND i.owner_id=:u AND i.content->>'origin'=:origin
+          AND i.first_available_at BETWEEN :lo AND :hi
+          AND NOT EXISTS (SELECT 1 FROM news_sources ns WHERE ns.item_id=i.id AND ns.source_id IN (:src,'cninfo'))
+        ORDER BY i.first_available_at DESC LIMIT :n"""),
+        dict(s=space,u=user,origin=PUBLIC_ORIGIN,lo=moment-news_dedup.WINDOW,hi=moment+news_dedup.WINDOW,src=source['source_id'],n=news_dedup.CANDIDATE_LIMIT)).all()
+    match,_=news_dedup.best_match(content['title']['zh'],[(row.id,row.content['title']['zh']) for row in rows])
+    row=next((row for row in rows if row.id==match),None)
+    return (row.id,row.sha256,row.content) if row else None
+
+
+def import_request(db,task):
     r=db.execute(text('SELECT i.*,t.workspace_id,t.owner_id,t.input_hash,t.created_at FROM news_imports i JOIN tasks t ON t.id=i.task_id WHERE i.task_id=:id'),dict(id=task)).one()
     public=r.inputs.get('source') not in (None,'fixture')
     if digest(r.inputs)!=r.sha256 or r.sha256!=r.input_hash or not public and r.inputs['rows']!=fixtures(r.inputs['fixture_version']): raise ValueError('NEWS_IMPORT_INTEGRITY')
+    return r,public
+
+
+def fetch_rows(db,task,fetch=None):
+    """Network phase of a public import, kept outside the result transaction; None for fixtures."""
+    r,public=import_request(db,task)
+    if not public: return None
+    retrieved=datetime.now(UTC);stats={}
+    try:
+        rows=public_rows(
+            r.inputs['source'],r.inputs['code'],r.inputs['limit'],retrieved,fetch,
+            db=db,workspace_id=r.workspace_id,owner_id=r.owner_id,
+            only_a_share=bool(r.inputs.get('only_a_share',False)),
+            codes=r.inputs.get('codes'),since=aware(r.inputs['since']) if r.inputs.get('since') else None,stats=stats,
+        )
+    except ValueError as error: raise ValueError(str(error) if str(error).startswith('NEWS_') else 'NEWS_FETCH_FAILED') from None
+    return dict(rows=rows,retrieved=retrieved,stats=stats)
+
+
+def import_news(db,task,fetch=None,fetched=None):
+    r,public=import_request(db,task)
     if public:
-        retrieved=datetime.now(UTC)
-        try:
-            rows=public_rows(
-                r.inputs['source'],r.inputs['code'],r.inputs['limit'],retrieved,fetch,
-                db=db,workspace_id=r.workspace_id,owner_id=r.owner_id,
-                only_a_share=bool(r.inputs.get('only_a_share',False)),
-            )
-        except ValueError as error: raise ValueError(str(error) if str(error).startswith('NEWS_') else 'NEWS_FETCH_FAILED') from None
+        fetched=fetched or fetch_rows(db,task,fetch)
+        rows,retrieved,stats=fetched['rows'],fetched['retrieved'],fetched['stats']
     else: rows=r.inputs['rows']
     lock(db,r.workspace_id)
-    added=added_sources=linked_items=0;members=[];high_impact_new=[]
+    added=added_sources=linked_items=merged=0;members=[];high_impact_new=[]
     for entry in rows:
         content=entry['content'];annotation=annotate(content);fingerprint=digest(content)
         if content['rights']=='summary_link_only' and content['body'] is not None: raise ValueError('NEWS_RETENTION_INVALID')
         if content.get('instruments'): linked_items+=1
-        identifier=db.scalar(text('INSERT INTO news_items(workspace_id,owner_id,content,sha256,annotation,annotation_sha256) VALUES (:s,:u,CAST(:c AS jsonb),:h,CAST(:a AS jsonb),:ah) ON CONFLICT(workspace_id,owner_id,sha256) DO NOTHING RETURNING id'),dict(s=r.workspace_id,u=r.owner_id,c=encoded(content),h=fingerprint,a=encoded(annotation),ah=digest(annotation)))
-        is_new=bool(identifier)
-        if identifier: added+=1
-        else: identifier=db.scalar(text('SELECT id FROM news_items WHERE workspace_id=:s AND owner_id=:u AND sha256=:h'),dict(s=r.workspace_id,u=r.owner_id,h=fingerprint))
-        source=entry['source']
+        source=entry['source'];existing=None;is_new=False
+        if public:
+            existing=known_link(db,r.workspace_id,r.owner_id,source)
+            if existing is None:
+                existing=near_duplicate(db,r.workspace_id,r.owner_id,content,source)
+                if existing: merged+=1
+        if existing:
+            identifier,fingerprint,content=existing
+        else:
+            identifier=db.scalar(text('INSERT INTO news_items(workspace_id,owner_id,content,sha256,annotation,annotation_sha256) VALUES (:s,:u,CAST(:c AS jsonb),:h,CAST(:a AS jsonb),:ah) ON CONFLICT(workspace_id,owner_id,sha256) DO NOTHING RETURNING id'),dict(s=r.workspace_id,u=r.owner_id,c=encoded(content),h=fingerprint,a=encoded(annotation),ah=digest(annotation)))
+            is_new=bool(identifier)
+            if identifier: added+=1
+            else: identifier=db.scalar(text('SELECT id FROM news_items WHERE workspace_id=:s AND owner_id=:u AND sha256=:h'),dict(s=r.workspace_id,u=r.owner_id,h=fingerprint))
         if public: payload=dict(source,item_sha256=fingerprint,retrieved_at=retrieved.isoformat(),restrictions=PUBLIC_RESTRICTIONS,import_task_id=str(task))
         else: payload=dict(source,item_sha256=fingerprint,retrieved_at=r.created_at.isoformat(),fixture_version=r.inputs['fixture_version'],import_task_id=str(task))
         source_id=db.scalar(text('INSERT INTO news_sources(item_id,source_id,canonical_uri,payload,sha256) VALUES (:id,:source,:uri,CAST(:p AS jsonb),:h) ON CONFLICT(item_id,source_id,canonical_uri) DO NOTHING RETURNING id'),dict(id=identifier,source=source['source_id'],uri=source['canonical_uri'],p=encoded(payload),h=digest(payload)))
         if source_id: added_sources+=1
         else: source_id=db.scalar(text('SELECT id FROM news_sources WHERE item_id=:id AND source_id=:s AND canonical_uri=:uri'),dict(id=identifier,s=source['source_id'],uri=source['canonical_uri']))
-        item(db,r.workspace_id,r.owner_id,identifier)
+        stored=item(db,r.workspace_id,r.owner_id,identifier)
+        index_item(db,identifier,stored['content'],stored['annotation'])
         db.execute(text('INSERT INTO news_import_members VALUES (:t,:s) ON CONFLICT DO NOTHING'),dict(t=task,s=source_id))
         members.append(dict(item_id=str(identifier),source_id=str(source_id)))
         if is_new and public and r.inputs.get('source')=='watchlist_cninfo':
@@ -311,12 +479,12 @@ def import_news(db,task,fetch=None):
                     event_label_zh=ev['event_label_zh'],
                 ))
     if high_impact_new:
-        try:
-            import alert_webhooks
-            alert_webhooks.dispatch_news_events(db,r.workspace_id,high_impact_new)
-        except Exception:
-            pass
-    if public: return dict(kind='public_news_import',source=r.inputs['source'],code=r.inputs['code'],fetched=len(rows),linked_items=linked_items,added_items=added,added_sources=added_sources,high_impact_pushed=len(high_impact_new),members=members,synthetic=False,external_calls=1,restrictions=PUBLIC_RESTRICTIONS)
+        import alert_webhooks
+        alert_webhooks.defer_news_events(r.workspace_id,high_impact_new)
+    if public:
+        result=dict(kind='public_news_import',source=r.inputs['source'],code=r.inputs['code'],fetched=len(rows),linked_items=linked_items,added_items=added,added_sources=added_sources,merged_sources=merged,high_impact_pushed=len(high_impact_new),members=members,synthetic=False,external_calls=r.inputs['external_calls'],restrictions=PUBLIC_RESTRICTIONS)
+        if r.inputs.get('codes') is not None: result.update(codes=stats['codes'],failed_codes=stats['failed_codes'],since=r.inputs['since'])
+        return result
     return dict(kind='synthetic_news_import',fixture_version=r.inputs['fixture_version'],added_items=added,added_sources=added_sources,members=members,synthetic=True,external_calls=0)
 
 
@@ -399,7 +567,13 @@ def frozen(db,space,user,body):
     cutoff=aware(a['as_of']+'T15:00:00+08:00')
     selected=[version(db,space,user,i) for i in body.rule_version_ids]
     if any(v['account_id']!=a['id'] for v in selected): raise ValueError('ALERT_ACCOUNT_MISMATCH')
-    articles=news(db,space,user,cutoff,limit=50)['items'] if any(v['config']['kind']=='news_label' for v in selected) else []
+    found={}
+    for v in selected:
+        cfg=v['config']
+        if cfg['kind']!='news_label': continue
+        page=news(db,space,user,cutoff,instrument=cfg['instrument'],since=cutoff-timedelta(days=cfg['lookback_days']),limit=50)
+        for entry in page['items']: found.setdefault(entry['id'],entry)
+    articles=[found[k] for k in sorted(found)]
     is_synth=bool(a.get('synthetic',True))
     out=dict(account=a,versions=selected,news=articles,as_of=cutoff.isoformat(),synthetic=is_synth,external_calls=0)
     if any(v['config']['kind'] in RISK_METRIC_KINDS for v in selected):
@@ -552,11 +726,8 @@ def deliver(db,task):
     alert=read_alert(db,j.workspace_id,j.owner_id,d.alert_id)
     if alert['sha256']!=j.inputs['alert_sha256']: raise ValueError('NOTIFICATION_SOURCE_INTEGRITY')
     identifier=write_inbox(db,j.workspace_id,j.owner_id,d.id,notification_payload(alert))
-    try:
-        import alert_webhooks
-        alert_webhooks.dispatch_for_alert(db,j.workspace_id,alert)
-    except Exception:
-        pass
+    import alert_webhooks
+    alert_webhooks.defer_alert(j.workspace_id,alert)
     return dict(kind='in_app_delivery',notification_id=identifier,delivery_id=str(d.id),alert_id=alert['id'],channel='in_app',external_calls=0)
 
 

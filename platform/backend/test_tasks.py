@@ -124,6 +124,7 @@ def test_schedule_list_includes_new_kinds(client):
     assert kinds == {
         ('market_lake_sync', 0),
         ('benchmark_sync', 0),
+        ('news_stream', 0),
         ('news_import', 0),
         ('alert_evaluate', 0),
         ('daily_signal_push', 0),
@@ -132,20 +133,61 @@ def test_schedule_list_includes_new_kinds(client):
     }
 
 
-def test_news_import_schedule_dispatches_once(client):
+def test_news_import_schedule_freezes_focus_codes_and_dispatches_once(client, monkeypatch):
+    import news_entity_linker
     from task_schedules import dispatch_due
     space, _ = sign_in(client)
-    body = dict(enabled=True, params=dict(source='cls', limit=5))
-    assert client.put('/api/v1/task-schedules/by-kind/news_import', json=body).status_code == 200
     assert client.put('/api/v1/task-schedules/by-kind/news_import',
-                      json=dict(enabled=True, params=dict(source='cninfo'))).status_code == 422
+                      json=dict(enabled=True, params=dict(source='cls', limit=5))).status_code == 422
+    body = dict(enabled=True, params=dict(times_cst=['17:30', '08:30'], per_stock=10, max_stocks=2))
+    saved = client.put('/api/v1/task-schedules/by-kind/news_import', json=body)
+    assert saved.status_code == 200
+    row = next(r for r in saved.json()['data']['items'] if r['kind'] == 'news_import')
+    assert row['params'] == dict(times_cst=['08:30', '17:30'], per_stock=10, max_stocks=2)
+    assert row['next_run_at'][11:16] in ('00:30', '09:30')
+    params = dict(space=space, kind='news_import')
+    count = text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
+        WHERE t.workspace_id=:space AND t.operation='news_import'""")
+    outcome = text("""SELECT last_outcome, next_run_at > now() AS later FROM login_summary_schedules
+        WHERE workspace_id=:space AND kind=:kind""")
+    monkeypatch.setattr(news_entity_linker, 'collect_focus_codes', lambda *args, **kwargs: [])
     with engine.begin() as db:
-        params = dict(space=space, kind='news_import')
+        db.execute(_due('news_import'), params)
+        dispatch_due(db)
+        assert db.scalar(count, params) == 0
+        assert tuple(db.execute(outcome, params).one()) == ('skipped:NO_FOCUS_STOCKS', True)
+    monkeypatch.setattr(news_entity_linker, 'collect_focus_codes',
+                        lambda *args, **kwargs: ['600519.SH', '000001.SZ', '300750.SZ'])
+    with engine.begin() as db:
         db.execute(_due('news_import'), params)
         dispatch_due(db)
         dispatch_due(db)
-        assert db.scalar(text("""SELECT count(*) FROM tasks t JOIN outbox o ON o.task_id=t.id
-            WHERE t.workspace_id=:space AND t.operation='news_import'"""), params) == 1
+        assert db.scalar(count, params) == 1
+        assert tuple(db.execute(outcome, params).one()) == ('submitted:2:FOCUS_LIMIT:3', True)
+        inputs = db.scalar(text("""SELECT ni.inputs FROM news_imports ni JOIN tasks t ON t.id=ni.task_id
+            WHERE t.workspace_id=:space"""), params)
+    assert inputs['source'] == 'watchlist_cninfo' and inputs['codes'] == ['600519.SH', '000001.SZ']
+    assert inputs['limit'] == 10 and inputs['external_calls'] == 2 and inputs['since']
+
+
+def test_news_stream_schedule_submits_one_import_per_source_per_interval(client):
+    from task_schedules import dispatch_due
+    space, _ = sign_in(client)
+    body = dict(enabled=True, params=dict(sources=['cls', 'wallstreetcn'], interval_minutes=5, limit=20, only_a_share=False))
+    assert client.put('/api/v1/task-schedules/by-kind/news_stream', json=body).status_code == 200
+    assert client.put('/api/v1/task-schedules/by-kind/news_stream',
+                      json=dict(enabled=True, params=dict(sources=['cninfo']))).status_code == 422
+    with engine.begin() as db:
+        params = dict(space=space, kind='news_stream')
+        db.execute(_due('news_stream'), params)
+        dispatch_due(db)
+        dispatch_due(db)
+        sources = db.execute(text("""SELECT ni.inputs->>'source' FROM news_imports ni JOIN tasks t ON t.id=ni.task_id
+            WHERE t.workspace_id=:space ORDER BY 1"""), params).scalars().all()
+        assert sources == ['cls', 'wallstreetcn']
+        row = db.execute(text("""SELECT last_outcome, next_run_at > now() + interval '4 minutes' AS later
+            FROM login_summary_schedules WHERE workspace_id=:space AND kind='news_stream'"""), params).one()
+        assert row.last_outcome == 'submitted:2' and row.later
 
 
 def test_online_sync_schedule_dispatches_once(client):

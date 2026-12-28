@@ -104,27 +104,56 @@ def test_public_rows_links_entities_and_filters_noise_when_only_a_share():
     assert filtered_rows[0]["content"]["instruments"] == ["CN:SH:600548", "CN:SZ:001965"]
 
 
-def test_schedule_validation_supports_watchlist_cninfo_and_only_a_share():
-    cleaned, days = task_schedules.validate_params(
-        "news_import", dict(source="watchlist_cninfo", limit=30), enabled=True
-    )
+def test_focus_announcement_schedule_validation():
+    cleaned, days = task_schedules.validate_params("news_import", {}, enabled=True)
     assert days == 0
-    assert cleaned == dict(source="watchlist_cninfo", limit=30)
+    assert cleaned == dict(times_cst=["08:30", "12:30", "17:30", "20:30", "23:30"], per_stock=20, max_stocks=30)
 
     cleaned2, _ = task_schedules.validate_params(
-        "news_import", dict(source="cls", limit=20, only_a_share=True), enabled=True
+        "news_import", dict(times_cst=["20:00", "08:15"], per_stock=10, max_stocks=50), enabled=True
     )
-    assert cleaned2 == dict(source="cls", limit=20, only_a_share=True)
+    assert cleaned2 == dict(times_cst=["08:15", "20:00"], per_stock=10, max_stocks=50)
+    assert task_schedules.utc_minutes(cleaned2["times_cst"]) == [15, 12 * 60]
 
-    with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
-        task_schedules.validate_params(
-            "news_import", dict(source="watchlist_cninfo", code="600519.SH", limit=20), enabled=True
-        )
+    for bad in (
+        dict(source="cls", limit=20),
+        dict(times_cst=[]),
+        dict(times_cst=["24:00"]),
+        dict(times_cst=["08:30", "08:30"]),
+        dict(per_stock=4),
+        dict(max_stocks=51),
+        dict(max_stocks=True),
+    ):
+        with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
+            task_schedules.validate_params("news_import", bad, enabled=True)
 
-    with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
-        task_schedules.validate_params(
-            "news_import", dict(source="cls", limit=20, only_a_share="yes"), enabled=True
-        )
+    assert task_schedules.news_import_params(dict(source="cls", limit=5)) == task_schedules.news_import_params({})
+
+
+def test_focus_announcement_rows_read_frozen_codes_without_truncation():
+    calls = []
+
+    def fetch(source, code, limit):
+        calls.append((source, code, limit))
+        if code == "000001.SZ":
+            raise ValueError("NEWS_NETWORK_FAILED")
+        return [dict(source_id="cninfo", external_id=f"{code}-{i}", title=f"{code} 公告 {i}", summary=None,
+                     url=f"https://www.cninfo.com.cn/{code}/{i}", published_at="2026-12-24T00:00:00+08:00",
+                     instruments=[]) for i in range(limit)]
+
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+    stats = {}
+    rows = news_alerts.public_rows(
+        "watchlist_cninfo", None, 5, now, fetch=fetch, catalog=SAMPLE_CATALOG,
+        codes=["600548.SH", "000001.SZ", "001965.SZ"], since=now, stats=stats,
+    )
+    assert calls == [("cninfo", "600548.SH", 5), ("cninfo", "000001.SZ", 5), ("cninfo", "001965.SZ", 5)]
+    assert len(rows) == 10
+    assert stats == dict(codes=3, failed_codes=["000001.SZ"])
+
+    with pytest.raises(ValueError, match="NEWS_NETWORK_FAILED"):
+        news_alerts.public_rows("watchlist_cninfo", None, 5, now, fetch=fetch, catalog=SAMPLE_CATALOG,
+                                codes=["000001.SZ"], since=now)
 
 
 def test_format_news_events_payload_for_wecom_and_feishu():

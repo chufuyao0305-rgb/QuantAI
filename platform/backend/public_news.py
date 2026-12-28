@@ -15,7 +15,9 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ITEMS = 50
+MAX_BATCH_CODES = 50
 SUMMARY_CHARS = 200
+LEAD_CHARS = 60
 TZ = timezone(timedelta(hours=8))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 SOURCES = ("cninfo", "eastmoney", "cls", "wallstreetcn")
@@ -88,37 +90,98 @@ def _identity(code):
 
 
 _CNINFO_ORG_CACHE: dict[str, object] = {"ts": 0.0, "by_code": {}}
+DIRECTORY_FILE = "cninfo_stock_list.json"
+DIRECTORY_MIN_ROWS = 1000
+DIRECTORY_FILE_TTL = 24 * 3600.0
 
 
-def _cninfo_org_id(digits: str) -> str:
+def _directory_path():
+    import official_market_data
+
+    return official_market_data._reference_dir() / DIRECTORY_FILE
+
+
+def _load_directory_file(max_age: float | None):
+    import time
+
+    try:
+        path = _directory_path()
+        if not path.exists() or (max_age is not None and time.time() - path.stat().st_mtime > max_age):
+            return {}
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in rows.items() if isinstance(v, dict) and v.get("org")} if isinstance(rows, dict) else {}
+
+
+def _save_directory_file(by_code):
+    if len(by_code) < DIRECTORY_MIN_ROWS:
+        return
+    try:
+        path = _directory_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(by_code, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def stock_directory(allow_remote=True):
+    """CNINFO A-share directory {digits: {org, name, category}}: memory, then local file, then one remote read."""
     import time
 
     now = time.monotonic()
-    by_code: dict[str, str] = _CNINFO_ORG_CACHE["by_code"]  # type: ignore[assignment]
-    if not by_code or (now - float(_CNINFO_ORG_CACHE["ts"])) > 3600.0:
+    by_code: dict[str, dict] = _CNINFO_ORG_CACHE["by_code"]  # type: ignore[assignment]
+    if by_code and (now - float(_CNINFO_ORG_CACHE["ts"])) <= 3600.0:
+        return by_code
+    fresh = _load_directory_file(DIRECTORY_FILE_TTL)
+    if not fresh and allow_remote:
         stocks = _json(_get("https://www.cninfo.com.cn/new/data/szse_stock.json",
                             {"Referer": "https://www.cninfo.com.cn/"})).get("stockList")
         if not isinstance(stocks, list):
             raise Rejected("NEWS_RESPONSE_REJECTED")
         fresh = {
-            str(s.get("code")): str(s.get("orgId"))
+            str(s.get("code")): dict(org=str(s.get("orgId")), name=_clean(s.get("zwjc")), category=_clean(s.get("category")))
             for s in stocks
             if isinstance(s, dict) and isinstance(s.get("code"), str) and isinstance(s.get("orgId"), str) and s.get("orgId")
         }
+        _save_directory_file(fresh)
+    if not fresh:
+        fresh = _load_directory_file(None)
+    if fresh:
         _CNINFO_ORG_CACHE["by_code"] = fresh
         _CNINFO_ORG_CACHE["ts"] = now
-        by_code = fresh
-    org = by_code.get(digits)
+    return fresh
+
+
+def stock_name(digits, allow_remote=True):
+    try:
+        entry = stock_directory(allow_remote).get(digits)
+    except Exception:  # noqa: BLE001 - the name only sharpens relevance; the code alone still works
+        return None
+    return (entry or {}).get("name") or None
+
+
+def _cninfo_org_id(digits: str) -> str:
+    org = (stock_directory().get(digits) or {}).get("org")
     if not org:
         raise Rejected("NEWS_SYMBOL_UNKNOWN")
     return org
 
 
-def cninfo(code, limit):
+def cninfo(code, limit, since=None):
+    """Latest announcements, newest first; `since` limits them to announcement dates from that day on.
+
+    Evening disclosures carry the next calendar day as their date, so the window ends tomorrow.
+    """
     digits, market, instrument = _identity(code)
     org = _cninfo_org_id(digits)
+    window = ""
+    if since is not None:
+        today = datetime.now(TZ).date()
+        window = f"{min(since.astimezone(TZ).date(), today).isoformat()}~{(today + timedelta(days=1)).isoformat()}"
     form = urlencode(dict(stock=f"{digits},{org}", tabName="fulltext", pageSize=str(limit), pageNum="1",
-                          column="szse" if market == "SZ" else "sse", category="", plate="", seDate="",
+                          column="szse" if market == "SZ" else "sse", category="", plate="", seDate=window,
                           searchkey="", secid="", sortName="", sortType="", isHLtitle="true")).encode()
     payload = _json(_get("https://www.cninfo.com.cn/new/hisAnnouncement/query", {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -140,8 +203,14 @@ def cninfo(code, limit):
 
 
 def eastmoney(code, limit):
+    """Per-stock news searched by short name; keeps only articles whose title or lead names the stock.
+
+    A bare-code search mixes in market round-ups (000001 is also the SSE Composite code).
+    """
     digits, _, instrument = _identity(code)
-    inner = json.dumps({"uid": "", "keyword": digits, "type": ["cmsArticleWebOld"], "client": "web",
+    name = stock_name(digits)
+    keys = [k for k in (name, digits) if k]
+    inner = json.dumps({"uid": "", "keyword": name or digits, "type": ["cmsArticleWebOld"], "client": "web",
                         "clientType": "web", "clientVersion": "curr",
                         "param": {"cmsArticleWebOld": {"searchScope": "default", "sort": "time", "pageIndex": 1,
                                                        "pageSize": limit, "preTag": "", "postTag": ""}}},
@@ -162,8 +231,11 @@ def eastmoney(code, limit):
             raise Rejected("NEWS_SCHEMA_INVALID")
         url = item.get("url") or ""
         url = "https://" + url[len("http://"):] if url.startswith("http://") else url
-        rows.append(_row("eastmoney", item.get("code") or url, _clean(item.get("title")),
-                         _clean(item.get("content"), SUMMARY_CHARS), url, _stamp(item.get("date")), [instrument]))
+        title = _clean(item.get("title"))
+        summary = _clean(item.get("content"), SUMMARY_CHARS)
+        if not any(k in title or k in summary[:LEAD_CHARS] for k in keys):
+            continue
+        rows.append(_row("eastmoney", item.get("code") or url, title, summary, url, _stamp(item.get("date")), [instrument]))
     return rows
 
 
@@ -233,7 +305,7 @@ def cninfo_announcements_batch(codes, limit_per_stock=10, fetcher=None):
     bounded_limit = max(1, min(MAX_ITEMS, int(limit_per_stock)))
     results = []
     errors = []
-    for raw_code in list(dict.fromkeys(codes or []))[:20]:
+    for raw_code in list(dict.fromkeys(codes or []))[:MAX_BATCH_CODES]:
         code = str(raw_code or "").strip().upper()
         try:
             items = fetch_fn(code, bounded_limit)

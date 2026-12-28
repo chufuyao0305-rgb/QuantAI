@@ -143,10 +143,31 @@ def _load_entries_from_db(db, workspace_id=None) -> list[tuple[str, str]]:
         return []
 
 
+def _load_entries_from_directory(allow_remote: bool) -> list[tuple[str, str]]:
+    """CNINFO A-share directory (local file cache, optionally one remote read) as a last-resort catalog."""
+    try:
+        import public_news
+
+        directory = public_news.stock_directory(allow_remote=allow_remote)
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("CNINFO directory load skipped: %s", exc)
+        return []
+    out: list[tuple[str, str]] = []
+    for digits, entry in directory.items():
+        if entry.get("category") not in (None, "", "A股"):
+            continue
+        inst_id = _normalize_instrument_id("", digits)
+        name = str(entry.get("name") or "").strip()
+        if inst_id and name:
+            out.append((inst_id, name))
+    return out
+
+
 def compile_catalog(entries: list[tuple[str, str]]) -> dict[str, Any]:
     """Build deterministic lookup tables and compiled regex from (instrument_id, name) pairs."""
     code_to_id: dict[str, str] = {}
     name_to_id: dict[str, str] = {}
+    id_to_name: dict[str, str] = {}
     long_names: list[str] = []
     short_names: set[str] = set()
 
@@ -156,6 +177,7 @@ def compile_catalog(entries: list[tuple[str, str]]) -> dict[str, Any]:
             continue
         digits = norm_id.split(":", 2)[2]
         code_to_id.setdefault(digits, norm_id)
+        id_to_name.setdefault(norm_id, str(raw_name).strip())
         cleaned = _clean_name(raw_name)
         if len(cleaned) >= 3 and cleaned not in _AMBIGUOUS_LONG:
             if cleaned not in name_to_id:
@@ -172,12 +194,17 @@ def compile_catalog(entries: list[tuple[str, str]]) -> dict[str, Any]:
     return dict(
         code_to_id=code_to_id,
         name_to_id=name_to_id,
+        id_to_name=id_to_name,
         long_re=long_re,
         short_names=short_names,
     )
 
 
-def get_catalog(db=None, workspace_id=None, *, force_refresh: bool = False) -> dict[str, Any]:
+def get_catalog(db=None, workspace_id=None, *, force_refresh: bool = False, allow_remote: bool = False) -> dict[str, Any]:
+    """Lake reference + workspace instruments, topped up from the CNINFO directory.
+
+    `allow_remote` permits one bounded CNINFO directory read when no local copy exists; read paths keep it off.
+    """
     now = time.monotonic()
     if (
         not force_refresh
@@ -188,11 +215,18 @@ def get_catalog(db=None, workspace_id=None, *, force_refresh: bool = False) -> d
 
     entries = _load_entries_from_lake()
     entries.extend(_load_entries_from_db(db, workspace_id))
+    entries.extend(_load_entries_from_directory(allow_remote))
     compiled = compile_catalog(entries)
     if compiled["code_to_id"]:
         _CACHE.update(compiled)
         _CACHE["ts"] = now
     return compiled
+
+
+def instrument_names(instruments, db=None, workspace_id=None) -> dict[str, str]:
+    """Best-effort display names for canonical instrument ids; unknown ids are omitted."""
+    id_to_name = get_catalog(db=db, workspace_id=workspace_id).get("id_to_name") or {}
+    return {inst: id_to_name[inst] for inst in dict.fromkeys(instruments or []) if inst in id_to_name}
 
 
 def extract_instruments(

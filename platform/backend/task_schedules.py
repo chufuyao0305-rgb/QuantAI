@@ -9,12 +9,18 @@ from sqlalchemy import text
 
 import tasks
 
-KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor", "weekly_review")
+KINDS = ("login_summary", "fixture_import", "news_import", "online_sync", "pit_prepare", "alert_evaluate", "market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor", "weekly_review", "news_stream")
 ALERT_RULE_LIMIT = 10
 ALERT_ACCOUNT_LIMIT = 20
-NEWS_SOURCES = ("cls", "wallstreetcn", "cninfo", "eastmoney", "watchlist_cninfo")
-PER_STOCK_NEWS = ("cninfo", "eastmoney")
+STREAM_SOURCES = ("cls", "wallstreetcn")
 CODE_PATTERN = re.compile(r"^(?:(?:60|68)[0-9]{4}[.]SH|(?:00|30)[0-9]{4}[.]SZ)$")
+TIME_PATTERN = re.compile(r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
+# Beijing-time runs covering the pre-open, midday, post-close and late-evening CNINFO disclosure windows.
+NEWS_IMPORT_DEFAULTS = dict(times_cst=["08:30", "12:30", "17:30", "20:30", "23:30"], per_stock=20, max_stocks=30)
+NEWS_IMPORT_FIRST_LOOKBACK = timedelta(days=2)
+NEWS_IMPORT_MAX_LOOKBACK = timedelta(days=7)
+NEWS_IMPORT_OVERLAP = timedelta(hours=1)
+FOCUS_SCAN_LIMIT = 500
 
 
 def next_occurrence(minutes, weekday):
@@ -28,6 +34,29 @@ def next_occurrence(minutes, weekday):
         WHERE candidate > now() AT TIME ZONE 'UTC'
           AND ({weekday} = 0 OR extract(isodow FROM candidate) = {weekday})
     )"""
+
+
+NEXT_OF_MINUTES = """(
+        SELECT min(candidate) AT TIME ZONE 'UTC'
+        FROM generate_series(0, 1) AS day_offset
+        CROSS JOIN unnest(CAST(:minutes AS integer[])) AS slot(minute)
+        CROSS JOIN LATERAL (
+            SELECT date_trunc('day', now() AT TIME ZONE 'UTC')
+                + day_offset * interval '1 day' + slot.minute * interval '1 minute' AS candidate
+        ) AS occurrence
+        WHERE candidate > now() AT TIME ZONE 'UTC'
+    )"""
+
+
+def news_import_params(params):
+    """Current-shape params; rows saved before the focus-announcement redesign fall back to the defaults."""
+    params = params or {}
+    return {key: list(value) if isinstance(value, list) else value
+            for key, value in ((key, params.get(key, default)) for key, default in NEWS_IMPORT_DEFAULTS.items())}
+
+
+def utc_minutes(times_cst):
+    return sorted({(int(value[:2]) * 60 + int(value[3:]) - 8 * 60) % (24 * 60) for value in times_cst})
 
 
 def _serialize(row):
@@ -45,7 +74,8 @@ def catalog():
         dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
         dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905", "000016", "000852"])),
         dict(kind="daily_signal_push", days=0, params=dict(strategy_ids=[], top_n=10, universe_size=300, run_deployments=True, push_webhook=True)),
-        dict(kind="news_import", days=0, params=dict(source="cls", limit=20)),
+        dict(kind="news_stream", days=0, params=dict(sources=list(STREAM_SOURCES), interval_minutes=10, limit=50, only_a_share=False)),
+        dict(kind="news_import", days=0, params=news_import_params({})),
         dict(kind="alert_evaluate", days=0, params={}),
         dict(kind="intraday_monitor", days=0, params=dict(interval_minutes=15, drop_pct=4.0, surge_pct=5.0, push_webhook=True)),
         dict(kind="weekly_review", days=0, params=dict(lookback_sessions=5, benchmark_code="000300", push_webhook=True)),
@@ -68,26 +98,35 @@ def validate_params(kind, params, *, enabled, days=None):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         return {}, 0
     if kind == "news_import":
-        if set(params) - {"source", "limit", "code", "only_a_share"}:
+        if set(params) - set(NEWS_IMPORT_DEFAULTS):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        source = params.get("source", "cls")
-        limit = params.get("limit", 20)
-        code = params.get("code")
-        only_a_share = params.get("only_a_share", False)
-        if source not in NEWS_SOURCES or type(limit) is not int or not 1 <= limit <= 50 or type(only_a_share) is not bool:
+        cleaned = news_import_params(params)
+        times, per_stock, max_stocks = cleaned["times_cst"], cleaned["per_stock"], cleaned["max_stocks"]
+        if (
+            not isinstance(times, list) or not 1 <= len(times) <= 8
+            or any(not isinstance(value, str) or not TIME_PATTERN.fullmatch(value) for value in times)
+            or len(set(times)) != len(times)
+            or type(per_stock) is not int or not 5 <= per_stock <= 50
+            or type(max_stocks) is not int or not 1 <= max_stocks <= 50
+        ):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        if (source in PER_STOCK_NEWS) != (code is not None):
-            raise ValueError("SCHEDULE_PARAMS_INVALID")
-        if code is not None and not CODE_PATTERN.fullmatch(code):
-            raise ValueError("SCHEDULE_PARAMS_INVALID")
-        cleaned = dict(source=source, limit=limit)
-        if code is not None:
-            cleaned["code"] = code
-        if only_a_share:
-            cleaned["only_a_share"] = True
-        if enabled and source in PER_STOCK_NEWS and not code:
-            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        cleaned["times_cst"] = sorted(times)
         return cleaned, 0
+    if kind == "news_stream":
+        if set(params) - {"sources", "interval_minutes", "limit", "only_a_share"}:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        sources = params.get("sources", list(STREAM_SOURCES))
+        interval = params.get("interval_minutes", 10)
+        limit = params.get("limit", 50)
+        only_a_share = params.get("only_a_share", False)
+        if (
+            not isinstance(sources, list) or not sources or any(s not in STREAM_SOURCES for s in sources)
+            or type(interval) is not int or not 5 <= interval <= 60
+            or type(limit) is not int or not 10 <= limit <= 50
+            or type(only_a_share) is not bool
+        ):
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        return dict(sources=list(dict.fromkeys(sources)), interval_minutes=interval, limit=limit, only_a_share=only_a_share), 0
     if kind == "online_sync":
         code = params.get("provider_code")
         if set(params) - {"provider_code"}:
@@ -169,8 +208,16 @@ def validate_params(kind, params, *, enabled, days=None):
             include_ai_brief=inc_ai,
         ), 0
     if kind == "intraday_monitor":
-        allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices", "take_profit_prices", "auto_cost_stop_loss_pct"}
+        allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices", "take_profit_prices",
+                        "auto_cost_stop_loss_pct", "trailing_stop_pct", "trailing_lookback_days"}
         if set(params) - allowed_keys:
+            raise ValueError("SCHEDULE_PARAMS_INVALID")
+        trail = params.get("trailing_stop_pct", None)
+        lookback = params.get("trailing_lookback_days", 20)
+        if (
+            (trail is not None and (isinstance(trail, bool) or not isinstance(trail, (int, float)) or not 1.0 <= float(trail) <= 30.0))
+            or type(lookback) is not int or not 5 <= lookback <= 120
+        ):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         iv = params.get("interval_minutes", 15)
         drop_pct = params.get("drop_pct", 4.0)
@@ -211,6 +258,9 @@ def validate_params(kind, params, *, enabled, days=None):
             cleaned["take_profit_prices"] = clean_tp
         if auto_sl is not None:
             cleaned["auto_cost_stop_loss_pct"] = round(float(auto_sl), 2)
+        if trail is not None:
+            cleaned["trailing_stop_pct"] = round(float(trail), 2)
+            cleaned["trailing_lookback_days"] = lookback
         return cleaned, 0
     if kind == "weekly_review":
         allowed_keys = {"lookback_sessions", "benchmark_code", "push_webhook", "include_ai_summary"}
@@ -245,7 +295,10 @@ def list_for_owner(db, space, user):
                               iso_weekday=0, params=slot["params"], last_run_at=None, next_run_at=None,
                               last_outcome=None))
         else:
-            items.append(_serialize(dict(row, params=row["params"] or slot["params"])))
+            item = _serialize(dict(row, params=row["params"] or slot["params"]))
+            if slot["kind"] == "news_import":
+                item["params"] = news_import_params(item["params"])
+            items.append(item)
     return items
 
 
@@ -254,8 +307,13 @@ def _upsert(db, space, user, kind, days, enabled, params, utc_minute, iso_weekda
     new_weekday = "coalesce(:weekday, 0)"
     minute = "coalesce(:minute, login_summary_schedules.utc_minute)"
     weekday = "coalesce(:weekday, login_summary_schedules.iso_weekday)"
-    insert_next = "now() + interval '30 seconds'" if kind == "intraday_monitor" else next_occurrence(new_minute, new_weekday)
-    update_next = "now() + interval '30 seconds'" if kind == "intraday_monitor" else next_occurrence(minute, weekday)
+    interval_kind = kind in ("intraday_monitor", "news_stream")
+    insert_next = "now() + interval '30 seconds'" if interval_kind else next_occurrence(new_minute, new_weekday)
+    update_next = "now() + interval '30 seconds'" if interval_kind else next_occurrence(minute, weekday)
+    extra = {}
+    if kind == "news_import":
+        insert_next = update_next = NEXT_OF_MINUTES
+        extra = dict(minutes=utc_minutes(params["times_cst"]))
     db.execute(text(f"""
         INSERT INTO login_summary_schedules
             (workspace_id, owner_id, kind, days, enabled, next_run_at, utc_minute, iso_weekday, params)
@@ -270,7 +328,7 @@ def _upsert(db, space, user, kind, days, enabled, params, utc_minute, iso_weekda
            OR login_summary_schedules.iso_weekday IS DISTINCT FROM {weekday}
            OR login_summary_schedules.params IS DISTINCT FROM EXCLUDED.params
     """), dict(space=space, user=user, kind=kind, days=days, enabled=enabled,
-               minute=utc_minute, weekday=iso_weekday, params=json.dumps(params)))
+               minute=utc_minute, weekday=iso_weekday, params=json.dumps(params), **extra))
 
 
 def set_enabled(db, space, user, days, enabled, utc_minute=None, iso_weekday=None):
@@ -297,6 +355,7 @@ def permission_for(kind):
         "login_summary": "audit.summary",
         "fixture_import": "audit.summary",
         "news_import": "news.manage",
+        "news_stream": "news.manage",
         "online_sync": "snapshots.manage",
         "pit_prepare": "pit.manage",
         "alert_evaluate": "alerts.manage",
@@ -382,6 +441,37 @@ def _evaluate_all_accounts(db, space, user, key, account_ids):
         total = sum(int(o.split(":")[1]) for o in submitted)
         return first_task, f"submitted:{total}:accounts:{len(submitted)}"
     return None, outcomes[0]
+
+
+def _submit_focus_news(db, space, user, key, params, stamp):
+    """Freeze the focus stocks and the incremental window, then submit one CNINFO announcement import.
+
+    The window starts an hour before the last successful scheduled import (bounded to a week) so a
+    failed run is covered by the next one; repeated announcements are dropped by link dedup.
+    """
+    import news_alerts
+    import news_entity_linker
+    focus = news_entity_linker.collect_focus_codes(db, space, user, max_codes=FOCUS_SCAN_LIMIT)
+    if not focus:
+        return None, "skipped:NO_FOCUS_STOCKS"
+    codes = focus[:params["max_stocks"]]
+    last_success = db.scalar(text("""
+        SELECT max(t.created_at) FROM tasks t JOIN news_imports ni ON ni.task_id=t.id
+        WHERE t.workspace_id=:space AND t.owner_id=:user AND t.operation='news_import'
+          AND t.status='succeeded' AND ni.inputs->'codes' IS NOT NULL
+    """), dict(space=space, user=user))
+    since = stamp - NEWS_IMPORT_FIRST_LOOKBACK if last_success is None else last_success - NEWS_IMPORT_OVERLAP
+    since = max(since, stamp - NEWS_IMPORT_MAX_LOOKBACK)
+    body = news_alerts.Import(source="watchlist_cninfo", limit=params["per_stock"], codes=codes, since=since)
+    try:
+        with db.begin_nested():
+            task, _ = news_alerts.submit_import(db, space, user, key, body)
+    except ValueError as error:
+        return None, f"failed:{error}"
+    outcome = f"submitted:{len(codes)}"
+    if len(focus) > len(codes):
+        outcome += f":FOCUS_LIMIT:{len(focus)}"
+    return task, outcome
 
 
 def _enqueue_online(db, space, user, key, provider_code):
@@ -538,33 +628,33 @@ def _dispatch_rows(db, *, defer_external: bool = False):
             if source_enabled is not False:
                 task, _ = tasks.submit(db, space, user, key, None, source="fixture")
         elif kind == "news_import":
+            params = news_import_params(params)
+            task, last_outcome = _submit_focus_news(db, space, user, key, params, row["next_run_at"])
+        elif kind == "news_stream":
             import news_alerts
-            body = news_alerts.Import(
-                source=params["source"],
-                code=params.get("code"),
-                limit=params.get("limit", 20),
-                only_a_share=bool(params.get("only_a_share", False)),
-            )
-            task, _ = news_alerts.submit_import(db, space, user, key, body)
+            submitted, failed = [], []
+            for source in params.get("sources", list(STREAM_SOURCES)):
+                body = news_alerts.Import(source=source, limit=int(params.get("limit", 50)),
+                                          only_a_share=bool(params.get("only_a_share", False)))
+                try:
+                    with db.begin_nested():
+                        submitted.append(news_alerts.submit_import(db, space, user, uuid5(NAMESPACE_URL, f"{key}:{source}"), body)[0])
+                except ValueError as error:
+                    failed.append(f"{source}={error}")
+            task = submitted[0] if submitted else None
+            last_outcome = f"submitted:{len(submitted)}" if submitted else f"failed:{','.join(failed)[:120]}"
         elif kind == "online_sync":
             task = _enqueue_online(db, space, user, key, params.get("provider_code"))
         elif kind == "pit_prepare":
             import pit_data
             from datetime import datetime
             from zoneinfo import ZoneInfo
-            source_enabled = db.scalar(
-                text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),
-                dict(space=space),
-            )
-            if source_enabled is False:
+            end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
+            start = end - timedelta(days=params["lookback_days"])
+            try:
+                task, _ = pit_data.submit(db, space, user, key, params["codes"], start, end)
+            except (ValueError, OSError):
                 task = None
-            else:
-                end = datetime.now(ZoneInfo("Asia/Shanghai")).date() - timedelta(days=1)
-                start = end - timedelta(days=params["lookback_days"])
-                try:
-                    task, _ = pit_data.submit(db, space, user, key, params["codes"], start, end)
-                except (ValueError, OSError):
-                    task = None
         elif kind == "alert_evaluate":
             task, last_outcome = _evaluate_all_accounts(
                 db, space, user, key, _alert_accounts(db, space, user, params)
@@ -598,12 +688,16 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                     stop_loss_prices=params.get("stop_loss_prices") or {},
                     take_profit_prices=params.get("take_profit_prices") or {},
                     auto_cost_stop_loss_pct=params.get("auto_cost_stop_loss_pct"),
+                    trailing_stop_pct=params.get("trailing_stop_pct"),
+                    trailing_lookback_days=int(params.get("trailing_lookback_days", 20)),
                     push_webhook=bool(params.get("push_webhook", True)),
                     force=False,
                 )
                 ran_ok = True
                 if out["status"] == "outside_trading_hours":
                     last_outcome = "skipped:OUTSIDE_TRADING_HOURS"
+                elif out["status"] == "market_closed":
+                    last_outcome = "skipped:MARKET_CLOSED"
                 else:
                     wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
                     last_outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
@@ -634,17 +728,26 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                     alert_webhooks.dispatch_schedule_alert(db, space, kind, last_outcome)
                 except Exception:
                     pass
-        if kind not in ("alert_evaluate", *EXTERNAL_SYNC_KINDS):
+        if kind not in ("alert_evaluate", "news_stream", "news_import", *EXTERNAL_SYNC_KINDS):
             last_outcome = "submitted" if task is not None else "not_submitted"
         submitted_flag = ran_ok if kind in EXTERNAL_SYNC_KINDS else (task is not None)
+        extra = {}
+        if kind == "news_stream":
+            next_run = "now() + make_interval(mins => :interval)"
+            extra = dict(interval=max(5, min(60, int(params.get("interval_minutes", 10)))))
+        elif kind == "news_import":
+            next_run = NEXT_OF_MINUTES
+            extra = dict(minutes=utc_minutes(params["times_cst"]))
+        else:
+            next_run = next_occurrence('utc_minute', 'iso_weekday')
         db.execute(text(f"""
             UPDATE login_summary_schedules
             SET last_run_at=CASE WHEN :submitted THEN now() ELSE last_run_at END,
                 last_outcome=:outcome,
-                next_run_at={next_occurrence('utc_minute', 'iso_weekday')}
+                next_run_at={next_run}
             WHERE workspace_id=:space AND owner_id=:user AND kind=:kind AND days=:days
         """), dict(space=space, user=user, kind=kind, days=days, submitted=submitted_flag,
-                   outcome=last_outcome))
+                   outcome=last_outcome, **extra))
     return deferred
 
 
@@ -688,12 +791,16 @@ def dispatch_due_nonblocking(db_engine):
                         stop_loss_prices=params.get("stop_loss_prices") or {},
                         take_profit_prices=params.get("take_profit_prices") or {},
                         auto_cost_stop_loss_pct=params.get("auto_cost_stop_loss_pct"),
+                        trailing_stop_pct=params.get("trailing_stop_pct"),
+                        trailing_lookback_days=int(params.get("trailing_lookback_days", 20)),
                         push_webhook=bool(params.get("push_webhook", True)),
                         force=False,
                     )
                     ran_ok = True
                     if out["status"] == "outside_trading_hours":
                         outcome = "skipped:OUTSIDE_TRADING_HOURS"
+                    elif out["status"] == "market_closed":
+                        outcome = "skipped:MARKET_CLOSED"
                     else:
                         wh_ok = sum(1 for w in out.get("webhook_results") or [] if w.get("ok"))
                         outcome = f"monitored:{out['monitored_count']}:new:{len(out['new_alerts'])}:wh_ok:{wh_ok}"
