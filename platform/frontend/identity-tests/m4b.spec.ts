@@ -12,8 +12,11 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  await expect.poll(()=>pickText(page,'模拟规则版本')).toBe('M4-B paper rules')
  const createAccount=panel(page,'paper-create-panel')
  await createAccount.getByLabel('虚拟账户名称',{exact:true}).fill('M4-B virtual account')
+ await createAccount.getByLabel('初始虚拟资金',{exact:true}).fill('2000000')
  const [createdAccount]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/paper-accounts')&&r.request().method()==='POST'),createAccount.getByRole('button',{name:'创建虚拟账户',exact:true}).click()])
  expect(createdAccount.status(),await createdAccount.text()).toBe(201)
+ // The workspace holds a recorded real A-share PIT dataset, so the account replays real bars.
+ expect((await createdAccount.json()).data.synthetic).toBe(false)
  await expect(panel(page,'paper-account-kpi')).toBeVisible()
  // Create a portfolio bound to the new account.
  await open(page,'/portfolios')
@@ -37,7 +40,7 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  let view=panel(page,'rebalance-review')
  await expect(view).toBeVisible()
  await expect(view).toContainText('可确认')
- await expect(view.locator('tbody tr')).toHaveCount(4)
+ await expect(view.locator('tbody tr')).toHaveCount(5)
  const before=(await (await context.request.get('/api/v1/paper-accounts/'+proposal.report.account.account_id)).json()).data
  expect(before.total_orders).toBe(0)
  const [download]=await Promise.all([page.waitForEvent('download'),view.getByRole('button',{name:'导出再平衡建议',exact:true}).click()])
@@ -46,7 +49,7 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  // same amount. The reviewed proposal must fail instead of submitting orders.
  const csrf=(await (await context.request.get('/api/v1/auth/csrf')).json()).data.csrf
  const headers={'Origin':new URL(page.url()).origin,'X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}
- const reserved=await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders',{headers,data:{instrument:'SYNTH_3',side:'buy',quantity:100,limit_price:'1',tif:'DAY'}})
+ const reserved=await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders',{headers,data:{instrument:'CN:SH:601318',side:'buy',quantity:100,limit_price:'1',tif:'DAY'}})
  expect(reserved.status()).toBe(201)
  const reserveId=(await reserved.json()).data.order_id
  expect((await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders/'+reserveId+'/cancel',{headers,data:{}})).status()).toBe(200)
@@ -89,8 +92,8 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  await expect(panel(page,'portfolio-create-panel')).toBeVisible()
  await pick(page,'选择组合','M4-B allocation')
  await expect.poll(()=>pickText(page,'目标权重版本')).toContain('v1')
- await page.getByLabel('目标权重 SYNTH_0',{exact:true}).fill('0')
- await page.getByLabel('目标权重 SYNTH_1',{exact:true}).fill('0')
+ await page.getByLabel('目标权重 CN:SH:600519',{exact:true}).fill('0')
+ await page.getByLabel('目标权重 CN:SZ:000001',{exact:true}).fill('0')
  const [secondTarget]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/targets')&&r.request().method()==='POST'),selectPanel.getByRole('button',{name:'保存新目标版本',exact:true}).click()])
  expect(secondTarget.status(),await secondTarget.text()).toBe(201)
  await expect.poll(()=>pickText(page,'目标权重版本')).toContain('v2')

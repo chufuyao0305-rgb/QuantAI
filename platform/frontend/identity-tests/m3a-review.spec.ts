@@ -36,7 +36,9 @@ test('M3-A independent browser training and prediction registration',async({page
  expect(exported.kind).toBe('prediction_backtest')
  expect(exported.replay_runs).toBe(2)
  expect(exported.strategy.kind).toBe('prediction_topk_dropout')
- expect(exported.risks).toContain('STRICT_UNAVAILABLE')
+ // Trained on the workspace's recorded real PIT dataset, not a synthetic sample.
+ expect(exported.risks).toContain('POINT_IN_TIME_BOUNDED')
+ expect(exported.risks).not.toContain('SYNTHETIC_ONLY')
  await report.getByRole('button',{name:'关闭结果',exact:true}).click()
  await locale(page,'EN')
  await expect(page.getByRole('button',{name:'Run prediction backtest',exact:true})).toBeVisible()

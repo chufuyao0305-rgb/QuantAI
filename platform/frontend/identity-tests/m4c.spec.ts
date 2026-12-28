@@ -25,9 +25,12 @@ test('M4-C news provenance cutoff canonical alerts muted rules independent inbox
  await expect(newsPanel).toBeVisible()
  await page.getByRole('button',{name:/刷新资讯与预警/}).click()
  await pick(page,'评估模拟账户','M4-C virtual account')
+ await pick(page,'资讯来源','合成样例')
  await pick(page,'合成资讯版本','synthetic-news-v2')
  const [imported]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/news-imports')&&r.request().method()==='POST'),newsPanel.getByRole('button',{name:'导入合成资讯',exact:true}).click()])
  expect(imported.status(),await imported.text()).toBe(202)
+ await page.getByLabel('资讯可得截止时间（上海）',{exact:true}).fill('2024-01-02T15:00')
+ await main(page).getByRole('button',{name:'应用资讯时点',exact:true}).click()
  const newsRows=()=>rows(newsPanel)
  await expect(newsRows()).toHaveCount(2,{timeout:60000})
  const positiveRow=()=>newsRows().filter({hasText:'合成关键词：正向'}).first()
@@ -53,6 +56,7 @@ test('M4-C news provenance cutoff canonical alerts muted rules independent inbox
  // Create an alert rule on canonical news label count.
  await page.getByLabel('预警规则名称',{exact:true}).fill('M4-C canonical news rule')
  await pick(page,'观测指标','去重资讯标签数量')
+ await rulesPanel.getByLabel('证券代码',{exact:true}).fill('SYNTH_0')
  const [created]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/alert-rules')&&r.request().method()==='POST'),rulesPanel.getByRole('button',{name:'创建预警规则',exact:true}).click()])
  expect(created.status(),await created.text()).toBe(201)
  const rule=(await created.json()).data

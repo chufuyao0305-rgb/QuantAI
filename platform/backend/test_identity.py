@@ -125,7 +125,9 @@ if __name__ == "__main__":
     # AI research and joint screening accept only real data: recorded A-share bars, never synthetic prices.
     with engine.begin() as db:
         real_bars.seed_lake(db, spaces + [research_space, space])
-        real_bars.pit_dataset(db, spaces[3])
+        # Quant datasets, paper accounts and portfolios default to the workspace's real PIT dataset.
+        for pit_space in (spaces[1], spaces[2], spaces[3], spaces[5]):
+            real_bars.pit_dataset(db, pit_space)
     # Hold one real queued delivery for the browser's cancel/reconnect exercise.
     with engine.begin() as db:
         owner = db.scalar(text("SELECT user_id FROM memberships WHERE workspace_id=:space"), dict(space=space))
