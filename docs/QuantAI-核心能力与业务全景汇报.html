@@ -1,0 +1,1821 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuantAI — AI + 量化综合投资研究平台核心能力与业务全景</title>
+  <style>
+    :root {
+      --bg-base: #0b1120;
+      --bg-surface: #111827;
+      --bg-card: #162033;
+      --bg-card-hover: #1c2942;
+      --bg-subtle: rgba(255, 255, 255, 0.04);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.3);
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+
+      --accent-blue: #38bdf8;
+      --accent-indigo: #818cf8;
+      --accent-emerald: #34d399;
+      --accent-amber: #fbbf24;
+      --accent-rose: #fb7185;
+      --accent-violet: #a78bfa;
+
+      --p0-bg: rgba(56, 189, 248, 0.14);
+      --p0-fg: #38bdf8;
+      --p1-bg: rgba(167, 139, 250, 0.16);
+      --p1-fg: #c4b5fd;
+      --p2-bg: rgba(52, 211, 153, 0.14);
+      --p2-fg: #34d399;
+      --p3-bg: rgba(251, 191, 36, 0.14);
+      --p3-fg: #fbbf24;
+
+      --shadow-lg: 0 18px 40px rgba(0, 0, 0, 0.35);
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+
+      --svg-bg: #0f172a;
+      --svg-node-bg: #1e293b;
+      --svg-node-stroke: #334155;
+      --svg-group-bg: rgba(30, 41, 59, 0.55);
+      --svg-text: #f1f5f9;
+      --svg-subtext: #94a3b8;
+      --svg-line: #64748b;
+    }
+
+    [data-theme="light"] {
+      --bg-base: #f8fafc;
+      --bg-surface: #ffffff;
+      --bg-card: #ffffff;
+      --bg-card-hover: #f1f5f9;
+      --bg-subtle: rgba(15, 23, 42, 0.03);
+      --border: rgba(15, 23, 42, 0.1);
+      --border-strong: rgba(15, 23, 42, 0.2);
+      --text-primary: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+
+      --accent-blue: #0284c7;
+      --accent-indigo: #4f46e5;
+      --accent-emerald: #059669;
+      --accent-amber: #d97706;
+      --accent-rose: #e11d48;
+      --accent-violet: #7c3aed;
+
+      --p0-bg: rgba(2, 132, 199, 0.1);
+      --p0-fg: #0369a1;
+      --p1-bg: rgba(124, 58, 237, 0.1);
+      --p1-fg: #6d28d9;
+      --p2-bg: rgba(5, 150, 105, 0.1);
+      --p2-fg: #047857;
+      --p3-bg: rgba(217, 119, 6, 0.12);
+      --p3-fg: #b45309;
+
+      --shadow-lg: 0 12px 30px rgba(15, 23, 42, 0.08);
+
+      --svg-bg: #f8fafc;
+      --svg-node-bg: #ffffff;
+      --svg-node-stroke: #cbd5e1;
+      --svg-group-bg: rgba(241, 245, 249, 0.85);
+      --svg-text: #0f172a;
+      --svg-subtext: #475569;
+      --svg-line: #64748b;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg-base);
+      color: var(--text-primary);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+
+    /* Top Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #38bdf8, #818cf8 55%, #34d399);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 16px;
+      color: #fff;
+      letter-spacing: -0.5px;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.35);
+    }
+
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--bg-subtle);
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+
+    .nav-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 7px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+
+    .nav-tab:hover {
+      color: var(--text-primary);
+    }
+
+    .nav-tab.active {
+      background: var(--accent-indigo);
+      color: #fff;
+      box-shadow: 0 2px 10px rgba(99, 102, 241, 0.35);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-ghost {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: all 0.18s ease;
+    }
+
+    .btn-ghost:hover {
+      border-color: var(--accent-blue);
+      background: var(--bg-card-hover);
+    }
+
+    /* Main Layout */
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+    }
+
+    .view-section {
+      display: none;
+      animation: fadeIn 0.25s ease;
+    }
+
+    .view-section.active {
+      display: block;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Hero Banner */
+    .hero {
+      position: relative;
+      overflow: hidden;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(129, 140, 248, 0.12) 50%, rgba(52, 211, 153, 0.1));
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 32px 36px;
+      margin-bottom: 24px;
+    }
+
+    .hero-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent-blue);
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      padding: 4px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    .hero h1 {
+      font-size: 28px;
+      font-weight: 800;
+      line-height: 1.3;
+      margin-bottom: 10px;
+      letter-spacing: -0.3px;
+    }
+
+    .hero p {
+      color: var(--text-secondary);
+      font-size: 15px;
+      max-width: 920px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-top: 24px;
+    }
+
+    .kpi-card {
+      background: color-mix(in srgb, var(--bg-card) 85%, transparent);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+
+    .kpi-label {
+      font-size: 12px;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+    }
+
+    .kpi-value {
+      font-size: 22px;
+      font-weight: 800;
+      color: var(--text-primary);
+    }
+
+    .kpi-desc {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    /* Section Card */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      margin-bottom: 24px;
+      box-shadow: var(--shadow-lg);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    .card-title {
+      font-size: 18px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .card-subtitle {
+      font-size: 13px;
+      color: var(--text-secondary);
+      margin-top: 4px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      white-space: nowrap;
+    }
+
+    .badge-p0 { background: var(--p0-bg); color: var(--p0-fg); }
+    .badge-p1 { background: var(--p1-bg); color: var(--p1-fg); }
+    .badge-p2 { background: var(--p2-bg); color: var(--p2-fg); }
+    .badge-p3 { background: var(--p3-bg); color: var(--p3-fg); }
+
+    /* SVG Wrapper */
+    .diagram-box {
+      background: var(--svg-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px;
+      overflow-x: auto;
+    }
+
+    .diagram-box svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 820px;
+    }
+
+    /* Priority Matrix Grid */
+    .tier-section {
+      margin-bottom: 20px;
+    }
+
+    .tier-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px dashed var(--border);
+    }
+
+    .tier-title {
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .tier-desc {
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .cap-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+      gap: 14px;
+    }
+
+    .cap-card {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .cap-card:hover {
+      border-color: var(--accent-blue);
+      background: var(--bg-card-hover);
+      transform: translateY(-2px);
+    }
+
+    .cap-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .cap-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 800;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent-blue);
+    }
+
+    .cap-name {
+      font-size: 15px;
+      font-weight: 700;
+      flex: 1;
+    }
+
+    .cap-summary {
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.55;
+    }
+
+    .cap-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: auto;
+    }
+
+    .tag {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+    }
+
+    /* Module Detail Layout */
+    .detail-layout {
+      display: grid;
+      grid-template-columns: 290px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .sidebar {
+      position: sticky;
+      top: 76px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 14px;
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
+    }
+
+    .sidebar-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      padding: 6px 10px 10px;
+    }
+
+    .sidebar-item {
+      width: 100%;
+      text-align: left;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      padding: 10px 12px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      transition: all 0.16s ease;
+    }
+
+    .sidebar-item:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+
+    .sidebar-item.active {
+      background: rgba(99, 102, 241, 0.16);
+      border-color: rgba(129, 140, 248, 0.4);
+      color: var(--text-primary);
+    }
+
+    .sidebar-item .idx {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .sidebar-item.active .idx {
+      background: var(--accent-indigo);
+      color: #fff;
+    }
+
+    .detail-pager {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    .info-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+      margin-top: 18px;
+    }
+
+    .info-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-top: 18px;
+    }
+
+    .sub-panel {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+    }
+
+    .sub-panel h4 {
+      font-size: 14px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text-primary);
+    }
+
+    .sub-panel ul {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .sub-panel li {
+      font-size: 13px;
+      color: var(--text-secondary);
+      padding-left: 14px;
+      position: relative;
+    }
+
+    .sub-panel li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 8px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent-blue);
+    }
+
+    .sub-panel li strong {
+      color: var(--text-primary);
+    }
+
+    /* Comparison Table */
+    .compare-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-top: 12px;
+    }
+
+    .compare-table th,
+    .compare-table td {
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .compare-table th {
+      background: var(--bg-subtle);
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .compare-table td {
+      color: var(--text-secondary);
+    }
+
+    .compare-table td.highlight-col,
+    .compare-table th.highlight-col {
+      background: rgba(99, 102, 241, 0.08);
+      color: var(--text-primary);
+    }
+
+    /* Roadmap */
+    .roadmap-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 16px;
+    }
+
+    .roadmap-col {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .roadmap-col h3 {
+      font-size: 15px;
+      font-weight: 800;
+    }
+
+    .roadmap-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .roadmap-list li {
+      font-size: 13px;
+      color: var(--text-secondary);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 9px 11px;
+      border-radius: 8px;
+    }
+
+    .roadmap-list li strong {
+      display: block;
+      color: var(--text-primary);
+      margin-bottom: 2px;
+    }
+
+    .shortcut-hint {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Print / PDF Export */
+    @media print {
+      .topbar, .sidebar, .detail-pager, .no-print {
+        display: none !important;
+      }
+      .view-section {
+        display: block !important;
+        page-break-after: always;
+      }
+      .detail-layout {
+        grid-template-columns: 1fr;
+      }
+      body {
+        background: #fff;
+        color: #0f172a;
+      }
+      .card {
+        box-shadow: none;
+        break-inside: avoid;
+      }
+    }
+
+    @media (max-width: 1024px) {
+      .kpi-grid, .roadmap-grid { grid-template-columns: repeat(2, 1fr); }
+      .detail-layout { grid-template-columns: 1fr; }
+      .sidebar { position: static; max-height: none; }
+      .info-grid-2, .info-grid-3 { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 680px) {
+      .topbar { flex-wrap: wrap; gap: 10px; }
+      .kpi-grid, .roadmap-grid { grid-template-columns: 1fr; }
+      .cap-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <!-- Top Navigation -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">QA</div>
+      <div>
+        <div class="brand-title">QuantAI 核心能力与业务全景</div>
+        <div class="brand-sub">AI + 量化综合投资研究平台 · 汇报演示版</div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-view="overview">1. 总览与排序</button>
+      <button class="nav-tab" data-view="fusion">2. AI+量化融合壁垒</button>
+      <button class="nav-tab" data-view="modules">3. 十大核心业务详解</button>
+      <button class="nav-tab" data-view="roadmap">4. 演进路线图</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button class="btn-ghost" id="btn-theme" title="切换深色/浅色模式（投影或打印推荐浅色）">🌓 切换浅色</button>
+      <button class="btn-ghost" onclick="window.print()" title="打印或另存为 PDF">🖨️ 导出 PDF</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== VIEW 1: OVERVIEW ==================== -->
+    <section id="view-overview" class="view-section active">
+      <div class="hero">
+        <div class="hero-badge">PRODUCT ARCHITECTURE &amp; CAPABILITY BLUEPRINT</div>
+        <h1>QuantAI：打造“AI 深度定性 + 量化严谨定量”的新一代投研闭环</h1>
+        <p>
+          面向个人专业投资者、量化研究员与投研团队，优先深耕 A 股市场并预留港美股扩展，支持私有化部署。
+          以<strong>真实 PIT 金融数据</strong>为底座，通过<strong>AI 多智能体投研</strong>与<strong>量化因子/模型引擎</strong>双轮驱动，
+          形成从“数据采集 → 融合决策 → 精准回测 → 模拟交易 → 风险监控 → 报告沉淀”的端到端投资研究平台。
+        </p>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">核心能力体系</div>
+            <div class="kpi-value">10 大模块</div>
+            <div class="kpi-desc">按 P0 → P3 四个梯队有序构建</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">核心差异化壁垒</div>
+            <div class="kpi-value">AI × 量化融合</div>
+            <div class="kpi-desc">量化初筛 + AI 排雷 + 证据链验证</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">市场规则适配</div>
+            <div class="kpi-value">A 股原生规则</div>
+            <div class="kpi-desc">PIT 防未来函数 / T+1 / 涨跌停 / 滑点</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">初期落地闭环</div>
+            <div class="kpi-value">投研 + 模拟盘</div>
+            <div class="kpi-desc">聚焦研究验证与 Paper Trading 跟踪</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- End-to-End Architecture Flow SVG -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">端到端核心业务总闭环流程图</div>
+            <div class="card-subtitle">展示 10 大核心能力之间的上下游数据流转、策略反馈与风控闭环（离线高清矢量图）</div>
+          </div>
+          <span class="badge badge-p1">端到端闭环</span>
+        </div>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 1160 540" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-blue)" />
+              </marker>
+              <marker id="arr-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-violet)" />
+              </marker>
+              <marker id="arr-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)" />
+              </marker>
+              <marker id="arr-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)" />
+              </marker>
+            </defs>
+
+            <!-- Layer 0: P0 -->
+            <rect x="20" y="18" width="1120" height="106" rx="14" fill="var(--svg-group-bg)" stroke="var(--accent-blue)" stroke-opacity="0.4" stroke-dasharray="5 4" />
+            <text x="36" y="40" fill="var(--accent-blue)" font-size="12" font-weight="700">P0 生存底座层 · 数据治理与市场认知</text>
+
+            <rect x="44" y="52" width="480" height="58" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-blue)" stroke-width="1.5" />
+            <text x="64" y="76" fill="var(--svg-text)" font-size="14" font-weight="700">1. 金融数据底座 &amp; PIT 时点治理</text>
+            <text x="64" y="96" fill="var(--svg-subtext)" font-size="11.5">行情 / 复权 / 财务公告日对齐 / 新闻舆情 / 资金流 / 数据集版本</text>
+
+            <rect x="610" y="52" width="506" height="58" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-blue)" stroke-width="1.5" />
+            <text x="630" y="76" fill="var(--svg-text)" font-size="14" font-weight="700">2. 市场行情与个股深度研究终端</text>
+            <text x="630" y="96" fill="var(--svg-subtext)" font-size="11.5">全景看板 / K线指标 / 估值分位 / 财报趋势 / 自选股上下文入口</text>
+
+            <line x1="524" y1="81" x2="604" y2="81" stroke="var(--accent-blue)" stroke-width="2" marker-end="url(#arr)" />
+
+            <!-- Layer 1: P1 -->
+            <rect x="20" y="146" width="1120" height="122" rx="14" fill="var(--svg-group-bg)" stroke="var(--accent-violet)" stroke-opacity="0.45" stroke-dasharray="5 4" />
+            <text x="36" y="168" fill="var(--accent-violet)" font-size="12" font-weight="700">P1 核心投研与差异化壁垒层 · 双轮驱动 + 真实融合</text>
+
+            <rect x="44" y="182" width="320" height="70" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-violet)" stroke-width="1.5" />
+            <text x="62" y="207" fill="var(--svg-text)" font-size="14" font-weight="700">3. AI 多智能体投研引擎</text>
+            <text x="62" y="227" fill="var(--svg-subtext)" font-size="11.5">基本面/技术/舆情多角色辩论</text>
+            <text x="62" y="242" fill="var(--svg-subtext)" font-size="11.5">绑定真实工具与可追溯证据链</text>
+
+            <rect x="414" y="182" width="320" height="70" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-violet)" stroke-width="1.5" />
+            <text x="432" y="207" fill="var(--svg-text)" font-size="14" font-weight="700">4. 量化研究与因子/模型引擎</text>
+            <text x="432" y="227" fill="var(--svg-subtext)" font-size="11.5">因子挖掘 / IC-IR 检验 / PIT 数据集</text>
+            <text x="432" y="242" fill="var(--svg-subtext)" font-size="11.5">ML 模型训练与全市场打分预测</text>
+
+            <rect x="784" y="182" width="332" height="70" rx="10" fill="rgba(129, 140, 248, 0.18)" stroke="var(--accent-violet)" stroke-width="2" />
+            <text x="802" y="207" fill="var(--svg-text)" font-size="14" font-weight="800">5. AI + 量化融合决策引擎 ★</text>
+            <text x="802" y="227" fill="var(--svg-subtext)" font-size="11.5">量化初筛 Top N → AI 深度排雷</text>
+            <text x="802" y="242" fill="var(--svg-subtext)" font-size="11.5">信号交叉验证 / 融合打分 / 证据链</text>
+
+            <!-- Arrows P0 -> P1 -->
+            <line x1="204" y1="110" x2="204" y2="176" stroke="var(--accent-blue)" stroke-width="1.8" marker-end="url(#arr)" />
+            <line x1="460" y1="110" x2="540" y2="176" stroke="var(--accent-blue)" stroke-width="1.8" marker-end="url(#arr)" />
+            <line x1="720" y1="110" x2="310" y2="178" stroke="var(--accent-blue)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr)" />
+            <!-- Arrows inside P1 -->
+            <line x1="364" y1="217" x2="408" y2="217" stroke="var(--accent-violet)" stroke-width="1.6" stroke-dasharray="3 3" />
+            <line x1="734" y1="217" x2="778" y2="217" stroke="var(--accent-violet)" stroke-width="2" marker-end="url(#arr-purple)" />
+            <path d="M 204 252 L 204 263 L 880 263 L 880 256" fill="none" stroke="var(--accent-violet)" stroke-width="1.8" marker-end="url(#arr-purple)" />
+
+            <!-- Layer 2: P2 -->
+            <rect x="20" y="290" width="1120" height="114" rx="14" fill="var(--svg-group-bg)" stroke="var(--accent-emerald)" stroke-opacity="0.45" stroke-dasharray="5 4" />
+            <text x="36" y="312" fill="var(--accent-emerald)" font-size="12" font-weight="700">P2 验证与执行闭环层 · 回测、组合与主动风控</text>
+
+            <rect x="44" y="326" width="320" height="62" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-emerald)" stroke-width="1.5" />
+            <text x="62" y="350" fill="var(--svg-text)" font-size="14" font-weight="700">6. 策略研发与精准回测引擎</text>
+            <text x="62" y="370" fill="var(--svg-subtext)" font-size="11.5">A股 T+1 / 涨跌停 / 滑点 / 多策略对比</text>
+
+            <rect x="414" y="326" width="320" height="62" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-emerald)" stroke-width="1.5" />
+            <text x="432" y="350" fill="var(--svg-text)" font-size="14" font-weight="700">7. 投资组合与模拟交易 (Paper)</text>
+            <text x="432" y="370" fill="var(--svg-subtext)" font-size="11.5">目标权重 / 模拟撮合 / 持仓核算 / 归因</text>
+
+            <rect x="784" y="326" width="332" height="62" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-emerald)" stroke-width="1.5" />
+            <text x="802" y="350" fill="var(--svg-text)" font-size="14" font-weight="700">8. 风险管理与实时监控预警</text>
+            <text x="802" y="370" fill="var(--svg-subtext)" font-size="11.5">回撤熔断 / 仓位约束 / 异动与舆情预警</text>
+
+            <!-- Arrows P1 -> P2 -->
+            <path d="M 950 252 L 950 278 L 204 278 L 204 320" fill="none" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#arr-green)" />
+            <line x1="364" y1="357" x2="408" y2="357" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#arr-green)" />
+            <line x1="734" y1="357" x2="778" y2="357" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#arr-green)" />
+            <!-- Feedback loop from Risk to Portfolio -->
+            <path d="M 950 388 L 950 398 L 574 398 L 574 392" fill="none" stroke="var(--accent-amber)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-amber)" />
+
+            <!-- Layer 3: P3 -->
+            <rect x="20" y="424" width="1120" height="98" rx="14" fill="var(--svg-group-bg)" stroke="var(--accent-amber)" stroke-opacity="0.45" stroke-dasharray="5 4" />
+            <text x="36" y="446" fill="var(--accent-amber)" font-size="12" font-weight="700">P3 资产沉淀与平台治理层 · 每日工作流与工程保障</text>
+
+            <rect x="44" y="458" width="510" height="50" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-amber)" stroke-width="1.5" />
+            <text x="64" y="480" fill="var(--svg-text)" font-size="14" font-weight="700">9. 综合工作台与研究报告沉淀</text>
+            <text x="64" y="498" fill="var(--svg-subtext)" font-size="11.5">一屏总览 / 每日自动复盘 / 一键导出结构化研报与知识库</text>
+
+            <rect x="606" y="458" width="510" height="50" rx="10" fill="var(--svg-node-bg)" stroke="var(--accent-amber)" stroke-width="1.5" />
+            <text x="626" y="480" fill="var(--svg-text)" font-size="14" font-weight="700">10. 平台治理、异步调度与模型预算中心</text>
+            <text x="626" y="498" fill="var(--svg-subtext)" font-size="11.5">长任务队列与实时进度 / LLM 路由与 Token 限额 / 多租户与私有化权限</text>
+
+            <!-- Arrows P2 -> P3 -->
+            <line x1="204" y1="388" x2="204" y2="452" stroke="var(--accent-amber)" stroke-width="1.6" marker-end="url(#arr-amber)" />
+            <line x1="574" y1="388" x2="450" y2="452" stroke="var(--accent-amber)" stroke-width="1.6" marker-end="url(#arr-amber)" />
+            <line x1="950" y1="388" x2="860" y2="452" stroke="var(--accent-amber)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-amber)" />
+          </svg>
+        </div>
+      </div>
+
+      <!-- Priority Ranking Matrix -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">十大核心能力优先级排序矩阵（点击任意卡片查看详细业务流程图）</div>
+            <div class="card-subtitle">排序依据：底层数据依赖 → 核心投研引擎 → 平台差异化壁垒 → 交易验证风控 → 效率与工程治理</div>
+          </div>
+        </div>
+
+        <div id="overview-tiers"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: AI + QUANT FUSION ==================== -->
+    <section id="view-fusion" class="view-section">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">核心差异化壁垒：为什么必须是“AI + 量化”真实融合？</div>
+            <div class="card-subtitle">纯量化看不懂突发公告与商业逻辑，纯 AI 无法规模化覆盖全市场并做统计回测——QuantAI 将二者优势互补</div>
+          </div>
+          <span class="badge badge-p1">产品灵魂</span>
+        </div>
+
+        <table class="compare-table">
+          <thead>
+            <tr>
+              <th style="width: 16%;">评估维度</th>
+              <th style="width: 26%;">纯量化研究平台（如 Qlib）</th>
+              <th style="width: 26%;">纯 AI 投研工具（如 TradingAgents）</th>
+              <th class="highlight-col" style="width: 32%;">QuantAI（AI × 量化深度融合）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>覆盖广度</strong></td>
+              <td>强：可秒级扫描全市场 5000+ 股票</td>
+              <td>弱：受限于 LLM 成本与耗时，仅适合单票/少数票</td>
+              <td class="highlight-col"><strong>全市场覆盖 + 精准聚焦</strong>：量化初筛 Top 50，AI 集中算力深挖</td>
+            </tr>
+            <tr>
+              <td><strong>信息维度</strong></td>
+              <td>结构化数据（量价、财报数值因子）</td>
+              <td>非结构化信息（公告、舆情、政策、商业逻辑）</td>
+              <td class="highlight-col"><strong>全模态融合</strong>：数值因子捕捉规律 + 语义推理识别基本面突变</td>
+            </tr>
+            <tr>
+              <td><strong>排雷与风控</strong></td>
+              <td>易踩“财务造假、立案调查、商誉暴雷”陷阱</td>
+              <td>擅长阅读公告与舆情排雷，但缺乏统计胜率验证</td>
+              <td class="highlight-col"><strong>量化选出高赔率 + AI 剔除黑天鹅</strong>，显著降低回撤</td>
+            </tr>
+            <tr>
+              <td><strong>可验证性</strong></td>
+              <td>极强：可基于 PIT 历史数据做严谨统计回测</td>
+              <td>弱：容易产生大模型幻觉，难以回测验证</td>
+              <td class="highlight-col"><strong>证据链 + 联合回测 + 模拟盘</strong>：定性结论绑定客观证据与样本外跟踪</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Fusion Detailed Flow SVG -->
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">AI + 量化融合决策业务流程图（联合选股 · 排雷 · 证据链 · 回测闭环）</div>
+            <div class="card-subtitle">汇报核心亮点：展示量化客观信号如何与 AI 多智能体定性推理在业务层真实接通</div>
+          </div>
+          <span class="badge badge-p1">核心壁垒流程</span>
+        </div>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 1160 430" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+            <defs>
+              <marker id="f-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-blue)" />
+              </marker>
+              <marker id="f-arr-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)" />
+              </marker>
+              <marker id="f-arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)" />
+              </marker>
+              <marker id="f-arr-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)" />
+              </marker>
+            </defs>
+
+            <!-- Step 1 -->
+            <rect x="24" y="135" width="170" height="110" rx="12" fill="var(--svg-node-bg)" stroke="var(--accent-blue)" stroke-width="1.8" />
+            <text x="109" y="166" text-anchor="middle" fill="var(--accent-blue)" font-size="11" font-weight="700">STEP 1 · 输入池</text>
+            <text x="109" y="190" text-anchor="middle" fill="var(--svg-text)" font-size="14" font-weight="700">全市场股票池</text>
+            <text x="109" y="212" text-anchor="middle" fill="var(--svg-subtext)" font-size="11.5">A股 5000+ 标的</text>
+            <text x="109" y="229" text-anchor="middle" fill="var(--svg-subtext)" font-size="11.5">剔除停牌/ST/退市</text>
+
+            <!-- Step 2 -->
+            <rect x="234" y="135" width="205" height="110" rx="12" fill="var(--svg-node-bg)" stroke="var(--accent-violet)" stroke-width="1.8" />
+            <text x="336" y="166" text-anchor="middle" fill="var(--accent-violet)" font-size="11" font-weight="700">STEP 2 · 量化广度初筛</text>
+            <text x="336" y="190" text-anchor="middle" fill="var(--svg-text)" font-size="14" font-weight="700">量化因子与模型打分</text>
+            <text x="336" y="212" text-anchor="middle" fill="var(--svg-subtext)" font-size="11.5">PIT 数据集 + ML 模型预测</text>
+            <text x="336" y="229" text-anchor="middle" fill="var(--svg-subtext)" font-size="11.5">输出客观得分 Top 50 候选</text>
+
+            <!-- Step 3 -->
+            <rect x="479" y="95" width="225" height="190" rx="12" fill="var(--svg-group-bg)" stroke="var(--accent-indigo)" stroke-width="1.8" />
+            <text x="591" y="122" text-anchor="middle" fill="var(--accent-indigo)" font-size="11" font-weight="700">STEP 3 · AI 多智能体深度排雷</text>
+            <rect x="495" y="134" width="193" height="36" rx="8" fill="var(--svg-node-bg)" stroke="var(--svg-node-stroke)" />
+            <text x="591" y="156" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="600">基本面 / 财报质量核查 Agent</text>
+            <rect x="495" y="178" width="193" height="36" rx="8" fill="var(--svg-node-bg)" stroke="var(--svg-node-stroke)" />
+            <text x="591" y="200" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="600">公告 / 舆情 / 风险排雷 Agent</text>
+            <rect x="495" y="222" width="193" height="46" rx="8" fill="var(--svg-node-bg)" stroke="var(--accent-indigo)" />
+            <text x="591" y="242" text-anchor="middle" fill="var(--svg-text)" font-size="12" font-weight="700">多空辩论与证据链汇总</text>
+            <text x="591" y="259" text-anchor="middle" fill="var(--svg-subtext)" font-size="10.5">输出评级 + 置信度 + 原文依据</text>
+
+            <!-- Decision Diamond / Box -->
+            <rect x="744" y="142" width="150" height="96" rx="12" fill="rgba(129, 140, 248, 0.16)" stroke="var(--accent-violet)" stroke-width="2" />
+            <text x="819" y="170" text-anchor="middle" fill="var(--accent-violet)" font-size="11" font-weight="700">STEP 4 · 融合裁判</text>
+            <text x="819" y="194" text-anchor="middle" fill="var(--svg-text)" font-size="13.5" font-weight="800">信号交叉验证</text>
+            <text x="819" y="216" text-anchor="middle" fill="var(--svg-subtext)" font-size="11">量化得分 × AI 置信度</text>
+
+            <!-- Outcome 1: Buy -->
+            <rect x="944" y="34" width="194" height="88" rx="10" fill="rgba(52, 211, 153, 0.12)" stroke="var(--accent-emerald)" stroke-width="1.8" />
+            <text x="1041" y="58" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="800">共振看多 · 高胜率池</text>
+            <text x="1041" y="80" text-anchor="middle" fill="var(--svg-text)" font-size="12">进入融合策略回测</text>
+            <text x="1041" y="99" text-anchor="middle" fill="var(--svg-subtext)" font-size="11">生成组合目标权重 / 模拟盘</text>
+
+            <!-- Outcome 2: Watch -->
+            <rect x="944" y="146" width="194" height="88" rx="10" fill="rgba(251, 191, 36, 0.12)" stroke="var(--accent-amber)" stroke-width="1.8" />
+            <text x="1041" y="170" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="800">信号分歧 · 人工复核</text>
+            <text x="1041" y="192" text-anchor="middle" fill="var(--svg-text)" font-size="12">标红展示分歧焦点</text>
+            <text x="1041" y="211" text-anchor="middle" fill="var(--svg-subtext)" font-size="11">交由研究员核查证据链</text>
+
+            <!-- Outcome 3: Reject -->
+            <rect x="944" y="258" width="194" height="88" rx="10" fill="rgba(251, 113, 133, 0.12)" stroke="var(--accent-rose)" stroke-width="1.8" />
+            <text x="1041" y="282" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="800">AI 排雷 · 自动剔除</text>
+            <text x="1041" y="304" text-anchor="middle" fill="var(--svg-text)" font-size="12">记录一票否决原因</text>
+            <text x="1041" y="323" text-anchor="middle" fill="var(--svg-subtext)" font-size="11">商誉暴雷 / 诉讼 / 业绩变脸</text>
+
+            <!-- Bottom Feedback Bar -->
+            <rect x="234" y="370" width="904" height="42" rx="10" fill="var(--svg-node-bg)" stroke="var(--border-strong)" stroke-dasharray="4 3" />
+            <text x="686" y="396" text-anchor="middle" fill="var(--svg-subtext)" font-size="12">
+              样本外闭环跟踪：模拟交易净值归因 &amp; 排雷命中率统计 ──▶ 持续反哺量化因子权重与 AI Prompt 迭代
+            </text>
+
+            <!-- Connectors -->
+            <line x1="194" y1="190" x2="228" y2="190" stroke="var(--accent-blue)" stroke-width="2" marker-end="url(#f-arr)" />
+            <line x1="439" y1="190" x2="473" y2="190" stroke="var(--accent-blue)" stroke-width="2" marker-end="url(#f-arr)" />
+            <line x1="704" y1="190" x2="738" y2="190" stroke="var(--accent-blue)" stroke-width="2" marker-end="url(#f-arr)" />
+
+            <path d="M 894 168 L 918 168 L 918 78 L 938 78" fill="none" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#f-arr-g)" />
+            <line x1="894" y1="190" x2="938" y2="190" stroke="var(--accent-amber)" stroke-width="2" marker-end="url(#f-arr-a)" />
+            <path d="M 894 212 L 918 212 L 918 302 L 938 302" fill="none" stroke="var(--accent-rose)" stroke-width="2" marker-end="url(#f-arr-r)" />
+          </svg>
+        </div>
+
+        <div class="info-grid-3">
+          <div class="sub-panel">
+            <h4>🎯 融合场景一：联合选股</h4>
+            <ul>
+              <li><strong>漏斗式提效</strong>：量化模型先从 5000+ 股票中过滤出 Alpha 得分前 50。</li>
+              <li><strong>精准控成本</strong>：仅对 Top 50 启动 AI 多智能体深度研判，Token 成本降低 98%。</li>
+            </ul>
+          </div>
+          <div class="sub-panel">
+            <h4>🛡️ 融合场景二：信号排雷与交叉验证</h4>
+            <ul>
+              <li><strong>量化盲区补齐</strong>：AI 实时读取突发公告（减持、问询函、诉讼）触发一票否决。</li>
+              <li><strong>分歧预警</strong>：量化强买但 AI 看空时自动标红，辅助人工二次决策。</li>
+            </ul>
+          </div>
+          <div class="sub-panel">
+            <h4>🧾 融合场景三：可追溯证据链</h4>
+            <ul>
+              <li><strong>拒绝黑盒</strong>：每只入选标的均附带“量化因子贡献 + AI 原文引用证据”。</li>
+              <li><strong>可复盘验证</strong>：融合后的选股池可直接进入历史回测与模拟盘验证真实超额收益。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: 10 MODULES DETAIL ==================== -->
+    <section id="view-modules" class="view-section">
+      <div class="detail-layout">
+        <aside class="sidebar">
+          <div class="sidebar-title">十大核心能力目录 (← / → 切换)</div>
+          <div id="module-sidebar-list"></div>
+        </aside>
+
+        <div id="module-detail-container"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: ROADMAP ==================== -->
+    <section id="view-roadmap" class="view-section">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">分阶段建设路线图（P0 → P3 演进策略）</div>
+            <div class="card-subtitle">先立数据与核心投研闭环，再筑 AI+量化壁垒，最后完善组合模拟与团队级平台治理</div>
+          </div>
+          <span class="badge badge-p2">落地节奏</span>
+        </div>
+
+        <div class="roadmap-grid">
+          <div class="roadmap-col">
+            <span class="badge badge-p0" style="align-self: flex-start;">阶段一 · P0 生存底座</span>
+            <h3>数据可信 · 行情可用</h3>
+            <ul class="roadmap-list">
+              <li><strong>1. 金融数据底座 &amp; PIT</strong>打通 A 股行情/财务/公告接入，建立 PIT 时点快照与数据质检。</li>
+              <li><strong>2. 行情与个股研究终端</strong>完成全景看板、K 线指标、估值分位、财报趋势与自选股池。</li>
+            </ul>
+          </div>
+
+          <div class="roadmap-col">
+            <span class="badge badge-p1" style="align-self: flex-start;">阶段二 · P1 核心壁垒</span>
+            <h3>双轮投研 · 真实融合</h3>
+            <ul class="roadmap-list">
+              <li><strong>3. AI 多智能体投研</strong>多角色协作辩论、工具调用、证据链绑定与前置检查。</li>
+              <li><strong>4. 量化因子与模型引擎</strong>因子计算、IC/IR 检验、PIT 数据集构建与 ML 训练预测。</li>
+              <li><strong>5. AI + 量化融合决策</strong>打通联合选股、信号交叉验证、排雷与融合打分。</li>
+            </ul>
+          </div>
+
+          <div class="roadmap-col">
+            <span class="badge badge-p2" style="align-self: flex-start;">阶段三 · P2 验证闭环</span>
+            <h3>严谨回测 · 模拟实战</h3>
+            <ul class="roadmap-list">
+              <li><strong>6. 策略研发与精准回测</strong>原生适配 A 股 T+1/涨跌停/滑点，支持多策略对比评估。</li>
+              <li><strong>7. 投资组合与模拟交易</strong>信号转调仓订单、模拟撮合、每日净值核算与收益归因。</li>
+              <li><strong>8. 风险管理与监控预警</strong>事前仓位/回撤约束、盘中异动与舆情预警、定时推送。</li>
+            </ul>
+          </div>
+
+          <div class="roadmap-col">
+            <span class="badge badge-p3" style="align-self: flex-start;">阶段四 · P3 效率治理</span>
+            <h3>资产沉淀 · 私有化运营</h3>
+            <ul class="roadmap-list">
+              <li><strong>9. 工作台与研究报告</strong>每日投研工作流聚合、盘后自动复盘、一键导出结构化研报。</li>
+              <li><strong>10. 平台治理与预算中心</strong>异步任务进度监控、多模型路由与 Token 预算、权限审计。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">汇报总结：QuantAI 成熟度核心验收标尺</div>
+            <div class="card-subtitle">判断平台是否从“功能 Demo”迈向“生产级专业投研平台”的 5 条硬标准</div>
+          </div>
+        </div>
+        <div class="info-grid-2">
+          <div class="sub-panel">
+            <h4>✅ 业务真实性标准</h4>
+            <ul>
+              <li><strong>零未来函数</strong>：所有量化训练与回测严格基于 PIT 公告日数据，杜绝前视偏差。</li>
+              <li><strong>零幻觉结论</strong>：AI 投研结论必须附带可点击核验的财报/公告/行情证据链。</li>
+              <li><strong>真实业务接通</strong>：AI 结论、量化预测、回测引擎与模拟盘之间形成真实数据流，而非孤立菜单。</li>
+            </ul>
+          </div>
+          <div class="sub-panel">
+            <h4>✅ 工程与体验标准</h4>
+            <ul>
+              <li><strong>A 股规则保真</strong>：回测与模拟盘严格执行 T+1、涨跌停、停牌、费用与滑点约束。</li>
+              <li><strong>长任务与成本可控</strong>：训练/回测/多智能体全异步化，具备实时进度、失败重试与 Token 预算熔断。</li>
+              <li><strong>私有化与扩展性</strong>：支持本地私有化部署，架构上平滑预留港股、美股与多数据源扩展。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const CAPABILITIES = [
+      {
+        id: 1,
+        tier: "P0",
+        tierName: "第一梯队 · P0 生存底座",
+        tierDesc: "决定平台的专业下限，没有干净的 PIT 数据与行情终端，上层投研都是空中楼阁",
+        name: "金融数据底座与 PIT 数据治理",
+        shortName: "金融数据底座 & PIT",
+        tagline: "消除量化“未来函数”与 AI“信息幻觉”的唯一可信数据源",
+        reason: "量化怕未来函数，AI 怕过时与错误数据。必须先建立时点对齐（Point-in-Time）的高质量数据底座，才能保证回测与推理的真实性。",
+        tags: ["A股优先/港美扩展", "PIT 时点快照", "多源异构接入", "数据质检与版本"],
+        flow: {
+          steps: [
+            { title: "多源数据采集", sub: "行情 / 财报 / 公告 / 舆情 / 资金流", color: "blue" },
+            { title: "清洗与复权标准化", sub: "停牌 / 退市 / 除权除息 / 统一代码", color: "indigo" },
+            { title: "PIT 时点对齐引擎", sub: "按公告发布日建立历史快照", color: "violet" },
+            { title: "数据质检与湖仓存储", sub: "缺失校验 / 异常告警 / 数据集版本", color: "emerald" },
+            { title: "统一数据服务 API", sub: "供行情终端 / 量化引擎 / AI 工具调用", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "多源异构金融数据接入", desc: "覆盖 A 股日线/分钟行情、复权因子、三大财务报表、指数成分股、行业板块、公司公告、新闻舆情与主力资金流，架构预留港美股适配。" },
+          { title: "PIT（Point-in-Time）时点治理", desc: "严格以“财务公告实际发布日”而非“报告期截止日”切片入库，确保历史任意时间点回测只读取当时已公开信息，彻底杜绝未来函数。" },
+          { title: "自动化质检与数据集版本", desc: "自动检测行情断层、复权异常、财报重述等问题；为量化训练和回测固化不可变数据集快照，保证实验 100% 可复现。" }
+        ],
+        inputs: [
+          "外部行情与财务数据源（AkShare / 商业行情源 / 交易所公告）",
+          "宏观经济指标、行业分类体系（申万/中信）",
+          "实时新闻资讯、研报摘要与舆情流"
+        ],
+        outputs: [
+          "标准化清洗后的时序行情库与财务 PIT 快照库",
+          "可版本化复现的量化训练/回测数据集（Dataset Snapshot）",
+          "供 AI Agent 直接检索的结构化与非结构化知识索引"
+        ],
+        rules: [
+          "严格执行 PIT 原则：历史回测严禁读取公告发布日之后的财报或重述数据",
+          "前复权用于看盘展示，后复权/原始价+复权因子用于量化回测与收益核算",
+          "保留退市股票历史数据，避免“幸存者偏差”高估策略收益"
+        ],
+        scenario: "量化研究员构建 2019–2025 年全 A 股因子数据集，系统自动按每个交易日截断当时已发布的最新财报，并剔除当日停牌标的，一键生成带版本号的 PIT 数据集。"
+      },
+      {
+        id: 2,
+        tier: "P0",
+        tierName: "第一梯队 · P0 生存底座",
+        tierDesc: "决定平台的专业下限，没有干净的 PIT 数据与行情终端，上层投研都是空中楼阁",
+        name: "市场行情与个股深度研究终端",
+        shortName: "市场行情与个股研究",
+        tagline: "投资者每日看盘与个股深度研究的专业金融终端入口",
+        reason: "用户打开平台的第一入口，既是市场认知窗口，也是 AI 分析与量化选股结果的视觉承载面和交互起点。",
+        tags: ["全景市场看板", "K线与技术指标", "财务估值分位", "一键发起AI/量化"],
+        flow: {
+          steps: [
+            { title: "市场全景概览", sub: "指数 / 涨跌分布 / 板块轮动 / 资金流", color: "blue" },
+            { title: "标的检索与自选池", sub: "代码/拼音搜索 / 行业筛选 / 分组管理", color: "indigo" },
+            { title: "个股全维档案", sub: "K线指标 / 估值分位 / 财报趋势", color: "violet" },
+            { title: "资讯与公告聚合", sub: "财报原文 / 重大事件 / 舆情情绪", color: "emerald" },
+            { title: "投研动作联动", sub: "一键 AI 诊断 / 加入量化股票池 / 设预警", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "市场全景与板块轮动", desc: "实时/延迟展示主要宽基指数、市场涨跌家数分布、成交额变化、行业及概念板块强弱排行与资金流向。" },
+          { title: "个股全维深度档案", desc: "支持多周期 K 线与 MA/MACD/RSI/BOLL 等技术指标叠加；提供历史 PE/PB/PS 估值分位带、核心财务指标（ROE/营收增速/现金流）多年趋势。" },
+          { title: "看盘到研究的无缝衔接", desc: "在个股详情页可直接将标的送入“AI 多智能体深度分析”、加入“量化回测股票池”或配置“价格/公告预警”，打通看盘与研究。" }
+        ],
+        inputs: [
+          "实时/延迟行情快照、历史日线/分钟 K 线",
+          "个股财务指标、历史估值序列、板块成分关系",
+          "公司公告列表、新闻资讯与自选股配置"
+        ],
+        outputs: [
+          "多维度可视化金融终端界面（中英文专业术语支持）",
+          "结构化个股研究上下文（自动传递给 AI 投研或量化池）",
+          "用户自选股票池与关注标的清单"
+        ],
+        rules: [
+          "明确标注行情时效状态（实时 / 延迟 / 收盘），杜绝误导",
+          "A 股默认红涨绿跌，支持国际化绿涨红跌主题切换",
+          "停牌、ST、科创板/创业板涨跌幅限制在界面显性标识"
+        ],
+        scenario: "研究员在市场看板发现半导体板块资金净流入居前，点击龙头个股查看近 5 年 PE 估值分位与最新季报增速后，一键发起 AI 多智能体深度分析。"
+      },
+      {
+        id: 3,
+        tier: "P1",
+        tierName: "第二梯队 · P1 核心引擎与差异化壁垒",
+        tierDesc: "QuantAI 的核心价值所在：AI 深度定性 + 量化严谨定量 + 二者真实融合",
+        name: "AI 多智能体投研引擎",
+        shortName: "AI 多智能体投研",
+        tagline: "模拟专业投研团队多角色协作与多空辩论，产出有据可查的定性结论",
+        reason: "弥补传统量化看不懂公告、政策、舆情与商业模式的短板，用结构化多智能体推理替代单轮大模型闲聊。",
+        tags: ["多角色协作", "多空辩论", "真实工具调用", "可追溯证据链"],
+        flow: {
+          steps: [
+            { title: "前置检查与预算校验", sub: "标的数据完整度 + LLM Token 预算", color: "blue" },
+            { title: "并行专家分析", sub: "基本面 / 技术面 / 舆情 / 公告 Agent", color: "indigo" },
+            { title: "多空辩论与风控审查", sub: "看多 vs 看空质询 + 风险官排雷", color: "violet" },
+            { title: "证据链结构化绑定", sub: "每条论点锚定财报/公告/行情原文", color: "emerald" },
+            { title: "标准化投研结论", sub: "评级 / 置信度 / 核心逻辑 / 风险提示", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "多角色投研团队编排", desc: "拆分基本面分析师、技术分析师、舆情分析师、多空辩论员与风控官角色，各自调用真实金融数据工具获取事实后再独立发言。" },
+          { title: "证据链防幻觉机制", desc: "强制要求所有结论引用具体数据字段、财报期数或公告片段（Evidence ID），用户可点击溯源，杜绝大模型“拍脑袋”编造数据。" },
+          { title: "前置预检与成本保护", desc: "任务启动前自动检查标的近期行情与财务数据是否齐全、剩余 LLM 预算是否充足，支持流式进度回传与中断恢复。" }
+        ],
+        inputs: [
+          "目标股票/股票池、分析日期、研究深度配置",
+          "实时/历史行情、财报数据、近期公告与新闻舆情（通过工具动态拉取）",
+          "模型路由配置与 Token 预算配额"
+        ],
+        outputs: [
+          "结构化 AI 评级（强烈看多 / 看多 / 中性 / 看空）与置信度分数",
+          "多空核心论点、潜在风险雷区清单",
+          "带原始数据锚点的可验证证据链与完整研报正文"
+        ],
+        rules: [
+          "严禁无工具依据的自由发挥：缺少关键财报/行情数据时须显式降级或提示",
+          "所有分析任务必须记录 Prompt 版本、模型名称、耗时与 Token 消耗",
+          "支持单票深度剖析与批量候选池并发排雷两种模式"
+        ],
+        scenario: "针对某消费龙头发布季报后的大跌，平台并行调度财报、舆情、技术三个 Agent 展开多空辩论，指出毛利率承压但现金流健康，并给出带财报原文链接的中性观望评级。"
+      },
+      {
+        id: 4,
+        tier: "P1",
+        tierName: "第二梯队 · P1 核心引擎与差异化壁垒",
+        tierDesc: "QuantAI 的核心价值所在：AI 深度定性 + 量化严谨定量 + 二者真实融合",
+        name: "量化研究与因子/模型引擎",
+        shortName: "量化研究与因子模型",
+        tagline: "面向全市场的统计规律挖掘、因子检验与机器学习预测引擎",
+        reason: "弥补纯 AI 投研主观性强、无法大规模扫描全市场、难以统计验证的短板，提供可量化的 Alpha 信号源。",
+        tags: ["因子挖掘与检验", "IC/IR 分层评估", "ML 模型训练", "全市场打分预测"],
+        flow: {
+          steps: [
+            { title: "因子定义与计算", sub: "内置因子库 / 自定义表达式 / 去极值标准化", color: "blue" },
+            { title: "单因子有效性检验", sub: "IC / RankIC / IR / 分层收益 / 换手衰减", color: "indigo" },
+            { title: "PIT 训练数据集构建", sub: "特征对齐 / 标签定义 / 滚动窗口切分", color: "violet" },
+            { title: "模型训练与实验管理", sub: "LightGBM / XGBoost / 神经网络 / 超参记录", color: "emerald" },
+            { title: "全市场预测信号生成", sub: "每日横截面 Alpha Score 排序输出", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "因子工程与有效性检验", desc: "支持技术面、基本面、资金流因子库与表达式自定义；自动完成去极值、行业市值中性化，并输出 IC/IR、多空分层净值与换手率报告。" },
+          { title: "机器学习训练与实验追踪", desc: "基于 PIT 数据集支持滚动时间窗口（Walk-Forward）切分，集成树模型与深度学习模型，完整记录每次训练的参数、特征重要性与样本外表现。" },
+          { title: "批量预测与信号资产化", desc: "训练完成的模型可一键注册并定时生成全市场每日预测打分（Alpha Score），直接作为下游联合选股和回测引擎的输入信号。" }
+        ],
+        inputs: [
+          "PIT 历史数据集版本（行情、财务、行业分类）",
+          "因子公式定义、特征预处理规则（中性化/标准化）",
+          "模型类型、超参数配置、训练/验证/测试时间区间"
+        ],
+        outputs: [
+          "单因子检验报告（IC 序列、IR、分层收益曲线、换手率）",
+          "带版本号的已训练模型资产与特征重要性分析",
+          "全市场股票横截面预测打分表（Alpha Score）"
+        ],
+        rules: [
+          "严格按时间顺序切分训练集/验证集/测试集，禁止随机打乱造成未来信息泄露",
+          "默认对基本面/量价因子提供行业与市值中性化选项，避免隐性风格暴露",
+          "模型训练任务全异步隔离执行，支持日志实时查看与失败重试"
+        ],
+        scenario: "量化研究员选取 35 个量价+成长因子，使用 2018–2023 年 PIT 数据训练 LightGBM 模型，在 2024–2025 年样本外验证 RankIC 达 0.068 后，发布为每日自动打分模型。"
+      },
+      {
+        id: 5,
+        tier: "P1",
+        tierName: "第二梯队 · P1 核心引擎与差异化壁垒",
+        tierDesc: "QuantAI 的核心价值所在：AI 深度定性 + 量化严谨定量 + 二者真实融合",
+        name: "AI + 量化融合决策引擎",
+        shortName: "AI + 量化融合决策 ★",
+        tagline: "QuantAI 的核心护城河：量化广度初筛 × AI 深度排雷 × 信号交叉验证",
+        reason: "将 AI 与量化从“并排放在同一个菜单里”升级为“真实业务流融合”，同时解决量化踩雷与 AI 覆盖窄两大行业痛点。",
+        tags: ["联合选股漏斗", "AI 一票否决排雷", "信号交叉验证", "融合证据链"],
+        flow: {
+          steps: [
+            { title: "量化初筛候选池", sub: "全市场 5000+ → 量化得分 Top 50", color: "blue" },
+            { title: "AI 批量排雷与研判", sub: "对 Top 50 并发执行财报/公告/舆情核查", color: "indigo" },
+            { title: "信号交叉验证规则", sub: "共振看多 / 分歧标红 / 风险一票否决", color: "violet" },
+            { title: "融合综合打分排序", sub: "量化客观分 × AI 定性置信度加权", color: "emerald" },
+            { title: "输出高胜率精选池", sub: "直通融合策略回测与组合调仓", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "漏斗式联合选股（Joint Screen）", desc: "先用量化因子/模型从全市场高效筛出高赔率候选池（如 Top 50），再调用 AI 多智能体深度研判，兼顾覆盖广度与算力成本。" },
+          { title: "信号交叉验证与一票否决", desc: "将量化打分与 AI 评级按策略规则融合：共振看多优先入选；发现财务异动、立案调查、重大减持等硬伤时触发 AI 一票否决；分歧过大时标红转人工复核。" },
+          { title: "可解释的融合决策档案", desc: "为每只入选或被剔除的标的保留完整决策记录（量化排名 + 因子贡献 + AI 排雷依据），支持事后复盘排雷准确率。" }
+        ],
+        inputs: [
+          "量化模型输出的全市场预测打分与因子暴露",
+          "AI 多智能体输出的个股评级、置信度、风险标签与证据链",
+          "用户自定义的融合权重与一票否决规则（如剔除高危舆情）"
+        ],
+        outputs: [
+          "高置信度融合精选股票池与目标权重建议",
+          "AI 排雷剔除清单及具体风险依据",
+          "量化与 AI 信号分歧预警列表"
+        ],
+        rules: [
+          "融合规则完全可配置（支持“量化主导+AI排雷”、“等权融合”、“仅共振买入”等模式）",
+          "所有剔除与降权操作必须留痕，便于回测对比“纯量化”vs“AI+量化融合”的真实超额收益",
+          "支持在历史快照上运行融合策略对比，验证 AI 排雷对最大回撤的改善效果"
+        ],
+        scenario: "每周五盘后，量化模型选出下周 Top 30 股票；AI 引擎自动排查发现其中 3 只存在控股股东大额质押违约与业绩预告下修，自动剔除并替换为顺延高分标的，最终生成下周模拟盘调仓单。"
+      },
+      {
+        id: 6,
+        tier: "P2",
+        tierName: "第三梯队 · P2 策略验证与执行风控闭环",
+        tierDesc: "让投研想法经过贴近真实市场的历史回测与样本外模拟盘检验，守住风控底线",
+        name: "策略研发与精准回测引擎",
+        shortName: "策略研发与精准回测",
+        tagline: "原生适配 A 股交易制度的高保真历史回测与多策略对比平台",
+        reason: "任何未经过贴近真实市场约束回测的策略，都不具备进入组合的资格。回测引擎的严谨度直接决定策略的可信度。",
+        tags: ["A股 T+1/涨跌停", "滑点与交易费用", "多模式策略回测", "多策略同屏对比"],
+        flow: {
+          steps: [
+            { title: "策略配置与信号接入", sub: "规则策略 / 量化预测 / AI+量化融合", color: "blue" },
+            { title: "A股市场规则撮合", sub: "T+1 / 涨跌停 / 停牌 / 100股整数倍", color: "indigo" },
+            { title: "交易成本与滑点模拟", sub: "印花税 / 佣金 / 冲击滑点 / 流动性限制", color: "violet" },
+            { title: "绩效指标与归因计算", sub: "年化 / 夏普 / 最大回撤 / Alpha / 胜率", color: "emerald" },
+            { title: "多策略对比与晋级", sub: "同屏净值叠加 / 晋级至模拟交易", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "A 股真实市场规则引擎", desc: "严格模拟 T+1 卖出限制、主板 10%/双创 20%/北交所 30% 涨跌停板无法成交、停牌锁定、最小 100 股买入手数、印花税与双边佣金及滑点。" },
+          { title: "统一多范式策略回测", desc: "一套引擎同时支持经典技术规则策略、量化预测打分 Top-K 轮动策略、估值策略以及 AI+量化融合策略，确保绩效评估口径一致。" },
+          { title: "专业绩效剖析与多方案对比", desc: "输出净值曲线、超额收益曲线、回撤分布、月度收益热力图与逐笔成交明细；支持将多个回测版本（如“纯量化”vs“融合策略”）同屏对比。" }
+        ],
+        inputs: [
+          "回测时间区间、初始资金、基准指数（如沪深300/中证500）",
+          "策略逻辑或上游预测/融合信号序列",
+          "A 股交易规则参数（费率、滑点、持仓上限、调仓周期）"
+        ],
+        outputs: [
+          "净值曲线、基准对比曲线与最大回撤区间分析",
+          "核心绩效指标表（年化、夏普、卡玛、信息比率、胜率、换手率）",
+          "逐笔模拟成交记录与每日持仓快照"
+        ],
+        rules: [
+          "涨停一字板禁止买入成交，跌停一字板禁止卖出成交，停牌期间仓位冻结",
+          "严禁使用当日收盘价在当日开盘前做决策，确保信号生成与撮合时序严格分离",
+          "所有回测结果自动关联所用的 PIT 数据集版本与策略参数，支持一键复现"
+        ],
+        scenario: "研究员将“纯 LightGBM Top 20”与“LightGBM + AI 排雷 Top 20”在 2022–2025 年做同屏回测对比，直观验证融合策略将最大回撤从 22.4% 降至 14.1%，夏普比率提升 0.45。"
+      },
+      {
+        id: 7,
+        tier: "P2",
+        tierName: "第三梯队 · P2 策略验证与执行风控闭环",
+        tierDesc: "让投研想法经过贴近真实市场的历史回测与样本外模拟盘检验，守住风控底线",
+        name: "投资组合管理与模拟交易（Paper Trading）",
+        shortName: "投资组合与模拟交易",
+        tagline: "连接历史回测与真实市场的样本外验证桥梁，全真模拟调仓与账务核算",
+        reason: "初期聚焦投研与模拟交易（不强求直接实盘）。通过 Paper Trading 跑通真实走出的未来行情，检验策略是否存在过拟合与衰减。",
+        tags: ["组合权重优化", "信号自动转订单", "全真模拟撮合", "每日净值与归因"],
+        flow: {
+          steps: [
+            { title: "目标组合权重生成", sub: "等权 / 得分加权 / 风险平价 / 行业约束", color: "blue" },
+            { title: "事前风控校验", sub: "单票上限 / 行业集中度 / 黑名单拦截", color: "indigo" },
+            { title: "调仓订单生成与撮合", sub: "对比现有持仓生成买卖单 / 开盘或收盘撮合", color: "violet" },
+            { title: "账务与每日净值核算", sub: "现金 / 可用份额 / 浮动盈亏 / 累计净值", color: "emerald" },
+            { title: "样本外绩效归因", sub: "行业配置 vs 个股选择 / 对比回测衰减", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "多组合构建与再平衡", desc: "支持创建多个独立模拟投资组合（如“AI 精选成长组合”、“中证500 量化增强组合”），根据最新信号自动计算目标权重与调仓买卖清单。" },
+          { title: "模拟盘撮合与账务中心", desc: "按真实市场行情（开盘价/收盘价/VWAP）执行模拟成交，精确维护资金账户、T+1 可用股数、分红送转除权处理、浮动/已实现盈亏。" },
+          { title: "样本外跟踪与收益归因", desc: "每日盘后自动更新组合净值与超额收益，拆解行业配置收益与个股选择收益，并与历史回测表现进行偏离度监控。" }
+        ],
+        inputs: [
+          "上游策略/融合决策生成的目标股票池与权重",
+          "当前组合持仓、现金余额与 T+1 冻结状态",
+          "当日真实行情价格与分红配股除权事件"
+        ],
+        outputs: [
+          "模拟调仓订单流水与成交回报记录",
+          "每日组合资产负债表、净值曲线与超额收益报告",
+          "Brinson 风格/行业收益归因分析"
+        ],
+        rules: [
+          "模拟盘严格遵循真实交易日历与 T+1 规则，严禁事后修改历史成交价",
+          "所有调仓前必须通过风控引擎校验，违规订单自动拦截或按上限裁剪",
+          "完整保留每次调仓对应的策略版本与 AI 证据快照，便于长期复盘"
+        ],
+        scenario: "用户将通过回测的融合策略一键部署为“100万模拟盘组合”，每周一开盘系统按真实开盘价自动撮合调仓，持续跟踪 3 个月样本外真实超额收益。"
+      },
+      {
+        id: 8,
+        tier: "P2",
+        tierName: "第三梯队 · P2 策略验证与执行风控闭环",
+        tierDesc: "让投研想法经过贴近真实市场的历史回测与样本外模拟盘检验，守住风控底线",
+        name: "风险管理与实时监控预警",
+        shortName: "风险管理与监控预警",
+        tagline: "事前守底线、事中盯异动、事后控回撤的主动值守系统",
+        reason: "投资的第一原则是控制下行风险。监控预警让平台从“被动点开查询的工具”升级为“7×24 主动值守的投研助手”。",
+        tags: ["仓位与集中度约束", "组合回撤熔断", "价格/舆情异动", "定时调度推送"],
+        flow: {
+          steps: [
+            { title: "风控与预警规则配置", sub: "仓位上限 / 回撤阈值 / 价格与指标条件", color: "blue" },
+            { title: "实时与定时巡检", sub: "盘中行情监控 / 公告舆情流 / 盘后扫描", color: "indigo" },
+            { title: "异常与风险触发判定", sub: "突破阈值 / 负面舆情 / 信号反转 / 触及熔断", color: "violet" },
+            { title: "多渠道告警触达", sub: "站内信 / 邮件 / 企业微信 / Webhook", color: "emerald" },
+            { title: "联动处置与反馈", sub: "触发 AI 紧急复核 / 组合降仓建议 / 记录审计", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "组合事前/事中风控规则", desc: "支持配置单票最大仓位、单一行业集中度上限、组合最大回撤警戒线/熔断线、黑名单（ST/立案/高质押）自动拦截。" },
+          { title: "多维度监控预警引擎", desc: "涵盖价格涨跌幅异动、技术指标金叉死叉、重要公告发布、量化模型打分骤降、AI 舆情情绪恶化等多类预警条件。" },
+          { title: "定时任务调度与推送", desc: "内置盘前简报、盘中实时预警、盘后复盘任务调度器，支持站内消息中心与外部 Webhook（飞书/企微/钉钉/邮件）自动推送。" }
+        ],
+        inputs: [
+          "用户自定义风控阈值与监控预警规则",
+          "模拟组合实时持仓与净值回撤状态",
+          "盘中行情快照、公告流、量化信号与 AI 舆情评分"
+        ],
+        outputs: [
+          "事前风控拦截/裁剪结果",
+          "分级预警事件（提示 / 警告 / 严重熔断）与多渠道推送通知",
+          "每日风控体检报告与风险事件处置日志"
+        ],
+        rules: [
+          "同一预警规则支持冷却时间（Cooldown）设置，防止盘中高频震荡导致消息轰炸",
+          "高危预警（如持仓股突发立案公告）可自动触发 AI 紧急排雷分析并附带摘要推送",
+          "所有定时监控任务具备失败重试与执行状态可观测性"
+        ],
+        scenario: "持仓某标的盘中突发重大负面公告且跌幅超 6%，监控引擎 1 分钟内捕获并触发 AI 摘要解读，推送至研究员企微，同时提示组合已逼近 8% 回撤预警线。"
+      },
+      {
+        id: 9,
+        tier: "P3",
+        tierName: "第四梯队 · P3 效率沉淀与平台工程治理",
+        tierDesc: "将分散能力凝聚为每日投研工作流，并以工程治理保障长耗时/高成本任务稳定运行",
+        name: "综合工作台与研究报告沉淀",
+        shortName: "工作台与研报沉淀",
+        tagline: "一屏掌控每日投研全局，把零散分析沉淀为可复用的团队研究资产",
+        reason: "将行情、组合、AI 任务、量化任务与预警收敛为高效工作台，并通过自动化研报沉淀长期研究价值。",
+        tags: ["个性化投研首页", "每日自动复盘", "一键结构化研报", "研究知识库"],
+        flow: {
+          steps: [
+            { title: "多模块状态聚合", sub: "市场概览 / 自选异动 / 组合净值 / 任务进度", color: "blue" },
+            { title: "每日盘后自动复盘", sub: "大盘资金总结 / 持仓归因 / 预警汇总", color: "indigo" },
+            { title: "结构化研报组装", sub: "整合图表 / 因子数据 / AI 证据链 / 回测指标", color: "violet" },
+            { title: "多格式导出与分享", sub: "Markdown / HTML / PDF 专业排版", color: "emerald" },
+            { title: "研究资产库沉淀", sub: "按标的/行业/日期归档，支持历史检索复用", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "一站式综合投研工作台", desc: "一屏聚合大盘指数与涨跌分布、自选股异动、模拟组合最新净值、运行中的 AI/量化异步任务进度与未读风险预警，全部由真实后端模块驱动。" },
+          { title: "每日市场复盘自动化", desc: "盘后定时生成当日市场复盘简报（指数表现、领涨领跌板块、资金流向、持仓股异动原因与明日关注事件）。" },
+          { title: "一键研究报告生成与归档", desc: "支持将个股 AI 深度分析、单因子检验报告、多策略回测对比报告一键导出为专业排版文档，并沉淀至个人/团队知识库。" }
+        ],
+        inputs: [
+          "市场概览数据、自选股列表、模拟组合净值",
+          "AI 投研结果与证据链、量化回测与因子评估结果",
+          "监控预警记录与用户研究笔记"
+        ],
+        outputs: [
+          "个性化综合投研工作台视图",
+          "每日市场复盘简报",
+          "可导出/可检索的结构化研究报告（HTML / PDF / Markdown）"
+        ],
+        rules: [
+          "工作台所有卡片数据均来源于真实业务接口，严禁静态 Mock 占位",
+          "导出研报自动附带生成时间、数据截止日、模型/策略版本号与免责声明",
+          "支持按股票代码、行业、日期和作者快速回溯历史研究结论"
+        ],
+        scenario: "每天早上 8:45，研究员打开工作台即可一屏看完昨日复盘、模拟盘净值变化、夜间完成的量化训练任务结果和最新预警，并一键导出周度策略汇报 PDF。"
+      },
+      {
+        id: 10,
+        tier: "P3",
+        tierName: "第四梯队 · P3 效率沉淀与平台工程治理",
+        tierDesc: "将分散能力凝聚为每日投研工作流，并以工程治理保障长耗时/高成本任务稳定运行",
+        name: "平台治理、异步调度与模型预算中心",
+        shortName: "平台治理与预算中心",
+        tagline: "支撑长耗时量化计算与高成本大模型调用的工程底座与私有化保障",
+        reason: "模型训练、全市场回测和多智能体分析都是长耗时、高算力/高 Token 消耗任务。没有调度与预算治理，平台极易卡死或成本失控。",
+        tags: ["异步任务与实时进度", "多 LLM 路由与预算", "私有化部署", "权限与审计日志"],
+        flow: {
+          steps: [
+            { title: "任务提交与鉴权", sub: "多租户权限校验 + 资源/Token 预算预审", color: "blue" },
+            { title: "异步队列与调度执行", sub: "Worker 隔离执行 / 并发控制 / 定时触发", color: "indigo" },
+            { title: "实时进度与日志流", sub: "SSE/WebSocket 推送进度条与中间产物", color: "violet" },
+            { title: "模型路由与成本核算", sub: "私有模型/商业API切换 / 缓存复用 / 熔断", color: "emerald" },
+            { title: "审计追踪与运维监控", sub: "全链路异常日志 / 系统健康度 / 私有化托管", color: "amber" }
+          ]
+        },
+        businesses: [
+          { title: "异步任务引擎与实时进度", desc: "统一托管数据同步、因子计算、ML 训练、历史回测、AI 多智能体分析等长任务，提供实时进度条、运行日志、取消与断点重试。" },
+          { title: "LLM 路由与模型预算治理", desc: "支持本地私有大模型（如 Ollama/vLLM）与主流商业 API 灵活切换；按用户/团队设置每日/每月 Token 预算上限，超限自动降级或熔断。" },
+          { title: "私有化安全与权限审计", desc: "支持 Docker/本地私有化一键部署；提供用户与团队工作空间隔离、数据源与 API 密钥加密托管、关键操作审计日志。" }
+        ],
+        inputs: [
+          "各业务模块提交的异步计算与定时调度请求",
+          "多模型供应商配置、预算限额策略与缓存规则",
+          "用户身份认证信息与角色权限配置"
+        ],
+        outputs: [
+          "稳定的异步任务执行状态、实时进度事件与运行日志",
+          "模型调用统计报表（Token 消耗、费用估算、命中缓存率）",
+          "系统健康度监控与安全操作审计记录"
+        ],
+        rules: [
+          "严禁在同步 HTTP 请求中阻塞执行长耗时回测、训练或 AI 多智能体推理",
+          "严格执行预算前置检查：余额不足时任务立即提示并拦截，防止中途浪费 Token",
+          "所有 API Key 与数据源凭证均加密存储，绝不在前端或日志中明文泄露"
+        ],
+        scenario: "管理员为团队配置“日常批量排雷走本地私有模型、重点个股深度辩论走旗舰 API”，并设置每月 Token 预算上限与 80% 告警，确保投研高效且成本完全可控。"
+      }
+    ];
+
+    const COLOR_MAP = {
+      blue: "var(--accent-blue)",
+      indigo: "var(--accent-indigo)",
+      violet: "var(--accent-violet)",
+      emerald: "var(--accent-emerald)",
+      amber: "var(--accent-amber)"
+    };
+
+    let currentModuleIdx = 0;
+
+    // Build SVG Flow for a Module
+    function buildModuleFlowSVG(steps) {
+      const boxW = 196;
+      const boxH = 88;
+      const gap = 34;
+      const startX = 24;
+      const y = 34;
+      const totalW = startX * 2 + steps.length * boxW + (steps.length - 1) * gap;
+      const totalH = 156;
+
+      let nodesHtml = "";
+      steps.forEach((st, i) => {
+        const x = startX + i * (boxW + gap);
+        const stroke = COLOR_MAP[st.color] || "var(--accent-blue)";
+        nodesHtml += `
+          <rect x="${x}" y="${y}" width="${boxW}" height="${boxH}" rx="12" fill="var(--svg-node-bg)" stroke="${stroke}" stroke-width="1.8" />
+          <text x="${x + 14}" y="${y + 22}" fill="${stroke}" font-size="11" font-weight="800">STEP ${i + 1}</text>
+          <text x="${x + 14}" y="${y + 46}" fill="var(--svg-text)" font-size="13.5" font-weight="700">${st.title}</text>
+          <foreignObject x="${x + 14}" y="${y + 52}" width="${boxW - 24}" height="32">
+            <div xmlns="http://www.w3.org/1999/xhtml" style="font-size:11px;line-height:1.35;color:var(--svg-subtext);overflow:hidden;">${st.sub}</div>
+          </foreignObject>
+        `;
+        if (i < steps.length - 1) {
+          const x1 = x + boxW;
+          const x2 = x1 + gap - 6;
+          const cy = y + boxH / 2;
+          nodesHtml += `
+            <line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="var(--svg-line)" stroke-width="2" marker-end="url(#mod-arr)" />
+          `;
+        }
+      });
+
+      return `
+        <svg viewBox="0 0 ${totalW} ${totalH}" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif">
+          <defs>
+            <marker id="mod-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--svg-line)" />
+            </marker>
+          </defs>
+          ${nodesHtml}
+        </svg>
+      `;
+    }
+
+    // Render Overview Priority Tiers
+    function renderOverviewTiers() {
+      const container = document.getElementById("overview-tiers");
+      const tiers = ["P0", "P1", "P2", "P3"];
+      let html = "";
+
+      tiers.forEach(tier => {
+        const items = CAPABILITIES.filter(c => c.tier === tier);
+        const first = items[0];
+        const badgeCls = `badge-${tier.toLowerCase()}`;
+
+        html += `
+          <div class="tier-section">
+            <div class="tier-header">
+              <span class="badge ${badgeCls}">${tier}</span>
+              <span class="tier-title">${first.tierName}</span>
+              <span class="tier-desc">— ${first.tierDesc}</span>
+            </div>
+            <div class="cap-grid">
+              ${items.map(c => `
+                <div class="cap-card" onclick="openModule(${c.id - 1})">
+                  <div class="cap-card-top">
+                    <span class="cap-num">${c.id}</span>
+                    <span class="cap-name">${c.name}</span>
+                    <span class="badge ${badgeCls}">${c.tier}</span>
+                  </div>
+                  <div class="cap-summary">${c.tagline}</div>
+                  <div class="cap-tags">
+                    ${c.tags.map(t => `<span class="tag">${t}</span>`).join("")}
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      });
+
+      container.innerHTML = html;
+    }
+
+    // Render Sidebar List
+    function renderSidebar() {
+      const list = document.getElementById("module-sidebar-list");
+      list.innerHTML = CAPABILITIES.map((c, idx) => `
+        <button class="sidebar-item ${idx === currentModuleIdx ? "active" : ""}" onclick="selectModule(${idx})">
+          <span class="idx">${c.id}</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${c.shortName}</span>
+          <span class="badge badge-${c.tier.toLowerCase()}">${c.tier}</span>
+        </button>
+      `).join("");
+    }
+
+    // Render Module Detail
+    function renderModuleDetail() {
+      const c = CAPABILITIES[currentModuleIdx];
+      const badgeCls = `badge-${c.tier.toLowerCase()}`;
+      const container = document.getElementById("module-detail-container");
+
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+                <span class="badge ${badgeCls}">${c.tier} · 优先级 #${c.id}</span>
+                <span style="font-size:12px;color:var(--text-muted);">${c.tierName}</span>
+              </div>
+              <div class="card-title" style="font-size:22px;">${c.id}. ${c.name}</div>
+              <div class="card-subtitle" style="font-size:14px;">${c.tagline}</div>
+            </div>
+          </div>
+
+          <div class="sub-panel" style="margin-bottom:18px;border-left:3px solid var(--accent-indigo);">
+            <strong style="color:var(--text-primary);font-size:13px;">📌 排序理由：</strong>
+            <span style="color:var(--text-secondary);font-size:13px;">${c.reason}</span>
+          </div>
+
+          <div style="margin-bottom:10px;font-size:14px;font-weight:700;">核心业务流程图</div>
+          <div class="diagram-box">
+            ${buildModuleFlowSVG(c.flow.steps)}
+          </div>
+
+          <div class="info-grid-3">
+            ${c.businesses.map(b => `
+              <div class="sub-panel">
+                <h4>🔹 ${b.title}</h4>
+                <p style="font-size:13px;color:var(--text-secondary);line-height:1.6;">${b.desc}</p>
+              </div>
+            `).join("")}
+          </div>
+
+          <div class="info-grid-2">
+            <div class="sub-panel">
+              <h4>📥 上游输入数据</h4>
+              <ul>${c.inputs.map(i => `<li>${i}</li>`).join("")}</ul>
+            </div>
+            <div class="sub-panel">
+              <h4>📤 下游核心产物</h4>
+              <ul>${c.outputs.map(o => `<li>${o}</li>`).join("")}</ul>
+            </div>
+          </div>
+
+          <div class="info-grid-2">
+            <div class="sub-panel">
+              <h4>⚖️ 关键业务规则与专业护城河</h4>
+              <ul>${c.rules.map(r => `<li>${r}</li>`).join("")}</ul>
+            </div>
+            <div class="sub-panel">
+              <h4>💡 典型汇报举例场景</h4>
+              <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.7;">${c.scenario}</p>
+            </div>
+          </div>
+
+          <div class="detail-pager">
+            <button class="btn-ghost" onclick="stepModule(-1)" ${currentModuleIdx === 0 ? "disabled style='opacity:.4;cursor:not-allowed;'" : ""}>
+              ← 上一个能力
+            </button>
+            <span class="shortcut-hint">第 ${currentModuleIdx + 1} / ${CAPABILITIES.length} 项核心能力 · 支持键盘 ← / → 快速切换</span>
+            <button class="btn-ghost" onclick="stepModule(1)" ${currentModuleIdx === CAPABILITIES.length - 1 ? "disabled style='opacity:.4;cursor:not-allowed;'" : ""}>
+              下一个能力 →
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    function switchView(viewName) {
+      document.querySelectorAll(".nav-tab").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.view === viewName);
+      });
+      document.querySelectorAll(".view-section").forEach(sec => {
+        sec.classList.toggle("active", sec.id === `view-${viewName}`);
+      });
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+
+    function openModule(idx) {
+      currentModuleIdx = idx;
+      renderSidebar();
+      renderModuleDetail();
+      switchView("modules");
+    }
+
+    function selectModule(idx) {
+      currentModuleIdx = idx;
+      renderSidebar();
+      renderModuleDetail();
+    }
+
+    function stepModule(delta) {
+      const next = currentModuleIdx + delta;
+      if (next >= 0 && next < CAPABILITIES.length) {
+        selectModule(next);
+      }
+    }
+
+    // Bind Nav Tabs
+    document.querySelectorAll(".nav-tab").forEach(btn => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    // Theme Toggle
+    const themeBtn = document.getElementById("btn-theme");
+    themeBtn.addEventListener("click", () => {
+      const root = document.documentElement;
+      const isDark = root.getAttribute("data-theme") === "dark";
+      root.setAttribute("data-theme", isDark ? "light" : "dark");
+      themeBtn.textContent = isDark ? "🌙 切换深色" : "🌓 切换浅色";
+    });
+
+    // Keyboard Shortcuts for Presentation
+    document.addEventListener("keydown", (e) => {
+      const modulesActive = document.getElementById("view-modules").classList.contains("active");
+      if (!modulesActive) return;
+      if (e.key === "ArrowRight") stepModule(1);
+      if (e.key === "ArrowLeft") stepModule(-1);
+    });
+
+    // Init
+    renderOverviewTiers();
+    renderSidebar();
+    renderModuleDetail();
+  </script>
+</body>
+</html>
