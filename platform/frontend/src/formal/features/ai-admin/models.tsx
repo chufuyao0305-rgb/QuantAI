@@ -45,7 +45,7 @@ export function AiAdminModelsPage() {
   const [choice, setChoice] = useState('')
   const selected = choices.find((c) => c.provider + '/' + c.id === choice) ?? choices[0]
   const [name, setName] = useState('')
-  const [tokens, setTokens] = useState('512')
+  const [tokens, setTokens] = useState('4096')
   const [busy, setBusy] = useState(false)
   const [toggling, setToggling] = useState('')
   const [actionError, setActionError] = useState('')

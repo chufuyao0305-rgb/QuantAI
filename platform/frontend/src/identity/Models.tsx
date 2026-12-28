@@ -28,7 +28,7 @@ export const modelEn:Record<keyof typeof modelZh,string> = {modelsTitle:'Researc
 type Model = {id:string;name:string;provider:string;model:string;max_output_tokens:number;input_hash:string;legacy?:boolean}
 export default function Models({api,onExpired,canManage}:{api:Api;onExpired:()=>void;canManage:boolean}) {
  const {t}=useTranslation()
- const [items,setItems]=useState<Model[]>(); const [name,setName]=useState(''); const [tokens,setTokens]=useState(512)
+ const [items,setItems]=useState<Model[]>(); const [name,setName]=useState(''); const [tokens,setTokens]=useState(4096)
  const [busy,setBusy]=useState(false); const [error,setError]=useState(false); const [saved,setSaved]=useState(false); const [revision,refresh]=useState(0)
  useEffect(()=>{let active=true;setError(false);api<{items:Model[]}>('model-configs').then(r=>{if(active)setItems(r.items)}).catch(e=>{if(active){setError(true);if(e==='expired')onExpired()}});return()=>{active=false}},[api,onExpired,revision])
  return <section><h3>{t('modelsTitle')}</h3><p>{t('modelsHint')}</p>
