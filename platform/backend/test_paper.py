@@ -439,6 +439,30 @@ def test_pit_real_ashare_paper_account_limit_up_stamp_duty_and_portfolio_rebalan
     assert read(client, acct)['can_advance'] is False
 
 
+def test_pit_paper_account_advances_past_48_sessions_to_end_of_data(client):
+    from datetime import date, timedelta
+    import pit_data
+
+    space, _ = sign_in(client)
+    rule = post(client, 'paper-rules', dict(name='Long PIT Rule')).json()['data']
+    days, day = [], date(2024, 3, 4)
+    while len(days) < 50:
+        if day.weekday() < 5: days.append(day)
+        day += timedelta(days=1)
+    bars = [dict(instrument='CN:SH:600036', date=d.isoformat(), open=30.0, high=30.5, low=29.5, close=30.0, volume_shares=100000,
+                 amount_cny=3000000.0, available_at=d.isoformat() + 'T15:00:00+08:00') for d in days]
+    prepared = pit_data.build(bars, [], [dict(instrument_id='CN:SH:600036', listing_date=date(2002, 4, 9))], days[0], days[-1],
+                              {'CN:SH:600036': dict(hfq=[dict(date=days[0].isoformat(), factor=1.0)], qfq=[])}, requests_used=1)
+    with engine.begin() as db:
+        pit_id = pit_data.store(db, space, prepared)
+    acct = post(client, 'paper-accounts', dict(name='Long PIT Paper', rule_id=rule['id'], initial_cash='100000', pit_dataset_id=pit_id)).json()['data']
+    for _ in range(49):
+        current, _ = advance(client, acct)
+    assert current['session'] == 49 and current['as_of'] == days[-1].isoformat() and current['can_advance'] is False
+    response = post(client, 'paper-accounts/' + acct['id'] + '/steps', dict(expected_session=49))
+    assert response.status_code == 422 and response.json()['error']['code'] == 'PAPER_END_OF_DATA'
+
+
 def test_pit_paper_rebases_hfq_to_first_session_nominal_and_preserves_ex_div_continuity(client):
     """High cumulative historical hfq factors (e.g., 10x) must rebase to nominal CNY on session 0
     while keeping in-window ex-dividend/split transitions smooth and lookahead-free."""
