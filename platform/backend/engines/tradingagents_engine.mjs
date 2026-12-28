@@ -110,7 +110,7 @@ async function consume(turn) {
 
 function checkCompleted(result) {
   const { events, outcome } = result;
-  assert.equal(outcome.status, 'completed');
+  assert.equal(outcome.status, 'completed', 'turn ' + outcome.status + ': ' + JSON.stringify(outcome.error ?? outcome.reason ?? null));
   assert.ok(events.length > 0);
   const first = events[0];
   for (const [index, envelope] of events.entries()) {

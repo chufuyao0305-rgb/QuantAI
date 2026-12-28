@@ -139,9 +139,14 @@ def finite(value):
     return value
 
 
+# Full PIT histories (5+ years) exceed the engine's 64K-token context window; 120 sessions stay well within it.
+EVIDENCE_SESSIONS = 120
+
+
 def enrich_single_stock_evidence(db, space, instrument_id, history: dict, as_of: str) -> tuple[dict, list[dict]]:
     """Build enriched single-stock AI evidence packet + structured audit facts."""
-    bars = finite(history.get("items") or [])
+    ordered = sorted(history.get("items") or [], key=lambda b: str(b.get("date") or b.get("trade_date") or ""))
+    bars = finite(ordered[-EVIDENCE_SESSIONS:])
     qsum = finite(quantitative_summary(bars))
     disclosures = finite(pit_disclosures(db, space, instrument_id, as_of))
     evidence = dict(

@@ -113,10 +113,10 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
                              str(body.dataset_version_id) if body.dataset_version_id else None,
                              'raw',None,body.as_of)
     if history and history.get('items'):
-        _,extra_facts=research_evidence.enrich_single_stock_evidence(
+        evidence,extra_facts=research_evidence.enrich_single_stock_evidence(
             db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
         facts.extend(extra_facts)
-        valid_dates=[str(b.get('date') or b.get('trade_date'))[:10] for b in history['items']]
+        valid_dates=[str(b.get('date') or b.get('trade_date'))[:10] for b in evidence['bars']]
         out['citation_audit']=research_evidence.audit_citations(
             engine_result.get('answer',''),valid_dates,row.inputs['as_of'])
     return out

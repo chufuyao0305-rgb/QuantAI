@@ -53,6 +53,19 @@ def test_single_stock_evidence_is_strict_json_when_lake_values_are_missing(monke
     assert evidence["bars"][0]["volume"] is None and evidence["bars"][1]["close"] == 1515.0
 
 
+def test_single_stock_evidence_keeps_only_latest_sessions(monkeypatch):
+    from datetime import date, timedelta
+    monkeypatch.setattr(research_evidence, "pit_disclosures", lambda *a: [])
+    days = [date(2020, 1, 1) + timedelta(days=i) for i in range(1300)]
+    items = [dict(date=d.isoformat(), open=10.0, high=10.0, low=10.0, close=10.0 + i / 100, volume=1000)
+             for i, d in enumerate(reversed(days))]
+    evidence, facts = research_evidence.enrich_single_stock_evidence(
+        None, "w1", "inst-1", dict(provider_symbol="600519.SH", items=items), days[-1].isoformat())
+    kept = [b["date"] for b in evidence["bars"]]
+    assert len(kept) == research_evidence.EVIDENCE_SESSIONS and kept[-1] == days[-1].isoformat() and kept == sorted(kept)
+    assert evidence["quantitative_summary"]["sessions"] == research_evidence.EVIDENCE_SESSIONS
+
+
 def test_audit_citations_flags_grounded_vs_unverified_and_future_dates():
     valid = ["2024-01-02", "2024-01-03", "2024-01-04"]
     good = research_evidence.audit_citations(
