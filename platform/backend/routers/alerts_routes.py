@@ -13,23 +13,44 @@ def import_synthetic_news(req:Request,body:news_alerts.Import,idempotency_key:UU
         return dict(task_id=task),202 if created else 200
     return m4c_response(req,save,True,True)
 
+NEWS_INSTRUMENT=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$'
+NEWS_EVENT_TYPES=Literal['risk_regulatory','earnings','ma_restructure','buyback','dividend','stake_change','contract_order','macro_policy','governance','general']
+
+
 @router.get('/api/v1/news')
-def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=r'^(SYNTH_[0-3]|CN:(SH|SZ|BJ):\d{6})$'),
-              label:Literal['positive','negative','mixed','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50)):
-    return m4c_response(req,lambda db,s,u:(news_alerts.news(db,s,u,as_of,instrument,label,before,limit),200),news=True)
+def list_news(req:Request,as_of:datetime|None=None,instrument:str|None=Query(None,pattern=NEWS_INSTRUMENT),
+              label:Literal['positive','negative','mixed','neutral','unassessed']|None=None,before:UUID|None=None,limit:int=Query(20,ge=1,le=50),
+              source:Literal['cls','wallstreetcn','cninfo','eastmoney','publisher-a','publisher-b']|None=None,
+              event_type:NEWS_EVENT_TYPES|None=None,impact:Literal['high','medium','low']|None=None,
+              q:str|None=Query(None,min_length=1,max_length=40),since:datetime|None=None,public_only:bool=False):
+    import news_entity_linker,news_insights
+    def load(db,s,u):
+        data=news_alerts.news(db,s,u,as_of,instrument,label,before,limit,source=source,event_type=event_type,impact=impact,query=q,since=since,public_only=public_only)
+        ids=[entry['id'] for entry in data['items']]
+        names=news_entity_linker.instrument_names([i for entry in data['items'] for i in entry['content']['instruments']],db=db,workspace_id=s)
+        return dict(data,names=names,reviews=news_insights.reviews_for(db,s,u,ids)),200
+    return m4c_response(req,load,news=True)
 
 @router.get('/api/v1/news/topics')
-def list_news_topics(req: Request, as_of: datetime | None = None):
-    import news_events
-    def load(db, space, user):
-        data = news_alerts.topics(db, space, user, as_of)
-        try:
-            recent = news_alerts.news(db, space, user, as_of, None, None, None, 50)
-            data = dict(data, event_summary=news_events.extract_events_batch(recent.get('items', []))['summary'])
-        except Exception:
-            data = dict(data, event_summary=None)
-        return data, 200
-    return m4c_response(req, load, news=True)
+def list_news_topics(req: Request, as_of: datetime | None = None, days: int | None = Query(None, ge=1, le=365)):
+    return m4c_response(req, lambda db, s, u: (news_alerts.topics(db, s, u, as_of, days), 200), news=True)
+
+@router.get('/api/v1/news/insights')
+def news_insights_series(req: Request, as_of: datetime | None = None, instrument: str | None = Query(None, pattern=NEWS_INSTRUMENT),
+                         days: int = Query(30, ge=1, le=180)):
+    import news_insights
+    return m4c_response(req, lambda db, s, u: (news_insights.insights(db, s, u, as_of, instrument, days), 200), news=True)
+
+@router.get('/api/v1/news/event-study')
+def news_event_study(req: Request, instrument: str = Query(..., pattern=r'^CN:(SH|SZ|BJ):\d{6}$'), as_of: datetime | None = None,
+                     days: int = Query(180, ge=7, le=365)):
+    import news_insights
+    return m4c_response(req, lambda db, s, u: (news_insights.event_study(db, s, u, instrument, as_of, days), 200), news=True)
+
+@router.get('/api/v1/news/collection')
+def news_collection_status(req: Request):
+    import news_insights
+    return m4c_response(req, lambda db, s, u: (news_insights.collection_status(db, s, u), 200), news=True)
 
 @router.post('/api/v1/news/extract-events')
 def extract_news_events(req: Request, body: dict):
@@ -49,6 +70,14 @@ def extract_news_events(req: Request, body: dict):
 @router.get('/api/v1/news/{item_id}')
 def read_news(req:Request,item_id:UUID,as_of:datetime|None=None):
     return m4c_response(req,lambda db,s,u:(news_alerts.item(db,s,u,item_id,as_of),200),news=True)
+
+@router.post('/api/v1/news/{item_id}/ai-review')
+def review_news(req: Request, item_id: UUID):
+    import news_insights
+    def save(db, s, u):
+        review, created = news_insights.ai_review(db, s, u, item_id)
+        return review, 201 if created else 200
+    return m4c_response(req, save, True, True)
 
 @router.get('/api/v1/news/{item_id}/export')
 def export_news(req:Request,item_id:UUID,as_of:datetime|None=None):
@@ -270,6 +299,8 @@ def scan_intraday_signals(req: Request, body: dict | None = None):
             stop_loss_prices=parsed.stop_loss_prices,
             take_profit_prices=parsed.take_profit_prices,
             auto_cost_stop_loss_pct=parsed.auto_cost_stop_loss_pct,
+            trailing_stop_pct=parsed.trailing_stop_pct,
+            trailing_lookback_days=parsed.trailing_lookback_days,
             max_codes=parsed.max_codes,
             push_webhook=parsed.push_webhook,
             force=parsed.force,

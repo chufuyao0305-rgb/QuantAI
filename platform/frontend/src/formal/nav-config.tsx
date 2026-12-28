@@ -115,6 +115,8 @@ export function useMenus(): MenuProps['items'] {
         children: [
           { key: '/alerts/rules', label: t('nav.alertsRules'), anyOf: ['alerts.manage'] },
           { key: '/alerts/history', label: t('nav.alertsHistory'), anyOf: ['alerts.manage'] },
+          { key: '/alerts/intraday', label: t('nav.alertsIntraday'), anyOf: ['strategies.read'] },
+          { key: '/alerts/channels', label: t('nav.alertsChannels'), anyOf: ['alerts.manage'] },
         ],
       },
       { key: '/reports', icon: <FileTextOutlined />, label: t('nav.reports'), anyOf: ['models.read', 'analyses.submit'] },

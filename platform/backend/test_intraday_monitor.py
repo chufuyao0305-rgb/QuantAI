@@ -44,7 +44,8 @@ def test_parse_tencent_qt_payload():
 def test_detect_anomalies_drop_surge_and_stop_loss():
     quotes = [
         {"instrument_id": "CN:SH:600519", "name": "贵州茅台", "price": 1400.0, "prev_close": 1500.0, "change_pct": -6.67, "amount_wan": 50000.0},
-        {"instrument_id": "CN:SZ:300502", "name": "新易盛", "price": 127.2, "prev_close": 120.0, "change_pct": 6.0, "amount_wan": 80000.0},
+        # ChiNext has a 20% limit, so the 5% main-board surge baseline scales to 10%.
+        {"instrument_id": "CN:SZ:300502", "name": "新易盛", "price": 133.2, "prev_close": 120.0, "change_pct": 11.0, "amount_wan": 80000.0},
         {"instrument_id": "CN:SZ:000001", "name": "平安银行", "price": 11.2, "prev_close": 11.1, "change_pct": 0.9, "amount_wan": 10000.0},
     ]
     ind_map = {"CN:SH:600519": "食品饮料", "CN:SZ:300502": "通信"}
@@ -59,7 +60,75 @@ def test_detect_anomalies_drop_surge_and_stop_loss():
     assert ("CN:SH:600519", "stop_loss") in kinds
     assert ("CN:SH:600519", "drop") in kinds
     assert ("CN:SZ:300502", "surge") in kinds
+    assert next(a for a in out if a["instrument_id"] == "CN:SZ:300502")["threshold"] == 10.0
     assert all(a["instrument_id"] != "CN:SZ:000001" for a in out)
+
+
+def _quote(inst, price, prev, *, high=None, limit_up=None, limit_down=None):
+    return dict(instrument_id=inst, name=inst[-6:], price=price, prev_close=prev, high=high or price,
+                change_pct=round((price / prev - 1) * 100, 2), amount_wan=1000.0,
+                limit_up=limit_up, limit_down=limit_down)
+
+
+def test_parse_tencent_limit_prices():
+    parts = ["0"] * 88
+    parts[1], parts[2], parts[3], parts[4] = "平安银行", "000001", "12.08", "12.06"
+    parts[30], parts[32], parts[33], parts[34], parts[37] = "20261228150000", "0.17", "12.10", "11.97", "105000"
+    parts[47], parts[48] = "13.27", "10.85"
+    quote = intraday_monitor.parse_tencent_qt_payload('v_sz000001="' + "~".join(parts) + '";')[0]
+    assert quote["limit_up"] == pytest.approx(13.27) and quote["limit_down"] == pytest.approx(10.85)
+    assert intraday_monitor.board_limit_pct(quote) == 10.0
+
+
+def test_board_scaled_thresholds_and_limit_events():
+    # Prices and limit prices taken from real Tencent quotes on 2026-12-28.
+    quotes = [
+        _quote("CN:SZ:300750", 194.0, 206.40, limit_up=247.68, limit_down=165.12),
+        _quote("CN:SH:688981", 106.0, 115.50, limit_up=138.60, limit_down=92.40),
+        _quote("CN:SZ:002168", 2.08, 2.19, limit_up=2.41, limit_down=1.97),
+        _quote("CN:BJ:920000", 6.30, 8.99, limit_up=11.68, limit_down=6.30),
+        _quote("CN:SH:600010", 2.06, 1.87, limit_up=2.06, limit_down=1.68),
+    ]
+    hits = {h["instrument_id"]: h for h in intraday_monitor.detect_anomalies(quotes, drop_pct=4.0, surge_pct=5.0)}
+    assert "CN:SZ:300750" not in hits  # -6.0% on a 20% board is under the scaled 8%
+    assert hits["CN:SH:688981"]["event_kind"] == "drop" and hits["CN:SH:688981"]["threshold"] == -8.0
+    assert hits["CN:SH:688981"]["limit_pct"] == 20.0
+    assert hits["CN:SZ:002168"]["event_kind"] == "drop" and hits["CN:SZ:002168"]["threshold"] == -4.0
+    assert hits["CN:BJ:920000"]["event_kind"] == "limit_down" and hits["CN:BJ:920000"]["threshold"] == 6.30
+    assert hits["CN:SH:600010"]["event_kind"] == "limit_up"
+    # Without exchange limit prices the board is inferred from the code.
+    assert intraday_monitor.board_limit_pct(dict(instrument_id="CN:SH:688001", prev_close=10.0)) == 20.0
+    assert intraday_monitor.board_limit_pct(dict(instrument_id="CN:BJ:830799", prev_close=10.0)) == 30.0
+
+
+def test_move_tiers_escalate_once_per_level():
+    deep = intraday_monitor.detect_anomalies([_quote("CN:SH:600519", 1420.0, 1531.49, limit_up=1684.64, limit_down=1378.34)])
+    assert [(h["event_kind"], h["threshold"]) for h in deep] == [("drop_deep", -7.0)]
+    hit = deep[0]
+    first = dict(hit, event_kind="drop")
+    surge = dict(hit, event_kind="surge")
+    stop = dict(hit, event_kind="stop_loss")
+    assert intraday_monitor.escalating_only([hit], {("CN:SH:600519", "drop")}) == [hit]
+    assert intraday_monitor.escalating_only([first], {("CN:SH:600519", "drop_deep")}) == []
+    assert intraday_monitor.escalating_only([hit], {("CN:SH:600519", "limit_down")}) == []
+    assert intraday_monitor.escalating_only([surge], {("CN:SH:600519", "limit_down")}) == [surge]
+    assert intraday_monitor.escalating_only([stop], {("CN:SH:600519", "limit_down")}) == [stop]
+    assert intraday_monitor.escalating_only([hit], {("CN:SZ:000001", "limit_down")}) == [hit]
+
+
+def test_trailing_stop_uses_prior_high_and_today_high():
+    q = _quote("CN:SZ:000001", 11.30, 11.50, high=11.60)
+    hits = intraday_monitor.detect_anomalies([q], trailing_stop_pct=8.0, prior_highs={"CN:SZ:000001": 12.51})
+    trail = next(h for h in hits if h["event_kind"] == "trailing_stop")
+    assert trail["peak"] == 12.51 and trail["threshold"] == pytest.approx(11.5092)
+    assert not any(h["event_kind"] == "trailing_stop" for h in intraday_monitor.detect_anomalies([q], trailing_stop_pct=8.0))
+    hits = intraday_monitor.detect_anomalies([_quote("CN:SZ:000001", 11.30, 11.50, high=12.40)],
+                                             trailing_stop_pct=8.0, prior_highs={"CN:SZ:000001": 11.0})
+    assert next(h for h in hits if h["event_kind"] == "trailing_stop")["peak"] == 12.40
+    assert not intraday_monitor.detect_anomalies([_quote("CN:SZ:000001", 11.90, 11.80, high=12.0)],
+                                                 trailing_stop_pct=8.0, prior_highs={"CN:SZ:000001": 12.51})
+    md = alert_webhooks.format_intraday_payload("wecom", [trail])["markdown"]["content"]
+    assert "[移动止损]" in md and "高点 ¥12.51 回撤 8%" in md
 
 
 def test_format_intraday_wecom_payload():
@@ -104,3 +173,10 @@ def test_validate_intraday_monitor_schedule_params():
     assert cleaned["stop_loss_prices"] == {"600519.SH": 1450.0}
     with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
         task_schedules.validate_params("intraday_monitor", {"interval_minutes": 2}, enabled=True)
+    cleaned, _ = task_schedules.validate_params(
+        "intraday_monitor", {"interval_minutes": 15, "trailing_stop_pct": 8, "trailing_lookback_days": 30}, enabled=True
+    )
+    assert cleaned["trailing_stop_pct"] == 8.0 and cleaned["trailing_lookback_days"] == 30
+    for bad in ({"trailing_stop_pct": 0.5}, {"trailing_stop_pct": 8, "trailing_lookback_days": 2}, {"trailing_stop_pct": True}):
+        with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
+            task_schedules.validate_params("intraday_monitor", dict(interval_minutes=15, **bad), enabled=True)

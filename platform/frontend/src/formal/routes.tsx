@@ -6,7 +6,11 @@ import { BacktestComparePage } from './features/backtests/compare'
 import { JointScreensPage } from './features/screening/joint'
 import { PortfolioRebalancePage } from './features/portfolio/rebalance'
 import { PortfoliosPage } from './features/portfolio/list'
-import { NewsAlertsPage } from './features/news/alerts'
+import { NewsPage } from './features/news/news-page'
+import { AlertRulesPage } from './features/alerts/rules-page'
+import { AlertHistoryPage } from './features/alerts/history-page'
+import { AlertChannelsPage } from './features/alerts/channels-page'
+import { IntradayMonitorPage } from './features/alerts/intraday-page'
 import { PaperAccountsPage } from './features/paper/accounts'
 import { TasksPage } from './features/tasks/list'
 import { AiAdminModelsPage } from './features/ai-admin/models'
@@ -94,12 +98,14 @@ export const formalRoutes: FormalRoute[] = [
   { path: '/paper/orders', element: <PaperOrdersPage /> },
   { path: '/paper/ledger', element: <PaperLedgerPage /> },
   // 10 资讯与舆情
-  { path: '/news', element: <NewsAlertsPage /> },
+  { path: '/news', element: <NewsPage /> },
   { path: '/news/topics', element: <NewsTopicsPage /> },
   // 11 监控预警
   redirect('/alerts', '/alerts/rules'),
-  { path: '/alerts/rules', element: <NewsAlertsPage /> },
-  { path: '/alerts/history', element: <NewsAlertsPage /> },
+  { path: '/alerts/rules', element: <AlertRulesPage /> },
+  { path: '/alerts/history', element: <AlertHistoryPage /> },
+  { path: '/alerts/intraday', element: <IntradayMonitorPage /> },
+  { path: '/alerts/channels', element: <AlertChannelsPage /> },
   // 12 研究报告
   { path: '/reports', element: <ReportsListPage /> },
   { path: '/reports/:reportId', element: <ReportDetailPage /> },

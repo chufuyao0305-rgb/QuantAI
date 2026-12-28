@@ -5,7 +5,7 @@ import { AlertsController } from './alerts-controller'
 type Props = { ctrl: AlertsController }
 
 export function InboxPanel({ ctrl }: Props) {
-  const { t, busy, loaded, inbox, inboxCursor, unread, setUnread, fmt, date, metric, markInboxRead, openAlert, loadMoreInbox } =
+  const { t, tf, busy, loaded, inbox, inboxCursor, unread, setUnread, showValue, date, metric, markInboxRead, openAlert, loadMoreInbox } =
     ctrl
 
   return (
@@ -15,7 +15,7 @@ export function InboxPanel({ ctrl }: Props) {
           <Checkbox checked={unread} onChange={(e) => setUnread(e.target.checked)}>
             {t('m4cUnreadOnly')}
           </Checkbox>
-          <span className="qa-dim formal-note">{t('m4cNoExternal')}</span>
+          <span className="qa-dim formal-note">{tf('alerts.inboxNote')}</span>
         </div>
       </div>
       {loaded && inbox.length === 0 && <p className="qa-dim formal-note formal-inner-note">{t('m4cNoInbox')}</p>}
@@ -27,8 +27,8 @@ export function InboxPanel({ ctrl }: Props) {
               <>
                 <strong>{i.payload.rule_name}</strong>
                 <p className="qa-dim formal-note" style={{ margin: '4px 0' }}>
-                  {metric(i.payload.metric)} · {fmt(i.payload.value)} {i.payload.comparator === 'gte' ? '≥' : '≤'}{' '}
-                  {fmt(i.payload.threshold)}
+                  {metric(i.payload.metric)} · {showValue(i.payload.metric, i.payload.value)}{' '}
+                  {i.payload.comparator === 'gte' ? '≥' : '≤'} {showValue(i.payload.metric, i.payload.threshold)}
                 </p>
                 <p className="qa-dim formal-note" style={{ margin: '4px 0' }}>
                   {t('m4cObservedAt')}: {date(i.payload.observed_at)} · {date(i.created_at)}

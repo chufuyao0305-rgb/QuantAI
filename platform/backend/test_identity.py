@@ -111,7 +111,8 @@ if __name__ == "__main__":
     import tasks
     import real_bars
     spaces = [seed(login)[0] for login in ("browser-data", "browser-m2", "browser-m3b", "browser-m3c",
-                                           "browser-m4a", "browser-m4b", "browser-m4c", "browser-session")]
+                                           "browser-m4a", "browser-m4b", "browser-m4c", "browser-session",
+                                           "browser-alerts")]
     paging_space,_=seed('browser-report-pages')
     with engine.begin() as db:
         owner=db.scalar(text('SELECT user_id FROM memberships WHERE workspace_id=:space'),dict(space=paging_space))

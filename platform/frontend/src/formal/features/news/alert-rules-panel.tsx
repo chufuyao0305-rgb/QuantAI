@@ -1,13 +1,36 @@
-import { Alert, Button, Checkbox, Input, Select, Tag } from 'antd'
-import { Panel } from '../../kit'
+import { Alert, Button, Checkbox, Input, InputNumber, Select, Tag } from 'antd'
+import { Panel, useLoad } from '../../kit'
 import { AlertsController } from './alerts-controller'
-import { NEWS_LABELS } from './alerts-types'
+import { ACCOUNT_LEVEL_KINDS, AlertRule, MUTE_OPTIONS, NEWS_LABELS, RATIO_KINDS, RULE_KINDS } from './alerts-types'
 
 type Props = { ctrl: AlertsController }
+
+type AccountDetail = {
+  id: string
+  positions: { instrument: string; quantity: number }[]
+  bars: { instrument_id: string; close: number | string }[]
+}
+
+const DEFAULT_THRESHOLD: Record<string, string> = {
+  price_close: '',
+  position_weight: '20',
+  cash_available: '10000',
+  account_drawdown: '5',
+  daily_loss: '3',
+  news_label: '1',
+}
+
+/** Remaining mute in whole minutes, so toggling enabled does not silently clear an active mute. */
+function remainingMute(r: AlertRule): number {
+  if (!r.muted_until) return 0
+  const left = Math.ceil((new Date(r.muted_until).getTime() - Date.now()) / 60_000)
+  return Math.min(Math.max(left, 0), 1440)
+}
 
 export function AlertRulesPanel({ ctrl }: Props) {
   const {
     t,
+    tf,
     busy,
     loaded,
     accounts,
@@ -35,11 +58,25 @@ export function AlertRulesPanel({ ctrl }: Props) {
     setChoices,
     date,
     metric,
+    showValue,
     chooseRule,
     saveRule,
     setControl,
     evaluate,
   } = ctrl
+
+  const detail = useLoad<AccountDetail>(account ? 'paper-accounts/' + account : null)
+  const current = detail.data?.id === account ? detail.data : undefined
+  const held = new Map((current?.positions ?? []).map((p) => [p.instrument, p.quantity]))
+  const closes = new Map((current?.bars ?? []).map((b) => [b.instrument_id, Number(b.close)]))
+  const instruments = [...closes.keys()].sort((a, b) => (held.get(b) ?? 0) - (held.get(a) ?? 0) || a.localeCompare(b))
+
+  const accountLevel = ACCOUNT_LEVEL_KINDS.includes(kind)
+  const ratio = RATIO_KINDS.includes(kind)
+  const thresholdValid = threshold !== '' && Number.isFinite(Number(threshold)) && Number(threshold) >= 0
+  const canSave = !!account && (accountLevel || !!symbol) && thresholdValid
+
+  const muteLabel = (n: number) => (n % 60 === 0 ? tf('alerts.hours', { n: n / 60 }) : tf('alerts.minutes', { n }))
 
   return (
     <Panel title={t('m4cRules')} testId="alert-rules-panel">
@@ -52,6 +89,7 @@ export function AlertRulesPanel({ ctrl }: Props) {
           value={account || undefined}
           onChange={(v) => {
             setAccount(v)
+            setSymbol('')
             setChecked({})
           }}
           options={accounts.map((a) => ({ value: a.id, label: a.name, disabled: !a.integrity_valid }))}
@@ -64,7 +102,7 @@ export function AlertRulesPanel({ ctrl }: Props) {
           onChange={(v) => void chooseRule(v)}
           options={rules.map((r) => ({ value: r.id, label: r.name, disabled: !r.integrity_valid }))}
         />
-        <Button disabled={busy || !selectedRule} onClick={() => void saveRule(true)}>
+        <Button disabled={busy || !selectedRule || !canSave} onClick={() => void saveRule(true)}>
           {t('m4cSaveVersion')}
         </Button>
       </div>
@@ -84,32 +122,54 @@ export function AlertRulesPanel({ ctrl }: Props) {
           value={kind}
           onChange={(v) => {
             setKind(v)
-            setThreshold(v === 'account_drawdown' ? '0.05' : v === 'daily_loss' ? '0.03' : '1')
+            setThreshold(DEFAULT_THRESHOLD[v] ?? '')
           }}
-          options={['price_close', 'position_weight', 'cash_available', 'account_drawdown', 'daily_loss', 'news_label'].map((k) => ({
-            value: k,
-            label: metric(k),
-          }))}
+          options={RULE_KINDS.map((k) => ({ value: k, label: metric(k) }))}
         />
-        {!['cash_available', 'account_drawdown', 'daily_loss'].includes(kind) && (
-          <Input
-            style={{ width: 160 }}
+        {!accountLevel && (
+          <Select
+            showSearch
+            style={{ width: 240 }}
             aria-label={t('paperSymbol')}
-            placeholder="CN:SZ:000001"
-            value={symbol}
-            onChange={(e) => setSymbol(e.target.value.trim().toUpperCase())}
+            placeholder={account ? tf('alerts.pickInstrument') : tf('alerts.pickAccountFirst')}
+            disabled={!account}
+            loading={detail.loading}
+            value={symbol || undefined}
+            onChange={(v: string) => {
+              setSymbol(v)
+              if (kind === 'price_close' && threshold === '' && closes.get(v)) setThreshold(String(closes.get(v)))
+            }}
+            optionFilterProp="search"
+            options={instruments.map((id) => {
+              const qty = held.get(id) ?? 0
+              return {
+                value: id,
+                search: id,
+                label: (
+                  <span>
+                    {id}
+                    {qty > 0 && (
+                      <Tag color="blue" style={{ marginLeft: 6 }}>
+                        {tf('alerts.held', { qty })}
+                      </Tag>
+                    )}
+                  </span>
+                ),
+              }
+            })}
           />
         )}
-        <Input
+        <InputNumber<number>
           aria-label={t('m4cThreshold')}
           addonBefore={t('m4cThreshold')}
-          type="number"
-          min="0"
-          max={['position_weight', 'account_drawdown', 'daily_loss'].includes(kind) ? 1 : kind === 'news_label' ? 20 : 10000000}
-          step={kind === 'news_label' ? 1 : ['account_drawdown', 'daily_loss'].includes(kind) ? 0.01 : 0.000001}
-          value={threshold}
-          onChange={(e) => setThreshold(e.target.value)}
-          style={{ width: 210 }}
+          addonAfter={ratio ? '%' : kind === 'news_label' ? undefined : '¥'}
+          min={0}
+          max={ratio ? 100 : kind === 'news_label' ? 20 : 10_000_000}
+          step={ratio ? 0.5 : kind === 'news_label' ? 1 : 0.01}
+          precision={kind === 'news_label' ? 0 : undefined}
+          value={threshold === '' ? null : Number(threshold)}
+          onChange={(v) => setThreshold(v == null ? '' : String(v))}
+          style={{ width: 230 }}
         />
         {kind === 'news_label' ? (
           <>
@@ -120,14 +180,14 @@ export function AlertRulesPanel({ ctrl }: Props) {
               onChange={setLabel}
               options={NEWS_LABELS.map((l) => ({ value: l, label: t('m4c_label_' + l) }))}
             />
-            <Input
+            <InputNumber<number>
               aria-label={t('m4cDays')}
               addonBefore={t('m4cDays')}
-              type="number"
               min={1}
               max={30}
+              precision={0}
               value={days}
-              onChange={(e) => setDays(e.target.valueAsNumber)}
+              onChange={(v) => setDays(v ?? 1)}
               style={{ width: 170 }}
             />
           </>
@@ -143,27 +203,31 @@ export function AlertRulesPanel({ ctrl }: Props) {
             ]}
           />
         )}
-        <Button type="primary" disabled={busy || !name.trim() || !account} onClick={() => void saveRule()}>
+        <Button type="primary" disabled={busy || !name.trim() || !canSave} onClick={() => void saveRule()}>
           {t('m4cCreate')}
         </Button>
       </div>
+      {ratio && <p className="qa-dim formal-note">{tf('alerts.percentHint')}</p>}
       {loaded && rules.length === 0 && <p className="qa-dim formal-note">{t('m4cNoRules')}</p>}
       {rules.map((entry) => {
         const r = entry.rule
         if (!r) return <Alert key={entry.id} type="error" showIcon message={t('m4cIntegrity')} />
         const chosen = choices[r.id] ?? r.versions[0].id
+        const muted = !!r.muted_until && new Date(r.muted_until).getTime() > Date.now()
         return (
           <div key={r.id} className="formal-rule-row">
             <div className="formal-toolbar">
               <strong>{r.name}</strong>
               <Tag color={r.enabled ? 'success' : undefined}>{r.enabled ? t('m4cEnabled') : t('m4cDisabled')}</Tag>
-              <span className="qa-dim formal-note">
-                {t('m4cMuteUntil')}: {r.muted_until ? date(r.muted_until) : '—'}
-              </span>
+              {muted && (
+                <Tag color="warning">
+                  {t('m4cMuteUntil')}: {date(r.muted_until!)}
+                </Tag>
+              )}
             </div>
             <div className="formal-toolbar">
               <Select
-                style={{ minWidth: 280 }}
+                style={{ minWidth: 300 }}
                 aria-label={r.name + ' ' + t('portfolioVersion')}
                 disabled={busy}
                 value={chosen}
@@ -173,9 +237,9 @@ export function AlertRulesPanel({ ctrl }: Props) {
                 }}
                 options={r.versions.map((v) => ({
                   value: v.id,
-                  label: `v${v.ordinal} · ${metric(v.config.kind)} · ${v.config.comparator === 'gte' ? '≥' : '≤'} ${
-                    v.config.threshold
-                  }`,
+                  label: `v${v.ordinal} · ${metric(v.config.kind)}${v.config.instrument ? ' · ' + v.config.instrument : ''} · ${
+                    v.config.comparator === 'gte' ? '≥' : '≤'
+                  } ${showValue(v.config.kind, v.config.threshold)}`,
                 }))}
               />
               <Checkbox
@@ -193,13 +257,20 @@ export function AlertRulesPanel({ ctrl }: Props) {
               >
                 {t('m4cSelectEval')}
               </Checkbox>
-              <Button size="small" disabled={busy} onClick={() => void setControl(r, !r.enabled, 0)}>
+              <Button size="small" disabled={busy} onClick={() => void setControl(r, !r.enabled, remainingMute(r))}>
                 {r.enabled ? t('m4cDisable') : t('m4cEnable')}
               </Button>
-              <Button size="small" disabled={busy} onClick={() => void setControl(r, r.enabled, 60)}>
-                {t('m4cMute')}
-              </Button>
-              <Button size="small" disabled={busy || !r.muted_until} onClick={() => void setControl(r, r.enabled, 0)}>
+              <Select<number>
+                size="small"
+                style={{ width: 120 }}
+                aria-label={tf('alerts.muteFor') + ' ' + r.name}
+                placeholder={tf('alerts.muteFor')}
+                disabled={busy}
+                value={null}
+                onChange={(n) => void setControl(r, r.enabled, n)}
+                options={MUTE_OPTIONS.map((n) => ({ value: n, label: muteLabel(n) }))}
+              />
+              <Button size="small" disabled={busy || !muted} onClick={() => void setControl(r, r.enabled, 0)}>
                 {t('m4cUnmute')}
               </Button>
             </div>

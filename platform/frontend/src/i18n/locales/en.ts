@@ -176,6 +176,8 @@ export const en: Dict = {
     alerts: 'Alerts',
     alertsRules: 'Alert rules',
     alertsHistory: 'Trigger history',
+    alertsChannels: 'Notification channels',
+    alertsIntraday: 'Intraday monitor',
     reports: 'Reports',
     aiAdmin: 'AI Admin',
     aiAdminModels: 'Model providers',

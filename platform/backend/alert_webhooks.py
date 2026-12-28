@@ -1,5 +1,6 @@
 """External alert webhook channels (WeCom, Feishu, Generic JSON) with strict SSRF protection."""
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import ipaddress
@@ -7,18 +8,42 @@ import json
 import logging
 import os
 import socket
+import threading
+import time
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request as UrlRequest, urlopen
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field, field_validator
+import redis
 from sqlalchemy import text
 
 UTC = timezone.utc
+SH_TZ = ZoneInfo("Asia/Shanghai")
 LOG = logging.getLogger(__name__)
 TIMEOUT_SECONDS = 5.0
 MAX_WEBHOOKS_PER_WORKSPACE = 10
+
+# WeCom group bots reject more than 20 messages per minute (errcode 45009) while still answering
+# HTTP 200, so sends are counted per bot URL across API, worker and coordinator via Redis.
+RATE_WINDOW_SECONDS = 60
+RATE_LIMIT_CRITICAL = 18
+RATE_LIMIT_ROUTINE = 14
+RATE_MAX_WAIT_SECONDS = 10.0
+RETRY_BACKOFF_SECONDS = (2.0, 5.0)
+WECOM_TRANSIENT_ERRCODES = frozenset({-1, 45009, 45033})
+FEISHU_TRANSIENT_CODES = frozenset({9499, 11232})
+RATE_KEY_PREFIX = "qa:webhook-rate:v1"
+REDIS_BREAKER_SECONDS = 30
+
+_rate_lock = threading.Lock()
+_local_sends: dict[str, deque] = {}
+_redis_client = None
+_redis_down_until = 0.0
+_pending = threading.local()
 
 
 class CreateWebhook(BaseModel, extra="forbid"):
@@ -232,7 +257,34 @@ def format_payload(channel: str, event: dict) -> dict:
     return {"event": "quantai.alert.triggered", **event}
 
 
-def _post_json(url: str, payload: dict, secret: str | None = None, *, opener=None) -> tuple[bool, str]:
+def _read_reply(resp, channel: str) -> tuple[bool, str, bool]:
+    """Interpret a 2xx reply; WeCom and Feishu report failures in the JSON body, not the status line."""
+    status = getattr(resp, "status", 200)
+    if channel not in ("wecom", "feishu"):
+        return True, f"HTTP {status}", False
+    try:
+        body = json.loads(resp.read() or b"{}")
+    except (AttributeError, ValueError, OSError):
+        return False, f"HTTP {status}: 响应体无法解析", True
+    if not isinstance(body, dict):
+        return False, f"HTTP {status}: 响应体格式异常", False
+    if channel == "wecom":
+        code = body.get("errcode")
+        message = body.get("errmsg")
+        transient = code in WECOM_TRANSIENT_ERRCODES
+    else:
+        code = body.get("code", body.get("StatusCode"))
+        message = body.get("msg", body.get("StatusMessage"))
+        transient = code in FEISHU_TRANSIENT_CODES
+    if code in (None, 0):
+        return True, f"HTTP {status}", False
+    # WeCom appends ", hint: [...], from ip: <server public IP>, more info at ..." to errmsg.
+    message = str(message or "").split(", hint:")[0]
+    return False, f"errcode {code}: {message[:120]}", transient
+
+
+def _attempt(url: str, payload: dict, secret: str | None, *, channel: str, opener=None) -> tuple[bool, str, bool]:
+    """Send once; return (ok, detail, transient) where transient failures are worth retrying."""
     validate_webhook_url(url)
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json; charset=utf-8", "User-Agent": "QuantAI-AlertWebhook/1.0"}
@@ -244,11 +296,162 @@ def _post_json(url: str, payload: dict, secret: str | None = None, *, opener=Non
     try:
         with http_open(req, timeout=TIMEOUT_SECONDS) as resp:
             status = getattr(resp, "status", 200)
-            return (200 <= status < 300), f"HTTP {status}"
+            if not 200 <= status < 300:
+                return False, f"HTTP {status}", status >= 500 or status == 429
+            return _read_reply(resp, channel)
     except HTTPError as err:
-        return False, f"HTTP {err.code}"
+        return False, f"HTTP {err.code}", err.code >= 500 or err.code == 429
     except (URLError, TimeoutError, OSError) as err:
-        return False, str(err)[:180]
+        return False, str(err)[:180], True
+
+
+def _post_json(url: str, payload: dict, secret: str | None = None, *, opener=None, channel: str = "generic") -> tuple[bool, str]:
+    ok, detail, _ = _attempt(url, payload, secret, channel=channel, opener=opener)
+    return ok, detail
+
+
+def _redis():
+    global _redis_client
+    if time.monotonic() < _redis_down_until:
+        return None
+    if _redis_client is None:
+        url = os.environ.get("QUANTAI_BROKER_URL")
+        if not url:
+            return None
+        _redis_client = redis.Redis.from_url(url, socket_connect_timeout=0.2, socket_timeout=0.2)
+    return _redis_client
+
+
+def _reserve_slot(key: str, limit: int) -> float:
+    """Reserve one send in the bot's sliding window; return 0 when reserved, else seconds until a slot frees."""
+    global _redis_down_until
+    now = time.time()
+    client = _redis()
+    if client is not None:
+        rkey = f"{RATE_KEY_PREFIX}:{key}"
+        member = f"{now:.6f}:{uuid4().hex}"
+        try:
+            pipe = client.pipeline()
+            pipe.zremrangebyscore(rkey, 0, now - RATE_WINDOW_SECONDS)
+            pipe.zadd(rkey, {member: now})
+            pipe.zcard(rkey)
+            pipe.expire(rkey, RATE_WINDOW_SECONDS * 2)
+            count = pipe.execute()[2]
+            if count <= limit:
+                return 0.0
+            client.zrem(rkey, member)
+            oldest = client.zrange(rkey, 0, 0, withscores=True)
+            return max(0.05, oldest[0][1] + RATE_WINDOW_SECONDS - now) if oldest else 0.5
+        except (redis.RedisError, OSError, IndexError, TypeError, ValueError):
+            _redis_down_until = time.monotonic() + REDIS_BREAKER_SECONDS
+    with _rate_lock:
+        sends = _local_sends.setdefault(key, deque())
+        while sends and sends[0] <= now - RATE_WINDOW_SECONDS:
+            sends.popleft()
+        if len(sends) < limit:
+            sends.append(now)
+            return 0.0
+        return max(0.05, sends[0] + RATE_WINDOW_SECONDS - now)
+
+
+def _acquire_slot(url: str, *, critical: bool) -> bool:
+    key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+    limit = RATE_LIMIT_CRITICAL if critical else RATE_LIMIT_ROUTINE
+    deadline = time.monotonic() + RATE_MAX_WAIT_SECONDS
+    while True:
+        wait = _reserve_slot(key, limit)
+        if wait <= 0:
+            return True
+        if wait > deadline - time.monotonic():
+            return False
+        time.sleep(wait)
+
+
+def send_message(url: str, payload: dict, secret: str | None = None, *, channel: str,
+                 critical: bool = True, opener=None) -> tuple[bool, str]:
+    """Rate-limited send with bounded retries on transient failures (network, 5xx, WeCom 45009/-1)."""
+    attempts = len(RETRY_BACKOFF_SECONDS) + 1
+    ok, detail = False, ""
+    for attempt in range(attempts):
+        if channel == "wecom" and not _acquire_slot(url, critical=critical):
+            return False, f"RATE_LIMITED: 企业微信机器人每分钟限额已用尽，等待 {RATE_MAX_WAIT_SECONDS:.0f} 秒后仍无空位，未发送"
+        ok, detail, transient = _attempt(url, payload, secret, channel=channel, opener=opener)
+        if ok or not transient or attempt == attempts - 1:
+            break
+        time.sleep(RETRY_BACKOFF_SECONDS[attempt])
+    if attempt:
+        detail = f"{detail}（共尝试 {attempt + 1} 次）"
+    return ok, detail
+
+
+def _enabled_rows(db, space) -> list:
+    return db.execute(
+        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
+        dict(s=space),
+    ).all()
+
+
+def _send_all(rows, build, *, critical: bool, label: str, opener=None) -> list[dict]:
+    outcomes = []
+    for row in rows:
+        try:
+            ok, detail = send_message(row.url, build(row.channel), row.secret, channel=row.channel,
+                                      critical=critical, opener=opener)
+        except Exception as exc:  # noqa: BLE001
+            ok, detail = False, str(exc)[:180]
+        if not ok:
+            LOG.warning("%s webhook %s failed: %s", label, row.id, detail)
+        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
+    return outcomes
+
+
+def _record(db, rows, outcomes) -> None:
+    for row, out in zip(rows, outcomes):
+        db.execute(
+            text("UPDATE alert_webhooks SET last_status=:st, last_error=:err, last_sent_at=now() WHERE id=:id"),
+            dict(st="ok" if out["ok"] else "failed", err=None if out["ok"] else out["detail"], id=row.id),
+        )
+
+
+def _fan_out(db, space, build, *, critical: bool, label: str, opener=None) -> list[dict]:
+    rows = _enabled_rows(db, space)
+    if not rows:
+        return []
+    outcomes = _send_all(rows, build, critical=critical, label=label, opener=opener)
+    _record(db, rows, outcomes)
+    return outcomes
+
+
+def defer(space, build, *, critical: bool, label: str) -> None:
+    """Queue a fan-out to run after the caller's transaction commits, outside any row lock."""
+    queue = getattr(_pending, "items", None)
+    if queue is None:
+        queue = _pending.items = []
+    queue.append((space, build, critical, label))
+
+
+def discard_deferred() -> None:
+    _pending.items = []
+
+
+def flush_deferred(engine, *, opener=None) -> list[dict]:
+    """Send queued fan-outs; each reads and records webhook rows in its own short transaction."""
+    items = getattr(_pending, "items", None) or []
+    _pending.items = []
+    outcomes = []
+    for space, build, critical, label in items:
+        try:
+            with engine.begin() as db:
+                rows = _enabled_rows(db, space)
+            if not rows:
+                continue
+            sent = _send_all(rows, build, critical=critical, label=label, opener=opener)
+            with engine.begin() as db:
+                _record(db, rows, sent)
+            outcomes.extend(sent)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Deferred %s webhook fan-out failed: %s", label, exc)
+    return outcomes
 
 
 def send_test(db, space, webhook_id, *, opener=None) -> dict:
@@ -269,7 +472,7 @@ def send_test(db, space, webhook_id, *, opener=None) -> dict:
         observed_at=datetime.now(UTC).isoformat(),
         synthetic=False,
     )
-    ok, detail = _post_json(row.url, format_payload(row.channel, sample), row.secret, opener=opener)
+    ok, detail = send_message(row.url, format_payload(row.channel, sample), row.secret, channel=row.channel, opener=opener)
     updated = db.execute(
         text("""
             UPDATE alert_webhooks
@@ -282,18 +485,11 @@ def send_test(db, space, webhook_id, *, opener=None) -> dict:
     return dict(ok=ok, detail=detail, webhook=_serialize(updated))
 
 
-def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
-    """Best-effort fan-out to enabled workspace webhooks; never raises into in-app delivery."""
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
+def _alert_event(alert: dict) -> dict:
     p = alert["payload"]
     v = p["rule_version"]
     o = p["observation"]
-    event = dict(
+    return dict(
         alert_id=alert["id"],
         rule_name=v["name"],
         rule_version_id=v["id"],
@@ -305,23 +501,17 @@ def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
         observed_at=p["observed_at"],
         synthetic=bool(p.get("synthetic", True)),
     )
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(row.url, format_payload(row.channel, event), row.secret, opener=opener)
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Webhook %s dispatch failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+
+
+def dispatch_for_alert(db, space, alert: dict, *, opener=None) -> list[dict]:
+    """Best-effort fan-out to enabled workspace webhooks; never raises into in-app delivery."""
+    event = _alert_event(alert)
+    return _fan_out(db, space, lambda ch: format_payload(ch, event), critical=True, label="Alert", opener=opener)
+
+
+def defer_alert(space, alert: dict) -> None:
+    event = _alert_event(alert)
+    defer(space, lambda ch: format_payload(ch, event), critical=True, label="Alert")
 
 
 def _short_code(instrument_id: str | None) -> str:
@@ -553,31 +743,7 @@ def format_digest_payload(channel: str, digest: dict) -> dict:
 
 def dispatch_digest(db, space, digest: dict, *, opener=None) -> list[dict]:
     """Best-effort fan-out of a post-close daily strategy signal digest to enabled webhooks."""
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url, format_digest_payload(row.channel, digest), row.secret, opener=opener
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Digest webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_digest_payload(ch, digest), critical=False, label="Digest", opener=opener)
 
 
 def format_schedule_alert_payload(channel: str, kind: str, outcome: str) -> dict:
@@ -598,31 +764,8 @@ def format_schedule_alert_payload(channel: str, kind: str, outcome: str) -> dict
 
 def dispatch_schedule_alert(db, space, kind: str, outcome: str, *, opener=None) -> list[dict]:
     """Notify enabled workspace webhooks when a production scheduled sync fails."""
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url, format_schedule_alert_payload(row.channel, kind, outcome), row.secret, opener=opener
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Schedule alert webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_schedule_alert_payload(ch, kind, outcome),
+                    critical=True, label="Schedule alert", opener=opener)
 
 
 def format_news_events_payload(channel: str, events: list[dict], source_label: str = "焦点股巨潮公告") -> dict:
@@ -660,44 +803,90 @@ def dispatch_news_events(db, space, events: list[dict], *, source_label: str = "
     """Best-effort push of newly ingested high-impact focus-stock announcements."""
     if not events:
         return []
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url,
-                format_news_events_payload(row.channel, events, source_label=source_label),
-                row.secret,
-                opener=opener,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("News event webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_news_events_payload(ch, events, source_label=source_label),
+                    critical=True, label="News event", opener=opener)
+
+
+def defer_news_events(space, events: list[dict], *, source_label: str = "焦点股巨潮公告") -> None:
+    if events:
+        defer(space, lambda ch: format_news_events_payload(ch, events, source_label=source_label),
+              critical=True, label="News event")
+
+
+INTRADAY_KIND_LABELS = {
+    "stop_loss": "触及止损", "take_profit": "触及止盈", "trailing_stop": "移动止损",
+    "drop": "大幅下跌", "drop_deep": "深度下跌", "limit_down": "触及跌停",
+    "surge": "强势拉升", "surge_strong": "急速拉升", "limit_up": "触及涨停",
+}
+INTRADAY_DOWN_KINDS = frozenset({"stop_loss", "trailing_stop", "drop", "drop_deep", "limit_down"})
+
+
+COORDINATOR_ALIVE_MINUTES = 3
+_SKIP_REASONS = {
+    "OUTSIDE_TRADING_HOURS": "非交易时段跳过",
+    "MARKET_CLOSED": "休市跳过",
+    "NO_FOCUS_STOCKS": "无盯盘股票跳过",
+}
+
+
+def intraday_outcome_text(outcome: str | None) -> str:
+    """Readable form of an intraday_monitor schedule outcome such as `monitored:12:fresh:2:ok:1`."""
+    if not outcome:
+        return "无结果"
+    state, _, rest = outcome.partition(":")
+    if state == "skipped":
+        return _SKIP_REASONS.get(rest, f"跳过（{rest}）")
+    if state == "failed":
+        return f"执行失败（{rest}）"
+    if state == "monitored":
+        parts = rest.split(":")
+        if len(parts) >= 3:
+            return f"完成扫描，盯盘 {parts[0]} 只，新触发 {parts[2]} 条"
+    return outcome
+
+
+def format_monitor_stalled_payload(channel: str, stall: dict) -> dict:
+    """Format the watchdog alert raised when intraday scans stop being dispatched."""
+    def cn(value) -> str:
+        return value.astimezone(SH_TZ).strftime("%m-%d %H:%M") if value else "无记录"
+
+    seen = stall.get("coordinator_seen_at")
+    checked = stall.get("checked_at")
+    alive = bool(seen and checked and seen >= checked - timedelta(minutes=COORDINATOR_ALIVE_MINUTES))
+    if alive:
+        beat = f"{cn(seen)}（仍在运行）"
+        advice = "协调器在运行但没有派发盯盘任务，请检查协调器日志是否卡在其他任务或调度出错；恢复前不会有任何盘中异动提醒。"
+    else:
+        beat = f"{cn(seen)}（已停止心跳）" if seen else "无记录"
+        advice = "调度协调器（worker.py）已停止，请重启 worker 容器；恢复前不会有任何盘中异动提醒。"
+    lines = [
+        f"盘中盯盘已逾期 {stall['overdue_minutes']} 分钟未执行（应于 {cn(stall.get('next_run_at'))} 执行）",
+        f"上次执行：{cn(stall.get('last_run_at'))} · {intraday_outcome_text(stall.get('last_outcome'))}",
+        f"调度协调器最后心跳：{beat}",
+        advice,
+    ]
+    if channel == "wecom":
+        body = "\n".join(f"> {line}" for line in lines)
+        return {"msgtype": "markdown", "markdown": {"content": f"### <font color=\"warning\">QuantAI 盯盘停摆告警</font>\n{body}"}}
+    if channel == "feishu":
+        return {"msgtype": "text", "content": {"text": "[QuantAI 盯盘停摆告警]\n" + "\n".join(lines)}}
+    return {
+        "event": "quantai.intraday.monitor_stalled",
+        "overdue_minutes": stall["overdue_minutes"],
+        "next_run_at": stall["next_run_at"].isoformat() if stall.get("next_run_at") else None,
+        "last_run_at": stall["last_run_at"].isoformat() if stall.get("last_run_at") else None,
+        "coordinator_seen_at": seen.isoformat() if seen else None,
+    }
 
 
 def format_intraday_payload(channel: str, alerts: list[dict], scanned_at: str = "") -> dict:
-    """Format A-share intraday anomaly alerts (drop / surge / stop-loss / take-profit) for WeCom, Feishu, or Generic JSON."""
+    """Format A-share intraday anomaly alerts (move tiers, limits, stops) for WeCom, Feishu, or Generic JSON."""
     items = alerts[:10]
-    kind_labels = {"stop_loss": "触及止损", "take_profit": "触及止盈", "drop": "大幅下跌", "surge": "强势拉升"}
+    kind_labels = INTRADAY_KIND_LABELS
     if channel == "wecom":
         parts = [
             f"### QuantAI 盘中异动监控 · {scanned_at or '实时'}",
-            f"<font color=\"comment\">本次新触发 {len(alerts)} 条焦点股异动（当日同类异动仅提醒一次）</font>",
+            f"<font color=\"comment\">本次新触发 {len(alerts)} 条焦点股异动（涨跌按板块涨跌停幅度等比例判断，同日只在升级到更高一档时再提醒）</font>",
         ]
         rows = []
         for idx, a in enumerate(items, 1):
@@ -706,15 +895,22 @@ def format_intraday_payload(channel: str, alerts: list[dict], scanned_at: str = 
             ind = _clean_industry(a.get("industry"))
             ind_tag = f" `{ind}`" if ind else ""
             ek = str(a.get("event_kind") or "drop")
-            color = "warning" if ek in ("stop_loss", "drop") else "info"
+            color = "warning" if ek in INTRADAY_DOWN_KINDS else "info"
             lbl = kind_labels.get(ek, ek)
             price = float(a.get("price") or 0.0)
             chg = float(a.get("change_pct") or 0.0)
             sign = "+" if chg > 0 else ""
+            threshold = float(a.get("threshold") or 0.0)
             if ek == "stop_loss":
-                extra = f" · 止损 ¥{float(a['threshold']):.2f}"
+                extra = f" · 止损 ¥{threshold:.2f}"
             elif ek == "take_profit":
-                extra = f" · 止盈 ¥{float(a['threshold']):.2f}"
+                extra = f" · 止盈 ¥{threshold:.2f}"
+            elif ek == "trailing_stop":
+                extra = f" · 移动止损 ¥{threshold:.2f}（高点 ¥{float(a.get('peak') or 0):.2f} 回撤 {float(a.get('trailing_pct') or 0):g}%）"
+            elif ek in ("limit_down", "limit_up"):
+                extra = f" · {'跌停' if ek == 'limit_down' else '涨停'}价 ¥{threshold:.2f}"
+            elif a.get("limit_pct"):
+                extra = f" · 阈值 {threshold:+.2f}%（涨跌停 {float(a['limit_pct']):g}%）"
             else:
                 extra = ""
             amt = a.get("amount_wan")
@@ -732,6 +928,8 @@ def format_intraday_payload(channel: str, alerts: list[dict], scanned_at: str = 
         name = str(a.get("name") or "").strip()
         lbl = kind_labels.get(str(a.get("event_kind") or ""), "")
         chg = float(a.get("change_pct") or 0.0)
+        if a.get("event_kind") == "trailing_stop":
+            lbl = f"{lbl} ¥{float(a.get('threshold') or 0):.2f}"
         lines.append(f"{idx}. [{lbl}] {code} {name} ¥{float(a.get('price') or 0):.2f} ({chg:+.2f}%)")
     if channel == "feishu":
         return {"msgtype": "text", "content": {"text": "\n".join(lines)}}
@@ -742,34 +940,8 @@ def dispatch_intraday_alerts(db, space, alerts: list[dict], *, scanned_at: str =
     """Best-effort push of deduplicated intraday anomaly alerts to enabled workspace webhooks."""
     if not alerts:
         return []
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url,
-                format_intraday_payload(row.channel, alerts, scanned_at=scanned_at),
-                row.secret,
-                opener=opener,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Intraday webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_intraday_payload(ch, alerts, scanned_at=scanned_at),
+                    critical=True, label="Intraday", opener=opener)
 
 
 def format_weekly_review_payload(channel: str, report: dict) -> dict:
@@ -851,34 +1023,8 @@ def format_weekly_review_payload(channel: str, report: dict) -> dict:
 
 def dispatch_weekly_review(db, space, report: dict, *, opener=None) -> list[dict]:
     """Push weekly review report to enabled workspace webhooks."""
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url,
-                format_weekly_review_payload(row.channel, report),
-                row.secret,
-                opener=opener,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Weekly review webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("""
-                UPDATE alert_webhooks
-                SET last_status=:st, last_error=:err, last_sent_at=now()
-                WHERE id=:id
-            """),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_weekly_review_payload(ch, report),
+                    critical=False, label="Weekly review", opener=opener)
 
 
 def format_factor_decay_payload(channel: str, report: dict) -> dict:
@@ -940,30 +1086,8 @@ def dispatch_factor_decay_alert(db, space, report: dict, *, force: bool = False,
     summary = report.get("summary") or {}
     if not force and int(summary.get("decayed") or 0) == 0 and int(summary.get("warning") or 0) == 0:
         return []
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url,
-                format_factor_decay_payload(row.channel, report),
-                row.secret,
-                opener=opener,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Factor decay webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("UPDATE alert_webhooks SET last_status=:st, last_error=:err, last_sent_at=now() WHERE id=:id"),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_factor_decay_payload(ch, report),
+                    critical=False, label="Factor decay", opener=opener)
 
 
 def format_combo_rebalance_payload(channel: str, plan: dict) -> dict:
@@ -1019,28 +1143,6 @@ def format_combo_rebalance_payload(channel: str, plan: dict) -> dict:
 
 def dispatch_combo_rebalance(db, space, plan: dict, *, opener=None) -> list[dict]:
     """Push synthesized multi-strategy portfolio rebalance checklist to enabled workspace webhooks."""
-    rows = db.execute(
-        text("SELECT * FROM alert_webhooks WHERE workspace_id=:s AND enabled=true ORDER BY created_at"),
-        dict(s=space),
-    ).all()
-    if not rows:
-        return []
-    outcomes = []
-    for row in rows:
-        try:
-            ok, detail = _post_json(
-                row.url,
-                format_combo_rebalance_payload(row.channel, plan),
-                row.secret,
-                opener=opener,
-            )
-        except Exception as exc:  # noqa: BLE001
-            ok, detail = False, str(exc)[:180]
-            LOG.warning("Combo rebalance webhook %s failed: %s", row.id, detail)
-        db.execute(
-            text("UPDATE alert_webhooks SET last_status=:st, last_error=:err, last_sent_at=now() WHERE id=:id"),
-            dict(st="ok" if ok else "failed", err=None if ok else detail, id=row.id),
-        )
-        outcomes.append(dict(webhook_id=str(row.id), name=row.name, channel=row.channel, ok=ok, detail=detail))
-    return outcomes
+    return _fan_out(db, space, lambda ch: format_combo_rebalance_payload(ch, plan),
+                    critical=False, label="Combo rebalance", opener=opener)
 

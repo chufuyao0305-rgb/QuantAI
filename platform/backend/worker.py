@@ -68,14 +68,21 @@ def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budge
         raise
 
 
+_watchdog_stop = None
+
 @worker_ready.connect
 def mark_worker_ready(**kwargs):
-    global _process_stop
+    global _process_stop, _watchdog_stop
     if _process_stop is None: _process_stop=process_health.start(engine,'worker')
+    # The coordinator runs the intraday scans, so the watchdog that notices it stopping lives here.
+    if _watchdog_stop is None:
+        import intraday_monitor
+        _watchdog_stop=intraday_monitor.start_watchdog(engine)
 
 @worker_shutdown.connect
 def mark_worker_stopped(**kwargs):
     if _process_stop is not None: _process_stop.set()
+    if _watchdog_stop is not None: _watchdog_stop.set()
 
 
 def heartbeat(stop, task, attempt, token, connection):
@@ -148,13 +155,27 @@ def execute(self, task_id, attempt):
             with engine.begin() as db: tasks.finish(db,task,attempt,token,error=code)
         return
     if joint_operation in ('news_import','alert_evaluate','notification_deliver'):
-        import news_alerts
+        import alert_webhooks,news_alerts
         handler={'news_import':news_alerts.import_news,'alert_evaluate':news_alerts.evaluate,'notification_deliver':news_alerts.deliver}[joint_operation]
+        alert_webhooks.discard_deferred()
         try:
+            fetched=None
+            if joint_operation=='news_import':
+                # Focus-stock syncs read up to 50 stocks one by one, longer than the 30s lease.
+                with engine.connect() as compute:
+                    with renewing(task,attempt,token,compute.connection.driver_connection):
+                        fetched=news_alerts.fetch_rows(compute,task)
+                handler=lambda db,task: news_alerts.import_news(db,task,fetched=fetched)
             with engine.begin() as db: tasks.finish(db,task,attempt,token,publish=lambda:handler(db,task))
         except (ValueError,OSError,SQLAlchemyError) as error:
+            alert_webhooks.discard_deferred()
             code=str(error) if isinstance(error,ValueError) and str(error).startswith(('NEWS_','ALERT_','NOTIFICATION_')) else 'M4C_EXECUTION_FAILED'
             with engine.begin() as db: tasks.finish(db,task,attempt,token,error=code)
+            return
+        except BaseException:
+            alert_webhooks.discard_deferred()
+            raise
+        alert_webhooks.flush_deferred(engine)
         return
     if joint_operation in ('joint_screen','joint_evaluate'):
         import joint_screens

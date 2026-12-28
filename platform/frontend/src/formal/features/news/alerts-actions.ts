@@ -7,9 +7,13 @@ import {
   AlertRule,
   AlertRuleEntry,
   EvaluationEntry,
+  ACCOUNT_LEVEL_KINDS,
   ImportTask,
   InboxEntry,
   NewsArticle,
+  percentToRatio,
+  RATIO_KINDS,
+  ratioToPercent,
 } from './alerts-types'
 
 type ApiFn = <T = unknown>(
@@ -94,11 +98,11 @@ export function createAlertsActions(ctx: AlertsActionContext) {
   }
 
   function cfg() {
-    const accountLevel = ['cash_available', 'account_drawdown', 'daily_loss'].includes(ctx.kind)
+    const accountLevel = ACCOUNT_LEVEL_KINDS.includes(ctx.kind)
     return {
       kind: ctx.kind,
       instrument: accountLevel ? null : ctx.symbol,
-      threshold: ctx.threshold,
+      threshold: RATIO_KINDS.includes(ctx.kind) ? percentToRatio(ctx.threshold) : ctx.threshold,
       comparator: ctx.kind === 'news_label' ? 'gte' : ctx.compare,
       label: ctx.kind === 'news_label' ? ctx.label : null,
       lookback_days: ctx.kind === 'news_label' ? ctx.days : null,
@@ -126,8 +130,8 @@ export function createAlertsActions(ctx: AlertsActionContext) {
       ctx.setAccount(r.account_id)
       ctx.setName(r.name)
       ctx.setKind(c.kind)
-      ctx.setSymbol(c.instrument ?? 'SYNTH_0')
-      ctx.setThreshold(c.threshold)
+      ctx.setSymbol(c.instrument ?? '')
+      ctx.setThreshold(RATIO_KINDS.includes(c.kind) ? ratioToPercent(c.threshold) : c.threshold)
       ctx.setCompare(c.comparator)
       ctx.setLabel(c.label ?? 'positive')
       ctx.setDays(c.lookback_days ?? 3)
@@ -265,6 +269,12 @@ export function createAlertsActions(ctx: AlertsActionContext) {
       refresh((n) => n + 1)
     })
 
+  const acknowledgeInList = (id: string) =>
+    void action(async () => {
+      await api<AlertDetail>('alerts/' + id + '/acknowledge', {})
+      refresh((n) => n + 1)
+    })
+
   const navigateToAccount = (id: string) => {
     ctx.setAlert(undefined)
     ctx.navigate('/paper/accounts/' + id)
@@ -290,6 +300,7 @@ export function createAlertsActions(ctx: AlertsActionContext) {
     loadMoreEvaluations,
     loadMoreAlerts,
     acknowledgeAlert,
+    acknowledgeInList,
     navigateToAccount,
   }
 }

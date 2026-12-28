@@ -169,6 +169,8 @@ export const zh = {
     alerts: '监控预警',
     alertsRules: '预警规则',
     alertsHistory: '触发历史',
+    alertsChannels: '通知渠道',
+    alertsIntraday: '盘中盯盘',
     reports: '研究报告',
     aiAdmin: 'AI 管理',
     aiAdminModels: '模型供应商',

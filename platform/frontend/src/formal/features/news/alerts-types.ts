@@ -13,6 +13,11 @@ export type NewsArticle = {
     label: string
     matched_terms: string[]
     coverage: { matched_occurrences: number; token_count: number }
+    score?: number
+    event_type?: string
+    impact_level?: string
+    event_terms?: string[]
+    negated_terms?: string[]
   }
   sources: {
     id: string
@@ -110,9 +115,19 @@ export type AlertRuleEntry = { id: string; name: string; integrity_valid: boolea
 export type ImportTask = { id: string; status: string; public: boolean }
 
 export const NEWS_INSTRUMENTS = ['CN:SZ:000001', 'CN:SH:600519', 'CN:SH:600036', 'CN:SZ:300750']
-export const NEWS_LABELS = ['positive', 'negative', 'mixed', 'unassessed']
+export const NEWS_LABELS = ['positive', 'negative', 'mixed', 'neutral', 'unassessed']
 export const NEWS_SOURCES = ['cls', 'wallstreetcn', 'cninfo', 'eastmoney', 'fixture']
 export const PER_STOCK_SOURCES = ['cninfo', 'eastmoney']
+
+export const RULE_KINDS = ['price_close', 'position_weight', 'cash_available', 'account_drawdown', 'daily_loss', 'news_label']
+export const ACCOUNT_LEVEL_KINDS = ['cash_available', 'account_drawdown', 'daily_loss']
+/** Backend stores these thresholds as 0–1 ratios; the UI edits them as percentages. */
+export const RATIO_KINDS = ['position_weight', 'account_drawdown', 'daily_loss']
+export const MUTE_OPTIONS = [15, 30, 60, 120, 240, 1440]
+
+const trimDecimal = (v: string) => (v.includes('.') ? v.replace(/0+$/, '').replace(/\.$/, '') : v)
+export const percentToRatio = (pct: string) => trimDecimal((Number(pct) / 100).toFixed(6))
+export const ratioToPercent = (ratio: string) => trimDecimal((Number(ratio) * 100).toFixed(4))
 
 export const isPublicNews = (n: NewsArticle) => n.content.origin === 'public_scraped'
 export const newsLabelKey = (n: NewsArticle) => (isPublicNews(n) ? 'm4c_cnlabel_' : 'm4c_label_') + n.annotation.label

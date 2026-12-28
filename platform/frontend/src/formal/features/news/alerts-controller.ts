@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { useFormal } from '../../context'
 import { errorKey } from '../shared'
 import { createAlertsActions } from './alerts-actions'
@@ -17,27 +17,22 @@ import {
   isPendingStatus,
   NewsArticle,
   PER_STOCK_SOURCES,
+  RATIO_KINDS,
+  ratioToPercent,
   shanghaiNow,
 } from './alerts-types'
 
 function useLabels() {
-  const { t: tn } = useTranslation('translation')
   const { t: tf } = useTranslation('formal')
   const { t, i18n: instance } = useTranslation()
-  return { tn, tf, t, instance }
+  return { tf, t, instance }
 }
 
-export function useAlertsController() {
+/** `news` loads only the news archive; `alerts` loads rules, evaluations, alerts and inbox (alerts.manage only). */
+export function useAlertsController(scope: 'news' | 'alerts' = 'alerts') {
   const { api, onExpired } = useFormal()
-  const { tn, tf, t, instance } = useLabels()
+  const { tf, t, instance } = useLabels()
   const navigate = useNavigate()
-  const location = useLocation()
-  const path = location.pathname
-  const pageTitle = path.startsWith('/alerts/rules')
-    ? `${tn('nav.alerts')} · ${tn('nav.alertsRules')}`
-    : path.startsWith('/alerts/history')
-      ? `${tn('nav.alerts')} · ${tn('nav.alertsHistory')}`
-      : tn('nav.news')
   const lang = instance.language.startsWith('zh') ? 'zh' : 'en'
   const [revision, refresh] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -57,8 +52,8 @@ export function useAlertsController() {
   const [account, setAccount] = useState('')
   const [name, setName] = useState('')
   const [kind, setKind] = useState('price_close')
-  const [symbol, setSymbol] = useState('CN:SZ:000001')
-  const [threshold, setThreshold] = useState('1')
+  const [symbol, setSymbol] = useState('')
+  const [threshold, setThreshold] = useState('')
   const [compare, setCompare] = useState('gte')
   const [label, setLabel] = useState('positive')
   const [days, setDays] = useState(3)
@@ -119,11 +114,15 @@ export function useAlertsController() {
       const inboxPage = await api<{ items: typeof inbox; next_cursor: string | null }>('notifications?unread=' + unread)
       return { evaluationPage, alertPage, inboxPage }
     }
+    const withNews = scope === 'news'
+    const emptyPage = { items: [], next_cursor: null }
     Promise.all([
-      api<{ items: NewsArticle[]; next_cursor: string | null }>('news?' + query),
-      api<{ items: typeof accounts }>('paper-accounts'),
-      api<{ items: typeof rules }>('alert-rules'),
-      loadAlertState(),
+      withNews ? api<{ items: NewsArticle[]; next_cursor: string | null }>('news?' + query) : Promise.resolve(emptyPage),
+      withNews ? Promise.resolve({ items: [] }) : api<{ items: typeof accounts }>('paper-accounts'),
+      withNews ? Promise.resolve({ items: [] }) : api<{ items: typeof rules }>('alert-rules'),
+      withNews
+        ? Promise.resolve({ evaluationPage: emptyPage, alertPage: emptyPage, inboxPage: emptyPage })
+        : loadAlertState(),
     ])
       .then(([n, a, r, { evaluationPage: e, alertPage: x, inboxPage: i }]) => {
         if (!active) return
@@ -145,7 +144,7 @@ export function useAlertsController() {
     return () => {
       active = false
     }
-  }, [api, onExpired, revision, query, unread])
+  }, [api, onExpired, revision, query, unread, scope])
 
   useEffect(() => {
     if (
@@ -176,10 +175,11 @@ export function useAlertsController() {
   const perStock = PER_STOCK_SOURCES.includes(newsSource)
   const codeValid = /^\d{6}\.(SH|SZ)$/.test(newsCode)
 
+  const showValue = (kind: string, v: string) => (RATIO_KINDS.includes(kind) ? ratioToPercent(v) + '%' : fmt(v))
   const observationText = (o: AlertObservation) =>
-    `${metric(o.kind)} · ${o.instrument ?? 'CNY'} · ${t('m4cObserved')}: ${fmt(o.value)} · ${t('m4cThreshold')}: ${
+    `${metric(o.kind)} · ${o.instrument ?? 'CNY'} · ${t('m4cObserved')}: ${showValue(o.kind, o.value)} · ${t('m4cThreshold')}: ${
       o.comparator === 'gte' ? '≥' : '≤'
-    } ${fmt(o.threshold)}`
+    } ${showValue(o.kind, o.threshold)}`
 
   const actions = createAlertsActions({
     api,
@@ -237,7 +237,7 @@ export function useAlertsController() {
   })
 
   return {
-    t, tf, lang, pageTitle, busy, error, loaded,
+    t, tf, lang, busy, error, loaded,
     fixture, setFixture, newsSource, setNewsSource, newsCode, setNewsCode, importTask,
     asOf, setAsOf, symbolFilter, setSymbolFilter, labelFilter, setLabelFilter,
     articles, newsCursor, accounts, account, setAccount,
@@ -246,7 +246,7 @@ export function useAlertsController() {
     rules, selectedRule, checked, setChecked, choices, setChoices,
     evaluations, evalCursor, alerts, alertCursor, inbox, inboxCursor, unread, setUnread,
     article, setArticle, alert, setAlert, evaluation, setEvaluation,
-    perStock, codeValid, fmt, date, metric, observationText,
+    perStock, codeValid, fmt, date, metric, showValue, observationText,
     ...actions,
   }
 }

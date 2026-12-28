@@ -4,13 +4,22 @@ Runs only during A-share continuous trading hours (Mon-Fri 09:30-11:30, 13:00-15
 unless `force=True` is passed. Uses Tencent's fast single-request batch quote endpoint (`qt.gtimg.cn`),
 applies per-(workspace, trade_date, instrument_id, event_kind) DB deduplication so each alert fires
 at most once per session, and pushes clean WeCom/Feishu Markdown cards via `alert_webhooks`.
+
+Weekday holidays are detected from the quotes themselves: on a closed day every quote still carries
+the previous session's timestamp, so the scan reports `market_closed` instead of replaying old moves.
+
+Move thresholds are main-board baselines scaled by each stock's daily price limit (read from the quote),
+and moves escalate through tiers (move, deep move, limit) so a slide toward limit-down is not silenced
+by the first alert of the day. A watchdog in a separate process reports when scans stop running.
 """
 from __future__ import annotations
 
-from datetime import datetime, time as dtime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, time as dtime, timedelta
 import json
 import logging
 import re
+import threading
 from typing import Callable
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
@@ -23,6 +32,18 @@ import news_entity_linker
 
 LOG = logging.getLogger(__name__)
 SH_TZ = ZoneInfo("Asia/Shanghai")
+QUOTE_MAX_AGE_MINUTES = 10
+MAIN_BOARD_LIMIT_PCT = 10.0
+DEEP_MOVE_FACTOR = 1.75
+# Per direction, higher index = more severe; a tier is pushed only if nothing at or above it fired today.
+TIERS = {
+    "down": ("drop", "drop_deep", "limit_down"),
+    "up": ("surge", "surge_strong", "limit_up"),
+}
+TIER_OF = {kind: (direction, rank) for direction, kinds in TIERS.items() for rank, kind in enumerate(kinds)}
+PRICE_EVENTS = frozenset({"stop_loss", "take_profit", "trailing_stop", "limit_down", "limit_up"})
+WATCHDOG_GRACE_MINUTES = 5
+WATCHDOG_INTERVAL_SECONDS = 60
 
 
 class IntradayScanRequest(BaseModel, extra="forbid"):
@@ -31,6 +52,8 @@ class IntradayScanRequest(BaseModel, extra="forbid"):
     stop_loss_prices: dict[str, float] = Field(default_factory=dict)
     take_profit_prices: dict[str, float] = Field(default_factory=dict)
     auto_cost_stop_loss_pct: float | None = Field(default=None, ge=1.0, le=30.0)
+    trailing_stop_pct: float | None = Field(default=None, ge=1.0, le=30.0)
+    trailing_lookback_days: int = Field(default=20, ge=5, le=120)
     max_codes: int = Field(default=25, ge=1, le=50)
     push_webhook: bool = True
     force: bool = True
@@ -98,6 +121,13 @@ def parse_tencent_qt_payload(raw_text: str) -> list[dict]:
             continue
         if change_pct is None and prev_close and prev_close > 0:
             change_pct = round((price / prev_close - 1.0) * 100.0, 2)
+        stamp = parts[30].strip()
+        quote_at = None
+        if re.fullmatch(r"\d{14}", stamp):
+            try:
+                quote_at = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=SH_TZ).isoformat()
+            except ValueError:
+                quote_at = None
         quotes.append(dict(
             instrument_id=inst_id,
             name=parts[1].strip(),
@@ -107,9 +137,102 @@ def parse_tencent_qt_payload(raw_text: str) -> list[dict]:
             high=_to_float(parts[33]),
             low=_to_float(parts[34]),
             amount_wan=_to_float(parts[37]),
-            quote_time=parts[30].strip() if len(parts) > 30 else "",
+            limit_up=_to_float(parts[47]) if len(parts) > 48 else None,
+            limit_down=_to_float(parts[48]) if len(parts) > 48 else None,
+            quote_time=stamp,
+            quote_at=quote_at,
         ))
     return quotes
+
+
+def board_limit_pct(quote: dict) -> float:
+    """Daily price limit in percent: from the exchange limit price when quoted, else inferred from the code."""
+    prev = quote.get("prev_close")
+    up = quote.get("limit_up")
+    if prev and up and float(prev) > 0 and float(up) > float(prev):
+        return float(round((float(up) / float(prev) - 1.0) * 100.0))
+    m = re.fullmatch(r"CN:(SH|SZ|BJ):(\d{6})", str(quote.get("instrument_id") or ""))
+    if not m:
+        return MAIN_BOARD_LIMIT_PCT
+    market, digits = m.groups()
+    if market == "BJ":
+        return 30.0
+    if digits.startswith(("300", "301", "688", "689")):
+        return 20.0
+    return MAIN_BOARD_LIMIT_PCT
+
+
+def _move_tier(change_pct: float, base_pct: float, limit_pct: float) -> tuple[int, float] | None:
+    """Return (rank, threshold_pct) of the highest percentage tier reached, below the limit tier."""
+    scale = limit_pct / MAIN_BOARD_LIMIT_PCT
+    first = abs(base_pct) * scale
+    deep = first * DEEP_MOVE_FACTOR
+    move = abs(change_pct)
+    if deep < limit_pct - 0.5 and move >= deep:
+        return 1, round(deep, 2)
+    if move >= first:
+        return 0, round(first, 2)
+    return None
+
+
+_HIGHS_CACHE: dict[tuple[str, str, int], float | None] = {}
+_HIGHS_LOCK = threading.Lock()
+
+
+def _fetch_prior_high(inst_id: str, today: str, lookback_days: int, timeout: int = 6) -> float | None:
+    """Highest forward-adjusted daily high over the last `lookback_days` sessions before `today`."""
+    code = _inst_to_qt_code(inst_id)
+    if not code:
+        return None
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,,,{lookback_days + 1},qfq"
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/", "Connection": "close"})
+    with urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    data = (body.get("data") or {}).get(code) or {}
+    bars = data.get("qfqday") or data.get("day") or []
+    highs = [float(b[3]) for b in bars if len(b) > 3 and str(b[0]) < today]
+    return max(highs[-lookback_days:]) if highs else None
+
+
+def fetch_prior_highs(instrument_ids: list[str], today: str, lookback_days: int) -> dict[str, float]:
+    """Prior-session highs for trailing stops, cached per process for the trading day."""
+    missing = [i for i in instrument_ids if (i, today, lookback_days) not in _HIGHS_CACHE]
+
+    def one(inst: str) -> tuple[str, float | None]:
+        try:
+            return inst, _fetch_prior_high(inst, today, lookback_days)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("Trailing-stop history unavailable for %s: %s", inst, exc)
+            return inst, None
+
+    if missing:
+        with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+            fetched = list(pool.map(one, missing))
+        with _HIGHS_LOCK:
+            for key in [k for k in _HIGHS_CACHE if k[1] != today]:
+                del _HIGHS_CACHE[key]
+            for inst, high in fetched:
+                if high is not None:
+                    _HIGHS_CACHE[(inst, today, lookback_days)] = high
+    return {i: h for i in instrument_ids if (h := _HIGHS_CACHE.get((i, today, lookback_days))) is not None}
+
+
+def split_fresh_quotes(quotes: list[dict], now_cn: datetime, *, max_age_minutes: int | None = None) -> tuple[list[dict], list[dict]]:
+    """Split quotes into (fresh, stale): fresh ones are stamped today and, when given, within max_age_minutes."""
+    now_cn = now_cn.astimezone(SH_TZ)
+    fresh: list[dict] = []
+    stale: list[dict] = []
+    for q in quotes:
+        at = datetime.fromisoformat(q["quote_at"]).astimezone(SH_TZ) if q.get("quote_at") else None
+        if (
+            at is None
+            or at.date() != now_cn.date()
+            or (max_age_minutes is not None and now_cn - at > timedelta(minutes=max_age_minutes))
+        ):
+            stale.append(q)
+        else:
+            fresh.append(q)
+    return fresh, stale
 
 
 def fetch_realtime_quotes(instrument_ids: list[str], timeout: int = 10) -> list[dict]:
@@ -263,8 +386,14 @@ def detect_anomalies(
     stop_loss_prices: dict[str, float] | None = None,
     take_profit_prices: dict[str, float] | None = None,
     industry_lookup: Callable[[str, str | None], str | None] | None = None,
+    trailing_stop_pct: float | None = None,
+    prior_highs: dict[str, float] | None = None,
 ) -> list[dict]:
-    """Evaluate real-time quotes against drop/surge/stop-loss/take-profit rules."""
+    """Evaluate quotes against board-scaled move tiers, limit prices, stop-loss/take-profit and trailing stops.
+
+    Per stock and direction only the most severe tier reached is returned. Trailing stops apply to
+    instruments present in `prior_highs`; the peak is the higher of that and today's high.
+    """
     sl_map = _normalize_price_map(stop_loss_prices)
     tp_map = _normalize_price_map(take_profit_prices)
     hits: list[dict] = []
@@ -286,6 +415,7 @@ def detect_anomalies(
             prev_close=q.get("prev_close"),
             change_pct=chg,
             amount_wan=q.get("amount_wan"),
+            limit_pct=board_limit_pct(q),
         )
         sl = sl_map.get(inst)
         if sl is not None and price <= sl:
@@ -293,11 +423,37 @@ def detect_anomalies(
         tp = tp_map.get(inst)
         if tp is not None and price >= tp:
             hits.append(dict(base, event_kind="take_profit", threshold=round(tp, 4)))
-        if chg <= -abs(float(drop_pct)):
-            hits.append(dict(base, event_kind="drop", threshold=round(-abs(float(drop_pct)), 2)))
-        elif chg >= abs(float(surge_pct)):
-            hits.append(dict(base, event_kind="surge", threshold=round(abs(float(surge_pct)), 2)))
+        if trailing_stop_pct and prior_highs and inst in prior_highs:
+            peak = max(float(prior_highs[inst]), float(q.get("high") or 0.0), price)
+            stop = round(peak * (1.0 - float(trailing_stop_pct) / 100.0), 4)
+            if price <= stop:
+                hits.append(dict(base, event_kind="trailing_stop", threshold=stop, peak=round(peak, 4),
+                                 trailing_pct=float(trailing_stop_pct)))
+        limit_up, limit_down = q.get("limit_up"), q.get("limit_down")
+        if limit_down and price <= float(limit_down) + 1e-6:
+            hits.append(dict(base, event_kind="limit_down", threshold=round(float(limit_down), 4)))
+        elif limit_up and price >= float(limit_up) - 1e-6:
+            hits.append(dict(base, event_kind="limit_up", threshold=round(float(limit_up), 4)))
+        elif chg < 0 and (tier := _move_tier(chg, drop_pct, base["limit_pct"])):
+            rank, pct = tier
+            hits.append(dict(base, event_kind=TIERS["down"][rank], threshold=-pct))
+        elif chg > 0 and (tier := _move_tier(chg, surge_pct, base["limit_pct"])):
+            rank, pct = tier
+            hits.append(dict(base, event_kind=TIERS["up"][rank], threshold=pct))
     return hits
+
+
+def escalating_only(hits: list[dict], logged: set[tuple[str, str]]) -> list[dict]:
+    """Drop tiered hits already covered today by an equal or more severe tier in the same direction."""
+    out = []
+    for hit in hits:
+        tier = TIER_OF.get(hit["event_kind"])
+        if tier is not None:
+            direction, rank = tier
+            if any((hit["instrument_id"], kind) in logged for kind in TIERS[direction][rank:]):
+                continue
+        out.append(hit)
+    return out
 
 
 def run_scan(
@@ -310,11 +466,14 @@ def run_scan(
     stop_loss_prices: dict[str, float] | None = None,
     take_profit_prices: dict[str, float] | None = None,
     auto_cost_stop_loss_pct: float | None = None,
+    trailing_stop_pct: float | None = None,
+    trailing_lookback_days: int = 20,
     max_codes: int = 25,
     push_webhook: bool = True,
     force: bool = False,
     now_cn: datetime | None = None,
     quote_fetcher: Callable[[list[str]], list[dict]] | None = None,
+    highs_fetcher: Callable[[list[str], str, int], dict[str, float]] | None = None,
     opener=None,
 ) -> dict:
     """Scan focus stocks during A-share trading hours, dedup alerts per trade day, and push to webhooks."""
@@ -331,15 +490,22 @@ def run_scan(
         )
 
     merged_sl = _normalize_price_map(stop_loss_prices)
-    if auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0:
+    cost_basis: dict[str, dict] = {}
+    if (auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0) or trailing_stop_pct:
         try:
             cost_basis = resolve_paper_cost_basis(db, space, user)
-            factor = max(0.5, 1.0 - float(auto_cost_stop_loss_pct) / 100.0)
-            for inst, info in cost_basis.items():
-                if inst not in merged_sl and info.get("avg_cost", 0) > 0:
-                    merged_sl[inst] = round(float(info["avg_cost"]) * factor, 4)
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("Auto cost stop-loss resolution skipped: %s", exc)
+            LOG.warning("Paper cost basis unavailable: %s", exc)
+    if auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0:
+        factor = max(0.5, 1.0 - float(auto_cost_stop_loss_pct) / 100.0)
+        for inst, info in cost_basis.items():
+            if inst not in merged_sl and info.get("avg_cost", 0) > 0:
+                merged_sl[inst] = round(float(info["avg_cost"]) * factor, 4)
+    # Trailing stops protect positions: paper holdings and stocks the user put explicit lines on.
+    trailing_targets = (
+        set(cost_basis) | set(_normalize_price_map(stop_loss_prices)) | set(_normalize_price_map(take_profit_prices))
+        if trailing_stop_pct else set()
+    )
 
     instruments = collect_monitor_instruments(
         db, space, user,
@@ -359,7 +525,26 @@ def run_scan(
         )
 
     fetcher = quote_fetcher or fetch_realtime_quotes
-    quotes = fetcher(instruments)
+    fetched = fetcher(instruments)
+    in_session = is_a_share_trading_time(dt_cn)
+    quotes, stale = split_fresh_quotes(
+        fetched, dt_cn, max_age_minutes=QUOTE_MAX_AGE_MINUTES if in_session else None
+    )
+    stale_codes = [q["instrument_id"] for q in stale]
+    today = dt_cn.date().isoformat()
+    if fetched and not any((q.get("quote_at") or "")[:10] == today for q in fetched):
+        return dict(
+            status="market_closed",
+            scanned_at=dt_cn.isoformat(),
+            monitored_count=len(instruments),
+            quoted_count=0,
+            last_quote_at=max((q.get("quote_at") or "" for q in fetched), default="") or None,
+            stale_codes=stale_codes,
+            quotes=[],
+            triggered=[],
+            new_alerts=[],
+            webhook_results=[],
+        )
 
     ind_lookup = None
     try:
@@ -368,6 +553,12 @@ def run_scan(
     except Exception:
         ind_lookup = None
 
+    trade_day = dt_cn.date().isoformat()
+    prior_highs: dict[str, float] = {}
+    trailing_quoted = [q["instrument_id"] for q in quotes if q["instrument_id"] in trailing_targets]
+    if trailing_quoted:
+        prior_highs = (highs_fetcher or fetch_prior_highs)(trailing_quoted, trade_day, int(trailing_lookback_days))
+
     triggered = detect_anomalies(
         quotes,
         drop_pct=drop_pct,
@@ -375,11 +566,19 @@ def run_scan(
         stop_loss_prices=merged_sl,
         take_profit_prices=take_profit_prices,
         industry_lookup=ind_lookup,
+        trailing_stop_pct=trailing_stop_pct,
+        prior_highs=prior_highs,
     )
+    logged = {
+        (r.instrument_id, r.event_kind)
+        for r in db.execute(
+            text("SELECT instrument_id, event_kind FROM intraday_alert_logs WHERE workspace_id=:s AND trade_date=CAST(:d AS date)"),
+            dict(s=space, d=trade_day),
+        )
+    }
 
-    trade_day = dt_cn.date().isoformat()
     new_alerts: list[dict] = []
-    for hit in triggered:
+    for hit in escalating_only(triggered, logged):
         inserted_id = db.scalar(
             text("""
                 INSERT INTO intraday_alert_logs
@@ -424,8 +623,89 @@ def run_scan(
         trade_date=trade_day,
         monitored_count=len(instruments),
         quoted_count=len(quotes),
+        stale_codes=stale_codes,
         quotes=quotes,
         triggered=triggered,
         new_alerts=new_alerts,
         webhook_results=webhook_results,
     )
+
+
+def find_stalled_monitors(db, now_utc: datetime) -> list[dict]:
+    """Enabled intraday schedules whose next run is overdue during a trading session.
+
+    The scheduler advances `next_run_at` on every dispatch (inside or outside trading hours), so an
+    overdue value means nothing is dispatching: the coordinator is down or wedged. Failed scans are
+    reported separately by the schedule failure alert.
+    """
+    if not is_a_share_trading_time(now_utc.astimezone(SH_TZ)):
+        return []
+    rows = db.execute(text("""
+        SELECT s.workspace_id, s.next_run_at, s.last_run_at, s.last_outcome,
+               (SELECT max(seen_at) FROM process_heartbeats WHERE kind='coordinator') AS coordinator_seen_at
+        FROM login_summary_schedules s
+        WHERE s.kind='intraday_monitor' AND s.enabled
+          AND s.next_run_at < :cutoff
+    """), dict(cutoff=now_utc - timedelta(minutes=WATCHDOG_GRACE_MINUTES))).all()
+    return [
+        dict(
+            workspace_id=str(r.workspace_id),
+            next_run_at=r.next_run_at,
+            last_run_at=r.last_run_at,
+            last_outcome=r.last_outcome,
+            coordinator_seen_at=r.coordinator_seen_at,
+            checked_at=now_utc,
+            overdue_minutes=int((now_utc - r.next_run_at).total_seconds() // 60),
+        )
+        for r in rows
+    ]
+
+
+def watchdog_tick(engine, *, now_utc: datetime | None = None, opener=None) -> list[dict]:
+    """Record and push at most one stalled-monitor alert per workspace and trading day."""
+    now_utc = now_utc or datetime.now(UTC)
+    trade_day = now_utc.astimezone(SH_TZ).date().isoformat()
+    with engine.begin() as db:
+        stalls = find_stalled_monitors(db, now_utc)
+    fired = []
+    for stall in stalls:
+        alert_webhooks.discard_deferred()
+        with engine.begin() as db:
+            log_id = db.scalar(text("""
+                INSERT INTO intraday_alert_logs
+                    (workspace_id, trade_date, instrument_id, event_kind, name, industry, price, change_pct, threshold)
+                VALUES (:s, CAST(:d AS date), 'SYSTEM', 'monitor_stalled', '', '', 0, 0, :overdue)
+                ON CONFLICT (workspace_id, trade_date, instrument_id, event_kind) DO NOTHING
+                RETURNING id
+            """), dict(s=stall["workspace_id"], d=trade_day, overdue=stall["overdue_minutes"]))
+            if log_id is None:
+                continue
+            alert_webhooks.defer(
+                stall["workspace_id"],
+                lambda ch, s=stall: alert_webhooks.format_monitor_stalled_payload(ch, s),
+                critical=True,
+                label="Monitor watchdog",
+            )
+        outcomes = alert_webhooks.flush_deferred(engine, opener=opener)
+        with engine.begin() as db:
+            db.execute(
+                text("UPDATE intraday_alert_logs SET webhook_results=CAST(:wh AS jsonb) WHERE id=:id"),
+                dict(wh=json.dumps(outcomes, ensure_ascii=False), id=log_id),
+            )
+        fired.append(dict(stall, log_id=str(log_id), webhook_results=outcomes))
+    return fired
+
+
+def start_watchdog(engine) -> threading.Event:
+    """Run the watchdog in a daemon thread of a process other than the coordinator."""
+    stop = threading.Event()
+
+    def run():
+        while not stop.wait(WATCHDOG_INTERVAL_SECONDS):
+            try:
+                watchdog_tick(engine)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("Intraday watchdog tick failed: %s", exc)
+
+    threading.Thread(target=run, name="qa-intraday-watchdog", daemon=True).start()
+    return stop

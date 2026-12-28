@@ -44,7 +44,9 @@ def test_webhook_ssrf_guard_and_channel_formatters():
         observed_at="2024-03-01T15:00:00+08:00", synthetic=False,
     )
     wc = alert_webhooks.format_payload("wecom", event)
-    assert wc["msgtype"] == "markdown" and "CN:SZ:000001" in wc["markdown"]["content"]
+    assert wc["msgtype"] == "markdown"
+    assert "**监控对象**：000001（真实 A 股）" in wc["markdown"]["content"]
+    assert "CN:SZ:" not in wc["markdown"]["content"]
     fs = alert_webhooks.format_payload("feishu", event)
     assert fs["msgtype"] == "text" and "平安银行突破" in fs["content"]["text"]
     gn = alert_webhooks.format_payload("generic", event)
