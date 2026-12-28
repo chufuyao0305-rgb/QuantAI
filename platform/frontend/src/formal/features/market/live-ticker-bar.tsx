@@ -106,7 +106,7 @@ export function LiveTickerBar({ defaultSymbols = '' }: { defaultSymbols?: string
           {statusTag}
           {frame && (
             <Tag color={frame.mode === 'live' ? 'volcano' : 'blue'}>
-              {frame.mode === 'live' ? (zh ? '智兔实时' : 'Zhitu Live') : zh ? 'PIT 湖快照' : 'PIT Snapshot'}
+              {frame.mode === 'live' ? (zh ? '腾讯实时' : 'Tencent Live') : zh ? 'PIT 湖快照' : 'PIT Snapshot'}
             </Tag>
           )}
         </Space>
@@ -169,8 +169,8 @@ export function LiveTickerBar({ defaultSymbols = '' }: { defaultSymbols?: string
       ) : (
         <div className="qa-dim qa-small">
           {zh
-            ? '点击「开启 SSE 推送」通过 /api/v1/market/quotes/stream 持续接收行情帧（无实网 token 时自动降级到本地 PIT 数据湖快照）。'
-            : 'Click Start SSE to stream frames from /api/v1/market/quotes/stream (auto-falls back to local PIT lake snapshot offline).'}
+            ? '点击「开启 SSE 推送」通过 /api/v1/market/quotes/stream 持续接收行情帧（开启实网时直连腾讯实时行情，否则使用本地 PIT 数据湖快照）。'
+            : 'Click Start SSE to stream frames from /api/v1/market/quotes/stream (uses Tencent live quotes when Live is on, otherwise local PIT lake snapshot).'}
         </div>
       )}
     </Panel>

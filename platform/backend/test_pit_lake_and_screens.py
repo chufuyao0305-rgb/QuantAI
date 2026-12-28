@@ -412,3 +412,97 @@ def test_default_as_of_anchors_to_latest_tdx_day_and_snapshot_valuations_pit(tmp
     by_id_after = {r["instrument_id"]: r for r in panel_after["items"]}
     assert by_id_after["CN:SH:600519"]["pe_ttm"] == pytest.approx(22.5)
 
+
+def test_data_center_canonical_codes_gap_ranges_stats_and_hfq_cross_section(tmp_path, monkeypatch):
+    """Regression suite for Data Center audit fixes:
+    1. Code normalization prevents split keys (000001.SZ -> CN:SZ:000001).
+    2. Disjoint sync windows preserve interior missing ranges (no gap masking) & empty fetches do not mark covered.
+    3. stats() accurately counts TDX day partitions & never counts _market_meta.json as a ghost instrument.
+    4. sync_market_tdx_range never writes today's live snapshot valuation into historical partitions.
+    5. Cross-section technical returns apply hfq adjustment on ex-dividend days.
+    """
+    import astock_market
+    import pit_lake_reference
+    import pit_lake_jobs
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    pit_lake_engine.invalidate_cross_section_cache()
+
+    # 1. Canonical normalization & disjoint range tracking
+    assert pit_lake.canonical_instrument_id("000001.SZ") == "CN:SZ:000001"
+    assert pit_lake.canonical_instrument_id("sh.600519") == "CN:SH:600519"
+    assert pit_lake.canonical_instrument_id("BJ920001") == "CN:BJ:920001"
+
+    def fake_fetch(inst, s, e):
+        assert inst == "CN:SZ:000001"
+        if s == date(2025, 3, 1):
+            return []  # Empty fetch must NOT mark [2025-03-01, 2025-03-10] covered
+        return [dict(instrument_id=inst, date=s.isoformat(), open=10.0, high=10.2, low=9.8, close=10.0, volume=1000.0)]
+
+    # Sync June first, then January -> interior Feb-May gap must remain detectable
+    res1 = pit_lake_engine.sync_universe_incremental(["000001.SZ"], date(2025, 6, 1), date(2025, 6, 10), fetch_bars=fake_fetch)
+    assert res1["synced"] == 1 and res1["rows_written"] == 1
+    assert pit_lake.bars_path("CN:SZ:000001").exists()
+    assert not pit_lake.bars_path("000001.SZ").exists()
+
+    res2 = pit_lake_engine.sync_universe_incremental(["000001.SZ"], date(2025, 1, 1), date(2025, 1, 10), fetch_bars=fake_fetch)
+    assert res2["synced"] == 1
+    plan = pit_lake_engine.build_sync_plan(["000001.SZ"], date(2025, 1, 1), date(2025, 6, 10))
+    assert plan["items"][0]["instrument_id"] == "CN:SZ:000001"
+    assert plan["items"][0]["missing_ranges"] == [["2025-01-11", "2025-05-31"]]
+
+    # Empty fetch does not falsely mark window covered
+    res_empty = pit_lake_engine.sync_universe_incremental(["000001.SZ"], date(2025, 3, 1), date(2025, 3, 10), fetch_bars=fake_fetch)
+    assert res_empty["empty_count"] == 1 and res_empty["synced"] == 0
+    plan_after_empty = pit_lake_engine.build_sync_plan(["000001.SZ"], date(2025, 3, 1), date(2025, 3, 10))
+    assert plan_after_empty["needs_sync"] == 1
+
+    # 2. Historical TDX sync must NOT write today's live valuation snapshot into historical date partitions
+    hist_days = [date(2024, 5, 6), date(2024, 5, 7), date(2024, 5, 8)]
+
+    def fake_tdx(day, a_shares_only=True):
+        # 50% stock split / ex-dividend on 2024-05-07: prior close 20.0, exchange prev_close 10.0, close 10.0 (true return = 0%)
+        if day == hist_days[0]:
+            return [dict(instrument_id="CN:SH:600519", date=day.isoformat(), name="贵州茅台", prev_close=20.0,
+                         open=20.0, high=20.0, low=20.0, close=20.0, volume=100.0, amount=2000.0)]
+        return [dict(instrument_id="CN:SH:600519", date=day.isoformat(), name="贵州茅台", prev_close=10.0,
+                     open=10.0, high=10.0, low=10.0, close=10.0, volume=200.0, amount=2000.0)]
+
+    monkeypatch.setattr(astock_market, "tdx_daily_package", fake_tdx)
+    monkeypatch.setattr(astock_market, "market_snapshot", lambda board="all": [
+        dict(instrument_id="CN:SH:600519", name="贵州茅台", price=1500.0, pe_ttm=25.0, pb=8.0, suspended=False)
+    ])
+    sync_res = pit_lake_engine.sync_market_tdx_range(hist_days[0], hist_days[-1], refresh_meta=True)
+    assert sync_res["valuations_written"] == 0, "Historical sync must NOT write today's live PE/PB into past dates"
+    assert sync_res["reference_rebuilt"] is True
+
+    # 3. stats() accurately counts TDX partitions & excludes _market_meta.json as a ghost instrument
+    st = pit_lake.stats()
+    assert st["tdx_day_files"] == 3
+    assert st["tdx_bar_rows"] == 3
+    assert st["instrument_count"] == 2  # CN:SZ:000001 + CN:SH:600519 (NOT 3 with ghost _market_meta)
+    assert all(item["instrument"] is not None for item in st["instruments"])
+
+    # 4. Ex-dividend day cross-section return_1 must be ~0.0 (hfq-adjusted), NOT -0.5
+    panel = pit_lake_engine.query_lake_cross_section(as_of=hist_days[1])
+    by_id = {r["instrument_id"]: r for r in panel["items"]}
+    assert by_id["CN:SH:600519"]["close"] == pytest.approx(10.0)
+    assert by_id["CN:SH:600519"]["return_1"] == pytest.approx(0.0, abs=1e-5)
+
+    # 5. Health report & async job runner
+    health = pit_lake_engine.lake_health_report()
+    assert health["tdx_day_files"] == 3
+    assert health["reference"] is not None
+
+    job = pit_lake_jobs.submit_job("ws-1", "u-1", "rebuild_reference", {})
+    assert job["kind"] == "rebuild_reference"
+    # Wait briefly for background thread to finish
+    import time
+    for _ in range(40):
+        jobs = pit_lake_jobs.list_jobs("ws-1")
+        if jobs and jobs[0]["status"] in ("succeeded", "failed"):
+            break
+        time.sleep(0.05)
+    assert jobs[0]["status"] == "succeeded"
+
+

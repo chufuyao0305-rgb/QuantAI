@@ -126,7 +126,7 @@ export function TasksTable({
           render: (_v, item) => <span className="qa-mono qa-small">{renderTaskSummary(item, t)}</span>,
         },
         {
-          title: tf('ui.status'),
+          title: tf('ui.errorCode'),
           dataIndex: 'error_code',
           width: 170,
           render: (v: string | null) =>

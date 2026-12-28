@@ -7,6 +7,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Table, Space, Input, Select, Alert } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Strategy, fmtCnTime, short, term } from '../shared'
+import { DailySignalsPanel } from './daily-signals-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -377,6 +378,7 @@ export function StrategiesListPage() {
             )}
           </Panel>
         )}
+        <DailySignalsPanel />
       </Guard>
     </FormalPage>
   )

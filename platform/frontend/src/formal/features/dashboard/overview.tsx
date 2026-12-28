@@ -6,6 +6,7 @@ import { Button, Alert, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { useNavigate, Link } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
+import { MarketRegimeStrip } from './market-regime-strip'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -116,6 +117,7 @@ export function DashboardPage() {
         </>
       }
     >
+      {can('market.read') && <MarketRegimeStrip />}
       {canSummary && (
         <Guard perm="analyses.submit">
           <Loadable loading={summary.loading} error={summary.error} reload={summary.reload}>

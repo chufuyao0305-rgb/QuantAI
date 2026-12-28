@@ -20,8 +20,10 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date
 import math
+import os
 from pathlib import Path
 from typing import Iterable
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -190,9 +192,10 @@ def save_quarter_rows(year: int, quarter: int, rows: list[dict], *, merge: bool 
     ])
     table = pa.Table.from_pylist(ordered, schema=schema)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(".parquet.tmp")
+    tmp = target.with_suffix(f".parquet.{os.getpid()}.{uuid4().hex[:8]}.tmp")
     pq.write_table(table, tmp, compression="snappy")
-    tmp.replace(target)
+    os.replace(tmp, target)
+    pit_lake.write_generation += 1
     return len(ordered)
 
 
@@ -680,7 +683,8 @@ def sync_quarters_eastmoney(
                 cfps = _num(r.get("MGJYXJJE"))
 
                 np_margin = round(net_p / rev, 6) if (net_p is not None and rev is not None and abs(rev) > 1e-6) else None
-                cfo_to_np = round(cfps / eps, 6) if (cfps is not None and eps is not None and abs(eps) > 1e-6) else None
+                # Avoid sign inversion on loss-making stocks where eps < 0 flips cfps/eps sign
+                cfo_to_np = round(cfps / eps, 6) if (cfps is not None and eps is not None and eps > 1e-6) else None
 
                 debt_pct = _num(bal.get("DEBT_ASSET_RATIO"))
                 debt_ratio = round(debt_pct / 100.0, 6) if (debt_pct is not None and 0.0 <= debt_pct <= 250.0) else None

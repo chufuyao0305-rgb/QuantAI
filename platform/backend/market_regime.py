@@ -16,9 +16,21 @@ from __future__ import annotations
 from datetime import date as _date
 import logging
 import math
+import os
 from pathlib import Path
+import threading
+import time
 
 LOG = logging.getLogger(__name__)
+
+_REGIME_CACHE_TTL = float(os.environ.get("QUANTAI_REGIME_CACHE_TTL_SEC", "3600"))
+_regime_lock = threading.Lock()
+_regime_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def clear_cache() -> None:
+    with _regime_lock:
+        _regime_cache.clear()
 
 TIMING_BENCHMARKS = (("000300", "沪深300"), ("000905", "中证500"))
 TIMING_MIN_EQUITY_POS = 0.0    # No forced equity floor (validated by 11y backtest: 0..95% outperforms 25..95%)
@@ -329,17 +341,36 @@ def get_market_regime(as_of: str | None = None) -> dict | None:
     """Fetch full-market overview from the local PIT lake and attach slow-variable timing signal."""
     try:
         import market_overview
-        as_of_dt = _date.fromisoformat(str(as_of)[:10]) if as_of else None
+        import pit_lake
+        import pit_lake_engine
+
+        as_of_key = str(as_of)[:10] if as_of else None
+        root = pit_lake.lake_root()
+        sig = pit_lake_engine._lake_signature(root)
+        cache_key = (str(root), sig, as_of_key)
+        if _REGIME_CACHE_TTL > 0:
+            with _regime_lock:
+                cached = _regime_cache.get(cache_key)
+                if cached is not None and (time.monotonic() - cached[0]) < _REGIME_CACHE_TTL:
+                    return cached[1]
+
+        as_of_dt = _date.fromisoformat(as_of_key) if as_of_key else None
         overview = market_overview.lake_overview(as_of=as_of_dt, top_n=5)
         if not overview or not (overview.get("breadth") or {}).get("active_count"):
             return None
         res = compute_market_regime(overview)
         try:
-            timing = compute_slow_timing(as_of=res.get("as_of") or as_of)
+            timing = compute_slow_timing(as_of=res.get("as_of") or as_of_key)
             if timing:
                 res["timing"] = timing
         except Exception as t_exc:  # noqa: BLE001
             LOG.warning("Failed to compute slow timing signal: %s", t_exc)
+
+        if _REGIME_CACHE_TTL > 0:
+            with _regime_lock:
+                if len(_regime_cache) > 64:
+                    _regime_cache.clear()
+                _regime_cache[cache_key] = (time.monotonic(), res)
         return res
     except Exception as exc:  # noqa: BLE001
         LOG.warning("Failed to compute market regime: %s", exc)

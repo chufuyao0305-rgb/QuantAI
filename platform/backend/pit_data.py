@@ -117,23 +117,8 @@ def universe(token, reserve):
 
 
 def listing_date(code, token, reserve):
-    """Listing date (od) for one security, or None when unavailable."""
-    reserve()
-    _, _, bare = snapshots.zhitu_identity(code)
-    payload = _get_json(f"/hs/instrument/{bare}", token)
-    if isinstance(payload, list) and len(payload) == 1:
-        payload = payload[0]
-    if not isinstance(payload, dict):
-        raise snapshots.InvalidSample("ONLINE_RESPONSE_REJECTED")
-    od = payload.get("od")
-    if od is None:
-        return None
-    if not isinstance(od, str):
-        raise snapshots.InvalidSample("ONLINE_RESPONSE_REJECTED")
-    try:
-        return date.fromisoformat(od)
-    except ValueError:
-        raise snapshots.InvalidSample("ONLINE_RESPONSE_REJECTED") from None
+    """Listing date lookup without Zhitu API; falls back to baostock ipo_date in prepare()."""
+    return None
 
 
 def daily(code, start, end, reserve):
@@ -157,18 +142,19 @@ def adjust_factors(code, reserve):
 
 
 def fundamentals(code, token, reserve):
-    """Statements (disclosed_at=plrq) and indicators (disclosed_at=None) for one security."""
+    """PIT quarterly fundamentals from local Eastmoney/Baostock fundamentals lake (no Zhitu API)."""
+    import pit_fundamentals_lake
     instrument, _, _ = snapshots.zhitu_identity(code)
+    lake_rows = pit_fundamentals_lake.read_history_pit(instrument, date.today().isoformat(), limit=32)
     rows = []
-    for kind, statements in zhitu_fundamentals.statements(code, token, reserve).items():
-        for row in statements:
-            rows.append(dict(instrument=instrument, kind=kind,
-                             report_period=row["report_period"], disclosed_at=row["disclosed_at"],
-                             payload=json.dumps(row, ensure_ascii=False, sort_keys=True)))
-    for row in zhitu_fundamentals.indicators(code, token, reserve):
-        rows.append(dict(instrument=instrument, kind=row["kind"],
-                         report_period=row["report_period"], disclosed_at=None,
-                         payload=json.dumps(row, ensure_ascii=False, sort_keys=True)))
+    for row in lake_rows:
+        rows.append(dict(
+            instrument=instrument,
+            kind="quarterly_report",
+            report_period=row.get("report_period"),
+            disclosed_at=row.get("disclosed_at"),
+            payload=json.dumps(row, ensure_ascii=False, sort_keys=True),
+        ))
     return rows
 
 
@@ -259,8 +245,6 @@ def prepare(codes, start, end, token=None, reserve=None, with_listing=True, with
         raise snapshots.InvalidSample("PIT_UNIVERSE_SIZE_INVALID")
     if not 0 <= (end - start).days < MAX_PIT_DAYS:
         raise snapshots.InvalidSample("PIT_WINDOW_INVALID")
-    if token is None and (with_fundamentals or with_listing):
-        token = load_token()
     budget = dict(used=0, cache_hits=0)
     custom_reserve = reserve
 

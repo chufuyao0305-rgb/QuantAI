@@ -25,12 +25,62 @@ import pyarrow.parquet as pq
 
 import pit_lake
 
-_CS_CACHE_TTL = float(os.environ.get("QUANTAI_LAKE_CACHE_TTL_SEC", "30"))
+_CS_CACHE_TTL = float(os.environ.get("QUANTAI_LAKE_CACHE_TTL_SEC", "3600"))
 _cs_lock = threading.Lock()
 _cs_cache: dict[tuple, tuple[float, dict]] = {}
-_SIG_TTL = float(os.environ.get("QUANTAI_LAKE_SIG_TTL_SEC", "2"))
+_SIG_TTL = float(os.environ.get("QUANTAI_LAKE_SIG_TTL_SEC", "5"))
 _sig_lock = threading.Lock()
 _sig_cache: dict[str, tuple[float, int, tuple[int, int]]] = {}
+
+
+def _select_partition_files(
+    directory: Path,
+    prefix: str,
+    *,
+    min_ymd: str | None = None,
+    max_ymd: str | None = None,
+    max_recent: int | None = None,
+) -> list[str]:
+    """Prune daily full-market partition Parquet files by filename date (`<prefix>YYYYMMDD.parquet`).
+
+    Always preserves any non-partitioned per-instrument Parquet files in `directory` so unit
+    fixtures and legacy single-stock files stay 100% intact.
+    """
+    expected_len = len(prefix) + 8 + len(".parquet")
+    other_files: list[str] = []
+    dated_files: list[tuple[str, str]] = []
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".parquet"):
+                    continue
+                full = str(directory / name).replace("\\", "/")
+                if name.startswith(prefix) and len(name) == expected_len:
+                    ymd = name[len(prefix): len(prefix) + 8]
+                    if ymd.isdigit():
+                        if min_ymd is not None and ymd < min_ymd:
+                            continue
+                        if max_ymd is not None and ymd > max_ymd:
+                            continue
+                        dated_files.append((ymd, full))
+                        continue
+                other_files.append(full)
+    except OSError:
+        return []
+    dated_files.sort(key=lambda item: item[0])
+    if max_recent is not None and len(dated_files) > max_recent:
+        dated_files = dated_files[-max_recent:]
+    return other_files + [path for _, path in dated_files]
+
+
+def _duckdb_parquet_source(directory: Path, files: list[str]) -> str:
+    """Format a DuckDB `read_parquet(...)` first-argument SQL literal."""
+    if not files:
+        glob_path = str(directory / "*.parquet").replace("\\", "/").replace("'", "''")
+        return f"'{glob_path}'"
+    quoted = ",".join("'" + p.replace("'", "''") + "'" for p in files)
+    return f"[{quoted}]"
 
 
 def _bars_signature(bars_dir: Path) -> tuple[int, int]:
@@ -215,6 +265,47 @@ def _load_meta_map(root: Path) -> dict[str, dict]:
     return out
 
 
+def _load_adj_events_polars(root: Path):
+    """Load hfq adjustment events as a sorted Polars DataFrame `(instrument_id, date, hfq_factor)` if available."""
+    if pl is None:
+        return None
+    adj_path = root / "reference" / "adj_events.parquet"
+    if not adj_path.exists():
+        return None
+    try:
+        ev = pl.read_parquet(adj_path, columns=["instrument_id", "ex_date", "hfq_factor"])
+        if ev.height == 0:
+            return None
+        return (
+            ev.with_columns(
+                pl.col("instrument_id").cast(pl.Utf8),
+                pl.col("ex_date").cast(pl.Utf8).str.slice(0, 10).alias("date"),
+                pl.col("hfq_factor").cast(pl.Float64),
+            )
+            .select(["instrument_id", "date", "hfq_factor"])
+            .sort(["instrument_id", "date"])
+        )
+    except Exception:
+        return None
+
+
+def _effective_trade_date(root: Path, as_of_iso: str) -> str:
+    """Snap `as_of_iso` to the latest trading session `<= as_of_iso` when reference calendar exists."""
+    cal_path = root / "reference" / "calendar.parquet"
+    if not cal_path.exists():
+        return as_of_iso
+    try:
+        import bisect
+        import pit_lake_reference
+        cal = pit_lake_reference.load_calendar()
+        if not cal:
+            return as_of_iso
+        idx = bisect.bisect_right(cal, as_of_iso)
+        return cal[idx - 1] if idx > 0 else as_of_iso
+    except Exception:
+        return as_of_iso
+
+
 def _compute_metrics_polars(
     bars_df,
     as_of_iso: str,
@@ -222,8 +313,11 @@ def _compute_metrics_polars(
     val_map: dict[str, dict],
     fund_map: dict[str, dict],
     industry_lookup: Callable[[str, str], str | None] | None = None,
+    *,
+    adj_events_df=None,
+    effective_trade_iso: str | None = None,
 ) -> list[dict]:
-    """Vectorized cross-sectional factor computation using Polars."""
+    """Vectorized cross-sectional factor computation using Polars (with hfq-adjusted returns/technicals)."""
     assert pl is not None
     if bars_df.height == 0:
         return []
@@ -239,6 +333,9 @@ def _compute_metrics_polars(
     ]
     if "amount" in bars_df.columns:
         cols_to_cast.append(pl.col("amount").cast(pl.Float64))
+    has_prio = "_source_prio" in bars_df.columns
+    if has_prio:
+        cols_to_cast.append(pl.col("_source_prio").cast(pl.Int32))
     df = (
         bars_df.with_columns(*cols_to_cast)
         # TDX day packages carry suspended symbols as open/high/low=0 with the prior close.
@@ -247,21 +344,40 @@ def _compute_metrics_polars(
             & (pl.col("close") > 0)
             & (pl.col("open").is_null() | (pl.col("open") > 0))
         )
-        .unique(subset=["instrument_id", "date"], keep="last")
-        .sort(["instrument_id", "date"])
     )
     if df.height == 0:
         return []
+    # Deterministic deduplication: TDX official daily partitions (_source_prio=2) win over per-stock files (1).
+    if has_prio:
+        df = df.sort(["instrument_id", "date", "_source_prio"]).unique(
+            subset=["instrument_id", "date"], keep="last"
+        ).sort(["instrument_id", "date"])
+    else:
+        df = df.unique(subset=["instrument_id", "date"], keep="last").sort(["instrument_id", "date"])
 
-    # Compute rolling technical indicators per instrument strictly causally.
+    # Apply point-in-time backward-adjust (hfq) factor for causal return / MA / RSI / volatility calculation
+    # so ex-dividend/split days do not inject artificial return crashes. Raw `close` is preserved for display.
+    if adj_events_df is not None and adj_events_df.height > 0:
+        df = df.join_asof(
+            adj_events_df,
+            on="date",
+            by="instrument_id",
+            strategy="backward",
+        ).with_columns(
+            (pl.col("close") * pl.col("hfq_factor").fill_null(1.0)).alias("_adj_close")
+        )
+    else:
+        df = df.with_columns(pl.col("close").alias("_adj_close"))
+
+    # Compute rolling technical indicators per instrument strictly causally on adjusted close.
     df = df.with_columns(
-        (pl.col("close") / pl.col("close").shift(1).over("instrument_id") - 1.0).alias("return_1"),
-        (pl.col("close") / pl.col("close").shift(5).over("instrument_id") - 1.0).alias("return_5"),
-        (pl.col("close") / pl.col("close").shift(20).over("instrument_id") - 1.0).alias("return_20"),
-        pl.col("close").rolling_mean(window_size=5).over("instrument_id").alias("ma_5"),
-        pl.col("close").rolling_mean(window_size=20).over("instrument_id").alias("ma_20"),
+        (pl.col("_adj_close") / pl.col("_adj_close").shift(1).over("instrument_id") - 1.0).alias("return_1"),
+        (pl.col("_adj_close") / pl.col("_adj_close").shift(5).over("instrument_id") - 1.0).alias("return_5"),
+        (pl.col("_adj_close") / pl.col("_adj_close").shift(20).over("instrument_id") - 1.0).alias("return_20"),
+        pl.col("_adj_close").rolling_mean(window_size=5).over("instrument_id").alias("ma_5"),
+        pl.col("_adj_close").rolling_mean(window_size=20).over("instrument_id").alias("ma_20"),
         pl.col("volume").rolling_mean(window_size=5).over("instrument_id").alias("vol_ma_5"),
-        (pl.col("close") - pl.col("close").shift(1).over("instrument_id")).alias("_diff"),
+        (pl.col("_adj_close") - pl.col("_adj_close").shift(1).over("instrument_id")).alias("_diff"),
     ).with_columns(
         pl.col("return_1").rolling_std(window_size=5).over("instrument_id").alias("volatility_5"),
         (pl.col("volume") / pl.col("vol_ma_5")).alias("volume_ratio_5"),
@@ -283,7 +399,10 @@ def _compute_metrics_polars(
     # Latest row per instrument up to as_of_iso.
     latest = df.group_by("instrument_id", maintain_order=True).last()
     rows = latest.to_dicts()
-    return _attach_metadata(rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+    return _attach_metadata(
+        rows, as_of_iso, meta_map, val_map, fund_map, industry_lookup,
+        effective_trade_iso=effective_trade_iso or as_of_iso,
+    )
 
 
 def _compute_metrics_python(
@@ -387,7 +506,10 @@ def _attach_metadata(
     val_map: dict[str, dict],
     fund_map: dict[str, dict],
     industry_lookup: Callable[[str, str], str | None] | None,
+    *,
+    effective_trade_iso: str | None = None,
 ) -> list[dict]:
+    trade_anchor = effective_trade_iso or as_of_iso
     out: list[dict] = []
     for row in latest_rows:
         inst = str(row["instrument_id"])
@@ -403,9 +525,9 @@ def _attach_metadata(
         fund = fund_map.get(inst, {})
         day_name = row.get("day_name")
         is_st = bool(val.get("is_st")) or ("ST" in str(day_name or meta.get("name") or "").upper())
-        # Suspended if the latest bar date lags behind as_of_iso or explicit tradestatus == 0.
+        # Suspended if latest bar date lags behind the effective trading session or explicit tradestatus == 0.
         tradestatus = val.get("tradestatus")
-        suspended = (str(tradestatus) == "0") or (str(row["date"])[:10] < as_of_iso)
+        suspended = (str(tradestatus) == "0") or (str(row["date"])[:10] < trade_anchor)
         amount = row.get("amount")
         if amount is None and row.get("close") and row.get("volume"):
             amount = float(row["close"]) * float(row["volume"])
@@ -462,11 +584,15 @@ def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: s
     if not val_dir.exists() or not any(val_dir.glob("*.parquet")):
         return {}
     if duckdb is not None:
-        glob_path = str(val_dir / "*.parquet").replace("\\", "/")
+        as_of_ymd = as_of_iso.replace("-", "")[:8]
+        # Prune to latest 30 daily full-market partitions <= as_of (plus any per-stock files)
+        # instead of scanning & window-sorting 5+ years of daily snapshots on every cold query.
+        selected = _select_partition_files(val_dir, "_snapshot_val_", max_ymd=as_of_ymd, max_recent=30)
+        source_sql = _duckdb_parquet_source(val_dir, selected)
         con = duckdb.connect()
         try:
             schema_rows = con.execute(
-                f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+                f"DESCRIBE SELECT * FROM read_parquet({source_sql}, union_by_name=true)"
             ).fetchall()
             cols_set = {str(r[0]) for r in schema_rows}
             if "instrument_id" in cols_set and "instrument" in cols_set:
@@ -487,7 +613,7 @@ def _read_latest_valuations_duckdb(val_dir: Path, as_of_iso: str, instruments: s
                 SELECT * EXCLUDE (rn) FROM (
                     SELECT *, {inst_expr} AS _inst_id,
                            ROW_NUMBER() OVER (PARTITION BY {inst_expr} ORDER BY date DESC) AS rn
-                    FROM read_parquet('{glob_path}', union_by_name=true)
+                    FROM read_parquet({source_sql}, union_by_name=true)
                     {where}
                 ) WHERE rn = 1
             """
@@ -601,6 +727,7 @@ def query_lake_cross_section(
     instruments: list[str] | None = None,
     lookback_days: int = 60,
     industry_lookup: Callable[[str, str], str | None] | None = None,
+    include_fundamentals: bool = True,
 ) -> dict:
     """Query the local PIT Parquet lake and compute cross-sectional metrics as of `as_of`."""
     root = pit_lake.lake_root()
@@ -614,7 +741,11 @@ def query_lake_cross_section(
     sig = _lake_signature(root)
     as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
     inst_key = tuple(sorted(str(x) for x in instruments)) if instruments else None
-    cache_key = (str(root), sig, as_of_key, inst_key, int(lookback_days), id(effective_lookup) if effective_lookup is not None else 0)
+    cache_key = (
+        str(root), sig, as_of_key, inst_key, int(lookback_days),
+        id(effective_lookup) if effective_lookup is not None else 0,
+        bool(include_fundamentals),
+    )
     if _CS_CACHE_TTL > 0:
         with _cs_lock:
             cached = _cs_cache.get(cache_key)
@@ -627,6 +758,7 @@ def query_lake_cross_section(
                 instruments=instruments,
                 lookback_days=lookback_days,
                 industry_lookup=effective_lookup,
+                include_fundamentals=include_fundamentals,
             )
             if len(_cs_cache) > 64:
                 _cs_cache.clear()
@@ -638,6 +770,7 @@ def query_lake_cross_section(
         instruments=instruments,
         lookback_days=lookback_days,
         industry_lookup=effective_lookup,
+        include_fundamentals=include_fundamentals,
     )
 
 
@@ -648,6 +781,7 @@ def _compute_lake_cross_section(
     instruments: list[str] | None = None,
     lookback_days: int = 60,
     industry_lookup: Callable[[str, str], str | None] | None = None,
+    include_fundamentals: bool = True,
 ) -> dict:
     bars_dir = root / "bars"
     caps = engine_capabilities()
@@ -679,15 +813,19 @@ def _compute_lake_cross_section(
     min_iso = (as_of_date - timedelta(days=max(lookback_days, 45))).isoformat()
 
     val_map = _read_latest_valuations_duckdb(root / "valuations", as_of_iso, inst_set)
-    fund_map = _read_latest_fundamentals_pit(root / "fundamentals", as_of_iso, inst_set)
+    fund_map = _read_latest_fundamentals_pit(root / "fundamentals", as_of_iso, inst_set) if include_fundamentals else {}
+    effective_trade_iso = _effective_trade_date(root, as_of_iso)
 
-    glob_path = str(bars_dir / "*.parquet").replace("\\", "/")
+    min_ymd = min_iso.replace("-", "")[:8]
+    as_of_ymd = as_of_iso.replace("-", "")[:8]
+    selected_bars = _select_partition_files(bars_dir, "_tdx_day_", min_ymd=min_ymd, max_ymd=as_of_ymd)
+    bars_source_sql = _duckdb_parquet_source(bars_dir, selected_bars)
 
     if duckdb is not None and pl is not None:
         con = duckdb.connect()
         try:
             schema_rows = con.execute(
-                f"DESCRIBE SELECT * FROM read_parquet('{glob_path}', union_by_name=true)"
+                f"DESCRIBE SELECT * FROM read_parquet({bars_source_sql}, union_by_name=true)"
             ).fetchall()
             cols = {str(r[0]) for r in schema_rows}
             if "instrument_id" in cols and "instrument" in cols:
@@ -734,14 +872,18 @@ def _compute_lake_cross_section(
                     close,
                     {vol_expr} AS volume,
                     {amt_expr} AS amount,
-                    {name_expr} AS day_name
-                FROM read_parquet('{glob_path}', union_by_name=true)
+                    {name_expr} AS day_name,
+                    CASE WHEN filename LIKE '%_tdx_day_%' THEN 2 ELSE 1 END AS _source_prio
+                FROM read_parquet({bars_source_sql}, union_by_name=true, filename=true)
                 {where}
             """
-            cur = con.execute(sql, params)
-            arrow_tbl = cur.to_arrow_table() if hasattr(cur, "to_arrow_table") else cur.fetch_arrow_table()
+            arrow_tbl = con.sql(sql, params=params).to_arrow_table()
             bars_df = pl.from_arrow(arrow_tbl)
-            items = _compute_metrics_polars(bars_df, as_of_iso, meta_map, val_map, fund_map, industry_lookup)
+            adj_df = _load_adj_events_polars(root)
+            items = _compute_metrics_polars(
+                bars_df, as_of_iso, meta_map, val_map, fund_map, industry_lookup,
+                adj_events_df=adj_df, effective_trade_iso=effective_trade_iso,
+            )
             return dict(
                 engine="duckdb+polars",
                 as_of=as_of_iso,
@@ -861,30 +1003,52 @@ def cross_section_from_rows(
     return dict(engine=caps["primary"], as_of=as_of_iso, total_scanned=len(items), items=items)
 
 
+def _combined_bar_meta(inst: str, bulk_meta: dict[str, dict]) -> dict:
+    """Merge bulk `_market_meta.json` and per-instrument meta for gap planning."""
+    base = dict(bulk_meta.get(inst) or {})
+    per = pit_lake.read_meta(inst)
+    if per:
+        base.update(per)
+    return base
+
+
 def build_sync_plan(
     codes: list[str],
     start_date: date,
     end_date: date,
 ) -> dict:
     """Inspect the local PIT lake and compute per-instrument incremental missing ranges."""
+    bulk_meta = _load_meta_map(pit_lake.lake_root())
     plan_items = []
     up_to_date = 0
     needs_sync = 0
-    for code in codes:
-        meta = pit_lake.read_meta(code)
-        gaps = pit_lake.missing_ranges(meta.get("bars_min"), meta.get("bars_max"), start_date, end_date)
+    seen: set[str] = set()
+    for raw_code in codes:
+        code = pit_lake.canonical_instrument_id(raw_code)
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        meta = _combined_bar_meta(code, bulk_meta)
+        gaps = pit_lake.missing_ranges(
+            meta.get("bars_min"),
+            meta.get("bars_max"),
+            start_date,
+            end_date,
+            covered_ranges=meta.get("bars_ranges"),
+        )
         if not gaps:
             up_to_date += 1
         else:
             needs_sync += 1
         plan_items.append(dict(
             instrument_id=code,
+            input_code=raw_code,
             cached_min=meta.get("bars_min"),
             cached_max=meta.get("bars_max"),
             missing_ranges=[[a.isoformat(), b.isoformat()] for a, b in gaps],
         ))
     return dict(
-        total=len(codes),
+        total=len(plan_items),
         up_to_date=up_to_date,
         needs_sync=needs_sync,
         start_date=start_date.isoformat(),
@@ -904,11 +1068,14 @@ def sync_universe_incremental(
 ) -> dict:
     """Incrementally sync missing bar ranges into the local PIT Parquet lake.
 
-    - Strictly respects `missing_ranges` so already-cached history is never re-fetched.
+    - Normalizes all codes to canonical `CN:EX:CODE` before reading/writing to prevent split keys.
+    - Strictly respects `missing_ranges` (including multi-segment `bars_ranges`) so cached history is never re-fetched.
+    - Does NOT falsify coverage when an upstream fetch returns zero rows.
     - Isolates per-instrument network/parse errors so a single failure never aborts the batch.
     - Calls `check_live()` between instruments so worker leases stay healthy.
     """
-    bounded = list(dict.fromkeys(codes))[:max(1, min(int(max_instruments), 5000))]
+    normalized = [pit_lake.canonical_instrument_id(c) for c in codes if str(c or "").strip()]
+    bounded = list(dict.fromkeys(normalized))[:max(1, min(int(max_instruments), 5000))]
     if fetch_bars is None:
         import astock_market
 
@@ -928,16 +1095,24 @@ def sync_universe_incremental(
 
         fetch_bars = _default_fetch
 
+    bulk_meta = _load_meta_map(pit_lake.lake_root())
     synced = 0
     skipped = 0
+    empty_count = 0
     failed: list[dict] = []
     rows_written = 0
 
     for inst in bounded:
         if check_live is not None and not check_live():
             raise ValueError("LAKE_SYNC_STOPPED")
-        meta = pit_lake.read_meta(inst)
-        gaps = pit_lake.missing_ranges(meta.get("bars_min"), meta.get("bars_max"), start_date, end_date)
+        meta = _combined_bar_meta(inst, bulk_meta)
+        gaps = pit_lake.missing_ranges(
+            meta.get("bars_min"),
+            meta.get("bars_max"),
+            start_date,
+            end_date,
+            covered_ranges=meta.get("bars_ranges"),
+        )
         if not gaps:
             skipped += 1
             continue
@@ -945,16 +1120,15 @@ def sync_universe_incremental(
             inst_rows: list[dict] = []
             for gap_start, gap_end in gaps:
                 fetched = fetch_bars(inst, gap_start, gap_end) or []
+                for row in fetched:
+                    row["instrument_id"] = inst
                 inst_rows.extend(fetched)
             if inst_rows:
                 pit_lake.merge_bars(inst, inst_rows, start_date, end_date)
                 rows_written += len(inst_rows)
+                synced += 1
             else:
-                pit_lake.write_meta(inst, dict(
-                    bars_min=min(meta.get("bars_min") or start_date.isoformat(), start_date.isoformat()),
-                    bars_max=max(meta.get("bars_max") or end_date.isoformat(), end_date.isoformat()),
-                ))
-            synced += 1
+                empty_count += 1
         except Exception as exc:
             failed.append(dict(instrument_id=inst, error=str(exc)[:160]))
 
@@ -966,6 +1140,7 @@ def sync_universe_incremental(
         requested=len(bounded),
         synced=synced,
         skipped_up_to_date=skipped,
+        empty_count=empty_count,
         failed_count=len(failed),
         failed=failed[:50],
         rows_written=rows_written,
@@ -1138,25 +1313,27 @@ def sync_market_tdx_range(
 
     valuations_written = 0
     if snap:
-        val_date = max_synced_iso or _latest_tdx_day(bars_dir)
+        val_date = max_synced_iso or (_latest_tdx_day(bars_dir).isoformat() if _latest_tdx_day(bars_dir) else None)
         if val_date is not None:
             try:
                 from datetime import datetime as _dt
                 from zoneinfo import ZoneInfo as _ZI
                 today_iso = _dt.now(_ZI("Asia/Shanghai")).date().isoformat()
-                # Preserve immutable historical PIT valuation partitions: only overwrite today's partition
-                # or backfill a missing historical partition if absent.
-                valuations_written = save_snapshot_valuations(
-                    snap, val_date, overwrite=(val_date == today_iso),
-                )
+                # Strict PIT anti-lookahead guard: live Tencent snapshot PE/PB reflects *today*;
+                # NEVER write today's live valuation into a historical trade_date partition.
+                if val_date == today_iso:
+                    valuations_written = save_snapshot_valuations(
+                        snap, val_date, overwrite=True,
+                    )
             except OSError:
                 valuations_written = 0
 
     if bulk_meta:
-        pit_lake._atomic_write_bytes(
-            bulk_path,
-            json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
-        )
+        with pit_lake._write_lock:
+            pit_lake._atomic_write_bytes(
+                bulk_path,
+                json.dumps(bulk_meta, ensure_ascii=False).encode("utf-8"),
+            )
     reference_rebuilt = False
     if total_rows > 0:
         try:
@@ -1186,4 +1363,130 @@ def sync_market_tdx_range(
         reference_rebuilt=reference_rebuilt,
         latest_trade_date=max_synced_iso,
         elapsed_sec=round(time.monotonic() - t0, 2),
+    )
+
+
+def lake_health_report() -> dict:
+    """Comprehensive quality & freshness diagnostics for the local PIT Parquet data lake."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+    import pit_lake_reference
+    import pit_fundamentals_lake
+    import pit_moneyflow_lake
+    import official_market_data as omd
+    import official_constituents as oc
+
+    st = pit_lake.stats()
+    ref = pit_lake_reference.load_manifest()
+    fund_st = pit_fundamentals_lake.status()
+    mf_st = pit_moneyflow_lake.status()
+    today_cn = _dt.now(_ZI("Asia/Shanghai")).date()
+
+    issues: list[dict] = []
+    latest_tdx = st.get("tdx_latest_date")
+    freshness_days: int | None = None
+    if latest_tdx:
+        try:
+            freshness_days = (today_cn - date.fromisoformat(latest_tdx)).days
+            if freshness_days > 5:
+                issues.append(dict(
+                    severity="warning",
+                    code="STALE_DAILY_BARS",
+                    message=f"全市场日线最新交易日为 {latest_tdx}，已滞后 {freshness_days} 个自然日，建议执行全市场日包增量同步。",
+                ))
+        except ValueError:
+            pass
+    elif st.get("total_bar_rows", 0) == 0:
+        issues.append(dict(
+            severity="error",
+            code="EMPTY_BARS_LAKE",
+            message="数据湖尚无任何日线行情数据，请先执行全市场日包同步或单股增量同步。",
+        ))
+
+    if st.get("tdx_day_files", 0) > 0 and ref is None:
+        issues.append(dict(
+            severity="warning",
+            code="REFERENCE_NOT_BUILT",
+            message="已存在全市场日包，但尚未构建交易日历/复权因子/ST参考表（reference），建议执行重建参考表。",
+        ))
+    elif ref and int(ref.get("adj_ratio_anomalies_dropped", 0)) > 0:
+        issues.append(dict(
+            severity="info",
+            code="ADJ_ANOMALIES_DROPPED",
+            message=f"复权因子推导已自动过滤 {ref['adj_ratio_anomalies_dropped']} 条异常除权比记录。",
+        ))
+
+    if st.get("non_canonical_bar_files", 0) > 0:
+        issues.append(dict(
+            severity="warning",
+            code="NON_CANONICAL_KEYS",
+            message=f"检测到 {st['non_canonical_bar_files']} 个非规范命名（非 CN:EX:CODE）的单股 Parquet 文件，可能与全市场日包产生重复键。",
+        ))
+
+    if not fund_st.get("available"):
+        issues.append(dict(
+            severity="info",
+            code="NO_QUARTERLY_FUNDAMENTALS",
+            message="尚未同步全市场 PIT 季度财报（_q_*.parquet），基本面选股与回测将缺少财务指标。",
+        ))
+
+    if st.get("valuation_snapshot_files", 0) == 0 and st.get("total_valuation_rows", 0) == 0:
+        issues.append(dict(
+            severity="info",
+            code="NO_VALUATIONS",
+            message="尚无每日估值分区（PE/PB），估值因子与估值选股将缺少数据。",
+        ))
+
+    benchmarks_summary: list[dict] = []
+    for code, bname in omd.SUPPORTED_BENCHMARKS.items():
+        daily_rows = omd.load_benchmark_daily(code)
+        latest_daily = daily_rows[-1]["date"] if daily_rows else None
+        weight_dates = oc.list_weight_snapshots(code)
+        benchmarks_summary.append(dict(
+            index_code=code,
+            name=bname,
+            daily_rows=len(daily_rows),
+            latest_daily=latest_daily,
+            weight_snapshots=len(weight_dates),
+            latest_weight_date=weight_dates[-1] if weight_dates else None,
+        ))
+    missing_bm = [b["index_code"] for b in benchmarks_summary if b["daily_rows"] == 0]
+    if missing_bm:
+        issues.append(dict(
+            severity="info",
+            code="MISSING_BENCHMARKS",
+            message=f"基准指数 {', '.join(missing_bm)} 尚未同步日线行情，回测对比与归因可能不完整。",
+        ))
+
+    if not mf_st.get("available"):
+        issues.append(dict(
+            severity="info",
+            code="NO_MONEYFLOW_LAKE",
+            message="尚未同步全市场主力资金流与融资融券分区，可在下方一键触发同步。",
+        ))
+
+    if any(i["severity"] == "error" for i in issues):
+        overall = "error"
+    elif any(i["severity"] == "warning" for i in issues):
+        overall = "warning"
+    else:
+        overall = "healthy"
+
+    return dict(
+        status=overall,
+        checked_at=today_cn.isoformat(),
+        freshness_days=freshness_days,
+        latest_trade_date=latest_tdx,
+        earliest_trade_date=st.get("tdx_earliest_date"),
+        tdx_day_files=st.get("tdx_day_files", 0),
+        instrument_count=st.get("instrument_count", 0),
+        total_bar_rows=st.get("total_bar_rows", 0),
+        valuation_snapshot_files=st.get("valuation_snapshot_files", 0),
+        valuation_latest_date=st.get("valuation_latest_date"),
+        fundamentals=fund_st,
+        moneyflow=mf_st,
+        benchmarks=benchmarks_summary,
+        reference=ref,
+        non_canonical_bar_files=st.get("non_canonical_bar_files", 0),
+        issues=issues,
     )

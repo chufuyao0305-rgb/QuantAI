@@ -6,6 +6,7 @@ import { Button, Select, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { HealthPanel } from '../dashboard/overview'
 import { fmtCnTime } from '../shared'
+import { LoginSummaryPanel } from './login-summary-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -51,6 +52,9 @@ export function SettingsAuditPage() {
       }
     >
       <Guard perm="audit.read">
+        <Guard perm="audit.summary">
+          <LoginSummaryPanel />
+        </Guard>
         <Panel title={t('auditTitle')} flush testId="audit-panel">
           <div className="formal-toolbar formal-inner-toolbar">
             <span className="qa-dim formal-note">{t('auditHint')}</span>

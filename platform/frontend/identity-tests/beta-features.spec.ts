@@ -57,7 +57,7 @@ test('Beta B-03 B-04 B-05 B-06 B-07 new pages render and expose required control
 
   // B-06 / B-09: Backtest new page shows no-strategy guidance when empty
   await open(page, '/backtests/new')
-  await expect(page.getByTestId('page-content').getByRole('alert')).toBeVisible()
+  await expect(page.getByTestId('backtest-new-panel').getByRole('alert')).toBeVisible()
 
   // B-07: Task schedules page renders and includes alert_evaluate schedule row
   await open(page, '/tasks/schedules')

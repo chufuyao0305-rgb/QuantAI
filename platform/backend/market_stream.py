@@ -42,7 +42,12 @@ def _provider_code_from_symbol(sym: str) -> str | None:
     if "." in sym and len(sym.split(".")[0]) == 6:
         return sym
     if len(sym) == 6 and sym.isdigit():
-        exch = "SH" if sym.startswith(("60", "68", "90")) else "SZ"
+        if sym.startswith(("60", "68", "90")):
+            exch = "SH"
+        elif sym.startswith(("4", "8", "92")):
+            exch = "BJ"
+        else:
+            exch = "SZ"
         return f"{sym}.{exch}"
     return None
 
@@ -87,8 +92,8 @@ def build_quote_frame(
                     if live_fetcher is not None:
                         live_row = live_fetcher(provider_code)
                     else:
-                        import zhitu_realtime
-                        live_row = zhitu_realtime.quote(provider_code)
+                        import astock_market
+                        live_row = astock_market.tencent_realtime_quote(provider_code)
                 except Exception:
                     live_row = None
 
@@ -108,7 +113,7 @@ def build_quote_frame(
                     "volume": live_row.get("volume_shares"),
                     "amount": live_row.get("amount_cny"),
                     "as_of": live_row.get("as_of"),
-                    "source": live_row.get("source_id", "zhitu"),
+                    "source": live_row.get("source_id", "tencent_realtime"),
                     "live": True,
                 }
             )

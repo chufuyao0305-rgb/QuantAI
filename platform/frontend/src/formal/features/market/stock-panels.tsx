@@ -5,6 +5,7 @@ import { Button, Alert, Spin, Descriptions, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { BarsResponse, ReportItem, fmtCnTime, short } from '../shared'
+import { SentimentTag } from '../news/news-shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -56,7 +57,11 @@ type FundamentalItem = {
   kind: string
   report_period: string | null
   disclosed_at: string | null
-  disclosure_basis: 'plrq' | 'no_disclosure_date'
+  disclosure_basis: 'plrq' | 'eastmoney_notice_date' | 'no_disclosure_date'
+  roe?: number | null
+  revenue_yoy?: number | null
+  net_profit_yoy?: number | null
+  debt_to_assets?: number | null
 }
 
 type FundamentalResponse = {
@@ -81,11 +86,11 @@ export function StockFundamentals({ instrumentId, ready }: { instrumentId: strin
     {response && <>
       {response.reason && <Alert type="info" showIcon message={tf('ui.fundReason.' + response.reason)} />}
       {response.dataset && <Descriptions size="small" column={2} bordered className="qa-mt12">
-        <Descriptions.Item label={tf('ui.fundSource')}>{response.dataset.source_id} · {tf('ui.fundBasisPlrq')}</Descriptions.Item>
+        <Descriptions.Item label={tf('ui.fundSource')}>{response.dataset.source_id}</Descriptions.Item>
         <Descriptions.Item label={tf('ui.fundWindow')}>
           <span className="qa-mono">{response.dataset.start_date ?? '—'} – {response.dataset.end_date ?? '—'}</span>
         </Descriptions.Item>
-        <Descriptions.Item label={tf('ui.fundDatasetId')}><span className="qa-mono">{short(response.dataset.id, 18)}</span></Descriptions.Item>
+        <Descriptions.Item label={tf('ui.fundDatasetId')}><span className="qa-mono">{short(response.dataset.id, 24)}</span></Descriptions.Item>
         <Descriptions.Item label={tf('ui.fundRestrictions')}>{response.dataset.restrictions.join(' · ') || '—'}</Descriptions.Item>
       </Descriptions>}
       {response.items.length > 0 && <Table<FundamentalItem> className="qa-mt12" size="small" rowKey={(row) => row.kind + row.report_period + row.disclosed_at}
@@ -94,7 +99,18 @@ export function StockFundamentals({ instrumentId, ready }: { instrumentId: strin
           { title: tf('ui.fundColPeriod'), dataIndex: 'report_period', render: (value: string | null) => value ?? '—' },
           { title: tf('ui.fundColDisclosed'), dataIndex: 'disclosed_at', render: (value: string | null) => value ?? '—' },
           { title: tf('ui.fundColBasis'), dataIndex: 'disclosure_basis',
-            render: (value: string) => value === 'plrq' ? tf('ui.fundBasisPlrq') : tf('ui.fundBasisNone') },
+            render: (value: string) =>
+              value === 'eastmoney_notice_date' ? tf('ui.fundBasisEastmoney')
+              : value === 'plrq' ? tf('ui.fundBasisPlrq')
+              : tf('ui.fundBasisNone') },
+          ...(response.items.some((r) => r.roe != null || r.net_profit_yoy != null) ? [
+            { title: 'ROE', dataIndex: 'roe', align: 'right' as const,
+              render: (v: number | null | undefined) => v == null ? '—' : `${(v * 100).toFixed(2)}%` },
+            { title: i18n.language === 'en' ? 'Rev YoY' : '营收同比', dataIndex: 'revenue_yoy', align: 'right' as const,
+              render: (v: number | null | undefined) => v == null ? '—' : `${(v * 100).toFixed(1)}%` },
+            { title: i18n.language === 'en' ? 'NP YoY' : '净利同比', dataIndex: 'net_profit_yoy', align: 'right' as const,
+              render: (v: number | null | undefined) => v == null ? '—' : `${(v * 100).toFixed(1)}%` },
+          ] : []),
         ]} />}
     </>}
   </Panel>
@@ -103,7 +119,8 @@ export function StockFundamentals({ instrumentId, ready }: { instrumentId: strin
 type StockArticle = {
   id: string
   content: { title: Record<string, string>; summary: Record<string, string>; provider?: string; origin?: string }
-  annotation: { label: string }
+  annotation: { label: string; score?: number; event_type?: string; impact_level?: string }
+  sources: { source_id: string; canonical_uri: string; available_at: string }[]
 }
 
 export function StockNews({ researchKey, ready }: { researchKey: string | null; ready: boolean }) {
@@ -115,7 +132,7 @@ export function StockNews({ researchKey, ready }: { researchKey: string | null; 
   if (!ready) return null
   if (!researchKey) return <Alert type="info" showIcon message={tf('ui.newsNonCn')} />
   return <Panel title={tf('ui.newsTitle')} testId="stock-news"
-    extra={<Link to="/news">{tn('nav.news')}</Link>}>
+    extra={<Link to={'/news/topics?instrument=' + encodeURIComponent(researchKey)}>{tn('nav.newsTopics')}</Link>}>
     <Loadable {...news}>
       {news.data && <>
         <p className="qa-dim formal-note">
@@ -125,12 +142,20 @@ export function StockNews({ researchKey, ready }: { researchKey: string | null; 
         {news.data.items.length === 0
           ? <Alert type="info" showIcon message={tf('ui.newsEmpty')} />
           : <Table<StockArticle> className="qa-table" size="small" rowKey="id" pagination={false} dataSource={news.data.items} columns={[
-            { title: t('completion.article'), render: (_, row) => <>
-              <strong>{row.content.title[language] ?? row.content.title.zh}</strong>
-              <div className="qa-dim">{row.content.summary[language] ?? row.content.summary.zh}</div>
+            { title: t('completion.article'), render: (_, row) => {
+              const uri = row.sources.find((s) => /^https?:\/\//.test(s.canonical_uri))?.canonical_uri
+              const title = row.content.title[language] ?? row.content.title.zh
+              return <>
+                {uri ? <a className="qa-link" href={uri} target="_blank" rel="noreferrer"><strong>{title}</strong></a> : <strong>{title}</strong>}
+                <div className="qa-dim">{row.content.summary[language] ?? row.content.summary.zh}</div>
+              </>
+            } },
+            { title: t('completion.label'), width: 150, render: (_, row) => <>
+              <SentimentTag label={row.annotation.label} score={row.annotation.score} />
+              {row.annotation.event_type && row.annotation.event_type !== 'general' && <Tag color="geekblue">{t('news.event.' + row.annotation.event_type)}</Tag>}
             </> },
-            { title: t('completion.label'), render: (_, row) => <Tag>{t('completion.' + row.annotation.label)}</Tag> },
-            { title: tf('ui.newsColProvider'), render: (_, row) => row.content.provider ?? '—' },
+            { title: tf('ui.newsColProvider'), width: 90, render: (_, row) => row.content.provider ?? '—' },
+            { title: t('news.colAvailable'), width: 150, render: (_, row) => fmtCnTime(row.sources.map((s) => s.available_at).sort()[0]) },
           ]} />}
       </>}
     </Loadable>

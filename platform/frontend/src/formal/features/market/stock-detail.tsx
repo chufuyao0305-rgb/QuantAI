@@ -25,12 +25,22 @@ function useLabels() {
 }
 
 // Mirrors the server's A-share identity so the page can ask for CN-only evidence without guessing.
-const cnSymbolPattern = /^(?:(?:60|68)\d{4}\.SH|(?:00|30)\d{4}\.SZ)$/
+const cnSymbolPattern = /^(?:(?:60|68)\d{4}\.SH|(?:00|30)\d{4}\.SZ|(?:4\d{5}|8\d{5}|92\d{4})\.BJ)$/
+const exchangeToMkt: Record<string, string> = { XSHG: 'SH', XSHE: 'SZ', XBSE: 'BJ', SH: 'SH', SZ: 'SZ', BJ: 'BJ' }
 
-export function cnResearchKey(localSymbol: string | undefined): string | null {
-  if (!localSymbol || !cnSymbolPattern.test(localSymbol)) return null
-  const [code, market] = localSymbol.split('.')
-  return `CN:${market}:${code}`
+export function cnResearchKey(localSymbol: string | undefined, market?: string): string | null {
+  if (!localSymbol) return null
+  const upper = localSymbol.trim().toUpperCase()
+  if (cnSymbolPattern.test(upper)) {
+    const [code, mkt] = upper.split('.')
+    return `CN:${mkt}:${code}`
+  }
+  const mkt = market ? exchangeToMkt[market.toUpperCase()] : undefined
+  if (mkt && /^\d{6}$/.test(upper)) {
+    const full = `${upper}.${mkt}`
+    if (cnSymbolPattern.test(full)) return `CN:${mkt}:${upper}`
+  }
+  return null
 }
 
 export function StockDetailPage() {
@@ -129,7 +139,7 @@ export function StockDetailPage() {
         )}
         <Tabs items={[
           { key: 'quote', label: tn('stock.tabs.quote'), children: <>
-            {detail.data?.mappings.some((m) => m.provider === 'zhitu') && <StockRealtime instrumentId={instrumentId} />}
+            {detail.data && ['XSHG', 'XSHE', 'XBSE'].includes(detail.data.market) && <StockRealtime instrumentId={instrumentId} />}
             {latest && <KpiRow>
                 <KpiCard label={tf('ui.close')} value={latest.close} foot={latest.trade_date} />
                 <KpiCard label={tn('common.changePct')} value={<DailyChange quote={latest} />} />
@@ -204,7 +214,7 @@ export function StockDetailPage() {
               ? <StockQuantSummary history={bars.data} />
               : <Alert type="info" showIcon message={tf('ui.barsEmpty')} />}
           </Loadable> },
-          { key: 'news', label: tn('stock.tabs.news'), children: <StockNews researchKey={cnResearchKey(detail.data?.local_symbol)} ready={!!detail.data} /> },
+          { key: 'news', label: tn('stock.tabs.news'), children: <StockNews researchKey={cnResearchKey(detail.data?.local_symbol, detail.data?.market)} ready={!!detail.data} /> },
           { key: 'research', label: tn('stock.tabs.research'), children: <StockReports key={instrumentId} instrumentId={instrumentId} /> },
         ]} />
 

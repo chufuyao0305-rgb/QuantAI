@@ -17,10 +17,9 @@ function useLabels() {
 }
 
 export function TasksPage() {
-  const { api, space, user, onExpired } = useFormal()
+  const { api, space, onExpired } = useFormal()
   const { tn, tf, t, instance } = useLabels()
   const [items, setItems] = useState<TaskRow[]>()
-  const [days, setDays] = useState(7)
   const [taskStatus, setTaskStatus] = useState('')
   const [taskType, setTaskType] = useState('')
   const [cursor, setCursor] = useState<string | null>(null)
@@ -30,8 +29,6 @@ export function TasksPage() {
   const [error, setError] = useState('')
   const [revision, refresh] = useState(0)
   const [reconnecting, setReconnecting] = useState(false)
-  const slot = ['qa.summary', user, space, days].join('.')
-  const pendingSubmit = typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(slot)
 
   useEffect(() => {
     if (busy) return
@@ -117,26 +114,6 @@ export function TasksPage() {
     }
   }, [space, busy, revision, api, taskStatus, taskType, cursor])
 
-  async function submitSummary() {
-    setBusy(true)
-    setError('')
-    const key = sessionStorage.getItem(slot) || crypto.randomUUID()
-    sessionStorage.setItem(slot, key)
-    try {
-      if (days === 0) await api('tasks/login-summary-batch', { workspace_id: space }, key)
-      else await api('tasks/login-summary', { workspace_id: space, days }, key)
-      sessionStorage.removeItem(slot)
-    } catch (e) {
-      if (e === 'expired') onExpired()
-      else if (e === 'IDEMPOTENCY_CONFLICT') {
-        sessionStorage.removeItem(slot)
-        setError(e)
-      } else setError(e === 'forbidden' || e === 'missing' ? e : 'taskError')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function retry(task: TaskRow) {
     setBusy(true)
     setError('')
@@ -199,30 +176,11 @@ export function TasksPage() {
         {reconnecting && <Alert type="warning" showIcon message={t('reconnect')} />}
         {error && <Alert type="error" showIcon message={term(t, error)} />}
         <KpiRow>
-          <KpiCard label={t('recent')} value={rows.length} testId="tasks-page-kpi" />
-          <KpiCard label={t('succeeded')} value={succeeded} />
-          <KpiCard label={t('failed')} value={failed} />
-          <KpiCard label={tf('ui.runActive')} value={active} />
+          <KpiCard label={tf('ui.pageTasks')} value={rows.length} testId="tasks-page-kpi" />
+          <KpiCard label={tf('ui.pageSucceeded')} value={succeeded} />
+          <KpiCard label={tf('ui.pageFailed')} value={failed} />
+          <KpiCard label={tf('ui.pageActive')} value={active} />
         </KpiRow>
-        <Panel title={t('summary')} testId="tasks-summary-panel">
-          <div className="formal-toolbar">
-            <span className="qa-dim formal-note">{t('period')}</span>
-            <Select
-              style={{ width: 230 }}
-              aria-label={t('period')}
-              disabled={busy}
-              value={days}
-              onChange={(v) => setDays(v)}
-              options={[
-                ...[1, 7, 30].map((n) => ({ value: n, label: t('days', { days: n }) })),
-                { value: 0, label: t('allPeriods') },
-              ]}
-            />
-            <Button type="primary" loading={busy} onClick={() => void submitSummary()}>
-              {t(pendingSubmit ? 'resubmit' : 'submit')}
-            </Button>
-          </div>
-        </Panel>
         <Panel
           title={t('syncTasks')}
           flush
@@ -330,6 +288,9 @@ export function TasksPage() {
         </Panel>
         <Panel title={tf('ui.related')} testId="tasks-related-panel">
           <div className="formal-related">
+            <Link to="/tasks/schedules" className="qa-link">
+              {tn('nav.tasksSchedules')}
+            </Link>
             <Link to="/data/syncs" className="qa-link">
               {tn('nav.dataSyncs')}
             </Link>

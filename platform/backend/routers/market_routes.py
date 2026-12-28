@@ -25,7 +25,7 @@ def download(req: Request, artifact_id: UUID):
     return access_snapshots(req, artifact=artifact_id)
 
 class CatalogSyncRequest(BaseModel, extra="forbid"):
-    source: Literal["auto", "tencent", "zhitu", "lake"] = "auto"
+    source: Literal["auto", "tencent", "lake"] = "auto"
 
 
 @router.get("/api/v1/instruments")
@@ -89,25 +89,27 @@ def instrument_detail(req: Request, instrument_id: UUID):
 
 @router.get("/api/v1/instruments/{instrument_id}/realtime")
 def realtime_quote(req: Request, instrument_id: UUID):
-    import zhitu_realtime
+    import astock_market
 
     def lookup(db, space, user):
-        if not sample_access(space):
-            return reply(req, status=403, code="forbidden")
         rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
-        codes = [m["provider_symbol"] for row in rows for m in row["mappings"] if m["provider"] == "zhitu"]
-        if not codes:
+        if not rows:
             return reply(req, status=404, code="REALTIME_UNAVAILABLE")
-        return codes[-1], space, user
+        row = rows[0]
+        lake_id = market_reference.lake_instrument_id(row["market"], row["local_symbol"])
+        if not lake_id:
+            return reply(req, status=404, code="REALTIME_UNAVAILABLE")
+        _, mkt, digits = lake_id.split(":")
+        return f"{digits}.{mkt}", space, user
 
     found = authenticated(req, "realtime", task_handler=lookup, permission="market.read")
     if not isinstance(found, tuple):
         return found
     provider_code, space, user = found
     try:
-        data = zhitu_realtime.quote(provider_code)
+        data = astock_market.tencent_realtime_quote(provider_code)
     except snapshots.InvalidSample as exc:
-        return reply(req, status=503 if str(exc) == "ONLINE_TOKEN_MISSING" else 502, code=str(exc))
+        return reply(req, status=502, code=str(exc))
     with engine.begin() as db:
         audit(db, req, "realtime_quote_read", user, space)
     return reply(req, dict(data, instrument_id=str(instrument_id)))
@@ -115,17 +117,22 @@ def realtime_quote(req: Request, instrument_id: UUID):
 @router.get("/api/v1/instruments/{instrument_id}/fundamental-disclosures")
 def fundamental_disclosures(req: Request, instrument_id: UUID, limit: int = Query(default=20, ge=1, le=50)):
     import pit_backtest
+    import pit_fundamentals_lake
     import stock_research
 
     def lookup(db, space, user):
-        if not sample_access(space):
-            return reply(req, status=403, code="forbidden")
         rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
         if not rows:
             return reply(req, status=404, code="missing")
         try:
             data = stock_research.fundamental_disclosures(
-                db, space, rows[0]["local_symbol"], limit, pit_backtest.load, market=rows[0]["market"]
+                db,
+                space,
+                rows[0]["local_symbol"],
+                limit,
+                pit_backtest.load,
+                market=rows[0]["market"],
+                lake_loader=pit_fundamentals_lake.read_history_pit,
             )
         except (ValueError, OSError) as error:
             code = str(error) if str(error).startswith("PIT_") else "PIT_DATASET_CHANGED"
@@ -322,12 +329,16 @@ def quality_download(req: Request, task_id: UUID, attempt: int):
 
 @router.get("/api/v1/data-sources")
 def data_sources(req: Request):
+    import data_compliance
     def lookup(db,space,user):
         authorized = sample_access(space)
         def load():
             settings = {r.source_id:r for r in db.execute(text("SELECT source_id,enabled,version FROM source_settings WHERE workspace_id=:space"),dict(space=space))}
-            return dict(items=[dict(source_id=s,enabled=settings[s].enabled if s in settings else True,
-                version=settings[s].version if s in settings else 0,authorized=s=='fixture' or authorized,mode='local_sample') for s in ('fixture','zhitu')])
+            return dict(
+                items=[dict(source_id=s,enabled=settings[s].enabled if s in settings else True,
+                    version=settings[s].version if s in settings else 0,authorized=s=='fixture' or authorized,mode='local_sample') for s in ('fixture','zhitu')],
+                catalog=data_compliance.catalog(),
+            )
         return reply(req,reference_cache.read_through(space,'data_sources',[authorized],30,load))
     return authenticated(req,'source_read',task_handler=lookup,permission='snapshots.manage')
 
@@ -349,14 +360,6 @@ def set_source(req: Request, source_id: Literal['fixture','zhitu'], body: Source
 @router.post('/api/v1/pit-datasets')
 def submit_pit_dataset(req: Request, body: PitDatasetSubmit, idempotency_key: UUID = Header()):
     def submit(db, space, user):
-        if not sample_access(space):
-            return reply(req, status=403, code='forbidden')
-        enabled = db.scalar(
-            text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),
-            dict(space=space),
-        )
-        if enabled is False:
-            return reply(req, status=409, code='SOURCE_DISABLED')
         try:
             task, created = pit_data.submit(db, space, user, idempotency_key, body.codes, body.start_date, body.end_date)
         except ValueError as error:
@@ -390,6 +393,132 @@ def pit_lake_status(req: Request):
         return reply(req, data)
     return authenticated(req, 'pit_lake_status', task_handler=lookup, permission='pit.manage')
 
+
+@router.get('/api/v1/pit-lake/health')
+def pit_lake_health(req: Request):
+    import pit_lake_engine
+    def lookup(db, space, user):
+        return reply(req, pit_lake_engine.lake_health_report())
+    return authenticated(req, 'pit_lake_health', task_handler=lookup, permission='pit.manage')
+
+
+class LakeJobSubmitRequest(BaseModel, extra="forbid"):
+    kind: Literal[
+        "sync_market",
+        "sync_universe",
+        "sync_fundamentals",
+        "sync_industries",
+        "sync_benchmarks",
+        "sync_catalog",
+        "rebuild_reference",
+        "sync_moneyflow",
+        "backfill_history",
+    ]
+    params: dict = Field(default_factory=dict)
+
+
+@router.get('/api/v1/pit-lake/jobs')
+def list_pit_lake_jobs(req: Request, limit: int = Query(default=20, ge=1, le=50)):
+    import pit_lake_jobs
+    def lookup(db, space, user):
+        return reply(req, dict(items=pit_lake_jobs.list_jobs(str(space), limit=limit)))
+    return authenticated(req, 'pit_lake_jobs', task_handler=lookup, permission='pit.manage')
+
+
+@router.post('/api/v1/pit-lake/jobs')
+def submit_pit_lake_job(req: Request, body: LakeJobSubmitRequest):
+    import pit_lake_jobs
+
+    def run(db, space, user):
+        params = dict(body.params or {})
+        if body.kind == "sync_market":
+            try:
+                sd = date.fromisoformat(str(params.get("start_date") or ""))
+                ed = date.fromisoformat(str(params.get("end_date") or ""))
+            except ValueError:
+                return reply(req, status=422, code="invalid")
+            if ed < sd or (ed - sd).days > 60:
+                return reply(req, status=422, code="invalid")
+        elif body.kind == "sync_universe":
+            codes = params.get("codes")
+            if not isinstance(codes, list) or not codes:
+                return reply(req, status=422, code="invalid")
+            try:
+                sd = date.fromisoformat(str(params.get("start_date") or ""))
+                ed = date.fromisoformat(str(params.get("end_date") or ""))
+            except ValueError:
+                return reply(req, status=422, code="invalid")
+            if ed < sd:
+                return reply(req, status=422, code="invalid")
+        elif body.kind == "sync_fundamentals":
+            sy = int(params.get("start_year", 2022))
+            ey = int(params.get("end_year", date.today().year))
+            if ey < sy or sy < 2018 or ey > 2030:
+                return reply(req, status=422, code="invalid")
+        elif body.kind == "backfill_history":
+            try:
+                sd = date.fromisoformat(str(params.get("start_date") or "2015-01-01"))
+                ed = date.fromisoformat(str(params.get("end_date") or "2021-12-31"))
+            except ValueError:
+                return reply(req, status=422, code="invalid")
+            if ed < sd or sd.year < 2005:
+                return reply(req, status=422, code="invalid")
+
+        db_cb = None
+        if body.kind == "sync_market":
+            def _after_market():
+                with engine.begin() as bg_db:
+                    res = market_reference.sync_catalog(bg_db, space, source="lake")
+                    reference_cache.invalidate(space, "instrument")
+                    reference_cache.invalidate(space, "daily_quotes")
+                    return res
+            db_cb = _after_market
+        elif body.kind == "sync_catalog":
+            src = str(params.get("source") or "auto")
+            def _run_catalog():
+                with engine.begin() as bg_db:
+                    res = market_reference.sync_catalog(bg_db, space, source=src)
+                    reference_cache.invalidate(space, "instrument")
+                    reference_cache.invalidate(space, "daily_quotes")
+                    return res
+            db_cb = _run_catalog
+        elif body.kind == "sync_industries":
+            def _backfill_ind():
+                import official_market_data as omd
+                lookup = omd.get_cached_industry_lookup()
+                if lookup is None:
+                    return 0
+                with engine.begin() as bg_db:
+                    db_rows = bg_db.execute(
+                        text("SELECT id, local_symbol, industry FROM instruments WHERE workspace_id=:space AND status!='delisted'"),
+                        dict(space=space),
+                    ).all()
+                    updates = []
+                    for r in db_rows:
+                        cur_ind = str(r.industry or "").strip()
+                        if not cur_ind or cur_ind.upper() == "UNKNOWN":
+                            resolved = lookup(str(r.local_symbol), None)
+                            if resolved:
+                                updates.append(dict(id=r.id, space=space, ind=resolved))
+                    if updates:
+                        bg_db.execute(
+                            text("UPDATE instruments SET industry=:ind WHERE workspace_id=:space AND id=:id"),
+                            updates,
+                        )
+                    return len(updates)
+            db_cb = _backfill_ind
+
+        try:
+            job = pit_lake_jobs.submit_job(str(space), str(user), body.kind, params, db_callback=db_cb)
+        except RuntimeError as exc:
+            return reply(req, status=409, code=str(exc))
+        except ValueError as exc:
+            return reply(req, status=422, code=str(exc))
+        audit(db, req, f"pit_lake_job_{body.kind}", user, space)
+        return reply(req, job, status=202)
+
+    return authenticated(req, 'pit_lake_job_submit', task_handler=run, permission='pit.manage')
+
 @router.get('/api/v1/pit-lake/cross-section')
 def pit_lake_cross_section(req: Request, as_of: date | None = None, limit: int = Query(default=100, ge=1, le=500)):
     import market_overview
@@ -413,14 +542,6 @@ def pit_lake_sync_plan(req: Request, body: PitDatasetSubmit):
 def pit_lake_sync(req: Request, body: PitDatasetSubmit):
     import pit_lake_engine
     def run(db, space, user):
-        if not sample_access(space):
-            return reply(req, status=403, code='forbidden')
-        enabled = db.scalar(
-            text("SELECT enabled FROM source_settings WHERE workspace_id=:space AND source_id='zhitu'"),
-            dict(space=space),
-        )
-        if enabled is False:
-            return reply(req, status=409, code='SOURCE_DISABLED')
         res = pit_lake_engine.sync_universe_incremental(body.codes, body.start_date, body.end_date)
         audit(db, req, 'pit_lake_sync', user, space)
         return reply(req, res)
@@ -603,5 +724,180 @@ def sync_pit_lake_industries(req: Request, body: IndustrySyncRequest):
         return reply(req, dict(sw_refreshed=sw_refreshed, catalog_updated=catalog_updated, **res))
 
     return authenticated(req, 'pit_lake_sync_industries', task_handler=run, permission='pit.manage')
+
+
+# ---------------------------------------------------------------------------
+# P0: Unified Data Center Overview (7 Data Domains + Automated Schedule SLA)
+# ---------------------------------------------------------------------------
+
+@router.get('/api/v1/data-center/overview')
+def data_center_overview(req: Request):
+    import data_providers
+    import pit_lake_engine
+    import pit_lake_versions
+    import task_schedules
+
+    def lookup(db, space, user):
+        health = pit_lake_engine.lake_health_report()
+
+        # Industry coverage from real A-share catalog
+        ind_row = db.execute(text("""
+            SELECT COUNT(*) AS total,
+                   COUNT(*) FILTER (WHERE industry IS NOT NULL AND btrim(industry) != '' AND upper(btrim(industry)) != 'UNKNOWN') AS mapped
+            FROM instruments
+            WHERE workspace_id = :space AND exchange IN ('XSHG', 'XSHE', 'XBSE') AND status != 'delisted'
+        """), dict(space=space)).first()
+        ind_total = int(ind_row.total or 0) if ind_row else 0
+        ind_mapped = int(ind_row.mapped or 0) if ind_row else 0
+        industry_coverage = dict(
+            total=ind_total,
+            mapped=ind_mapped,
+            missing=max(0, ind_total - ind_mapped),
+            coverage_pct=round(ind_mapped * 100.0 / ind_total, 2) if ind_total > 0 else 0.0,
+        )
+
+        # News & announcements domain health
+        news_row = db.execute(text("""
+            SELECT COUNT(*) AS total,
+                   MAX(created_at) AS latest_at,
+                   COUNT(*) FILTER (WHERE created_at >= now() - interval '7 days') AS last_7d
+            FROM news_items
+            WHERE workspace_id = :space
+        """), dict(space=space)).first()
+        news_sources = [
+            dict(source_id=r.source_id, count=int(r.cnt))
+            for r in db.execute(text("""
+                SELECT ns.source_id, COUNT(*) AS cnt
+                FROM news_sources ns JOIN news_items ni ON ni.id = ns.item_id
+                WHERE ni.workspace_id = :space
+                GROUP BY ns.source_id
+                ORDER BY cnt DESC
+            """), dict(space=space)).all()
+        ]
+        news_domain = dict(
+            total=int(news_row.total or 0) if news_row else 0,
+            last_7d=int(news_row.last_7d or 0) if news_row else 0,
+            latest_at=news_row.latest_at.isoformat() if (news_row and news_row.latest_at) else None,
+            sources=news_sources,
+        )
+
+        # Automated data-pipeline schedules SLA
+        data_schedule_kinds = {"market_lake_sync", "benchmark_sync", "news_import", "pit_prepare", "intraday_monitor"}
+        all_scheds = task_schedules.list_for_owner(db, space, user)
+        schedules_sla = [s for s in all_scheds if s.get("kind") in data_schedule_kinds]
+
+        # P1 version tags count + P3 active provider
+        versions = pit_lake_versions.list_version_tags(str(space), limit=5)
+        providers = data_providers.list_providers()
+
+        return reply(req, dict(
+            health=health,
+            industry_coverage=industry_coverage,
+            news_domain=news_domain,
+            schedules_sla=schedules_sla,
+            version_count=len(versions),
+            latest_version=versions[0] if versions else None,
+            active_provider=providers["active_provider"],
+        ))
+
+    return authenticated(req, 'data_center_overview', task_handler=lookup, permission='pit.manage')
+
+
+# ---------------------------------------------------------------------------
+# P1: Immutable PIT Data Lake Version Tags & Drift Verification
+# ---------------------------------------------------------------------------
+
+class LakeVersionCreateRequest(BaseModel, extra="forbid"):
+    name: str = Field(min_length=1, max_length=80)
+    note: str = Field(default="", max_length=300)
+
+
+@router.get('/api/v1/pit-lake/versions')
+def list_pit_lake_versions(req: Request, limit: int = Query(default=30, ge=1, le=100)):
+    import pit_lake_versions
+
+    def lookup(db, space, user):
+        return reply(req, dict(items=pit_lake_versions.list_version_tags(str(space), limit=limit)))
+
+    return authenticated(req, 'pit_lake_versions_list', task_handler=lookup, permission='pit.manage')
+
+
+@router.post('/api/v1/pit-lake/versions')
+def create_pit_lake_version(req: Request, body: LakeVersionCreateRequest):
+    import pit_lake_versions
+
+    def run(db, space, user):
+        try:
+            tag = pit_lake_versions.create_version_tag(str(space), body.name, note=body.note, created_by=str(user))
+        except ValueError as exc:
+            return reply(req, status=422, code=str(exc))
+        audit(db, req, 'pit_lake_version_create', user, space)
+        return reply(req, tag, status=201)
+
+    return authenticated(req, 'pit_lake_version_create', task_handler=run, permission='pit.manage')
+
+
+@router.get('/api/v1/pit-lake/versions/{tag_id}/verify')
+def verify_pit_lake_version(req: Request, tag_id: str):
+    import pit_lake_versions
+
+    def run(db, space, user):
+        try:
+            res = pit_lake_versions.verify_version_tag(str(space), tag_id)
+        except KeyError:
+            return reply(req, status=404, code='missing')
+        return reply(req, res)
+
+    return authenticated(req, 'pit_lake_version_verify', task_handler=run, permission='pit.manage')
+
+
+@router.delete('/api/v1/pit-lake/versions/{tag_id}')
+def delete_pit_lake_version(req: Request, tag_id: str):
+    import pit_lake_versions
+
+    def run(db, space, user):
+        ok = pit_lake_versions.delete_version_tag(str(space), tag_id)
+        if not ok:
+            return reply(req, status=404, code='missing')
+        audit(db, req, 'pit_lake_version_delete', user, space)
+        return reply(req, dict(deleted=True, tag_id=tag_id))
+
+    return authenticated(req, 'pit_lake_version_delete', task_handler=run, permission='pit.manage')
+
+
+# ---------------------------------------------------------------------------
+# P3: Pluggable Commercial / Public Data Provider Adapters
+# ---------------------------------------------------------------------------
+
+class ActiveProviderRequest(BaseModel, extra="forbid"):
+    provider_id: str = Field(min_length=1, max_length=64)
+
+
+@router.get('/api/v1/data-center/providers')
+def get_data_providers(req: Request):
+    import data_providers
+
+    def lookup(db, space, user):
+        return reply(req, data_providers.list_providers())
+
+    return authenticated(req, 'data_providers_list', task_handler=lookup, permission='snapshots.manage')
+
+
+@router.put('/api/v1/data-center/providers/active')
+def set_active_data_provider(req: Request, body: ActiveProviderRequest):
+    import data_providers
+
+    def run(db, space, user):
+        try:
+            res = data_providers.set_active_provider(body.provider_id, updated_by=str(user))
+        except ValueError as exc:
+            return reply(req, status=422, code=str(exc))
+        except RuntimeError as exc:
+            return reply(req, status=409, code=str(exc))
+        audit(db, req, 'data_provider_switched', user, space)
+        return reply(req, res)
+
+    return authenticated(req, 'data_provider_switch', task_handler=run, permission='snapshots.manage')
+
 
 

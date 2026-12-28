@@ -6,6 +6,7 @@ import { Button, Table, Space } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
 import { ReportItem, fmtCnTime, short } from '../shared'
+import { WeeklyReviewPanel } from './weekly-review-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -105,6 +106,7 @@ export function ReportsListPage() {
             </Button>
           </div>
         </Panel>
+        <WeeklyReviewPanel />
       </Guard>
     </FormalPage>
   )

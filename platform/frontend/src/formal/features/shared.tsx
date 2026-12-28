@@ -121,8 +121,12 @@ export type TaskDetailData = {
   run_id: string
   workspace_id: string
   operation: string
+  source_id?: string | null
+  days?: number | null
   status: string
   attempt: number
+  can_cancel?: boolean
+  can_retry?: boolean
   error_code: string | null
   input_hash: string
   sha256: string | null

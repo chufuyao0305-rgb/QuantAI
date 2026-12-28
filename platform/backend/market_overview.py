@@ -12,16 +12,22 @@ import threading
 import time
 import pit_lake_engine
 
-_CACHE_TTL = float(os.environ.get("QUANTAI_OVERVIEW_CACHE_TTL_SEC", "30"))
+_CACHE_TTL = float(os.environ.get("QUANTAI_OVERVIEW_CACHE_TTL_SEC", "3600"))
 _SW_TTL = 3600.0
+_CACHE_MAX_TOP_N = 50
 _lock = threading.Lock()
 _sw_cache: tuple[float, object] | None = None
-_overview_cache: dict[tuple[str | None, int], tuple[float, dict]] = {}
+_overview_cache: dict[tuple, tuple[float, dict]] = {}
 
 
 def invalidate_overview_cache() -> None:
     with _lock:
         _overview_cache.clear()
+    try:
+        import market_regime
+        market_regime.clear_cache()
+    except Exception:
+        pass
 
 
 def compute_overview(items: list[dict], *, as_of: str, engine: str, top_n: int = 15) -> dict:
@@ -117,6 +123,11 @@ def clear_cache() -> None:
     with _lock:
         _sw_cache = None
         _overview_cache.clear()
+    try:
+        import market_regime
+        market_regime.clear_cache()
+    except Exception:
+        pass
 
 
 def _get_sw_lookup():
@@ -140,26 +151,42 @@ def _get_sw_lookup():
     return lookup
 
 
+def _slice_overview(result: dict, top_n: int) -> dict:
+    n = max(1, int(top_n))
+    return dict(
+        result,
+        top_gainers=result["top_gainers"][:n],
+        top_losers=result["top_losers"][:n],
+        top_turnover=result["top_turnover"][:n],
+    )
+
+
 def lake_overview(as_of: str | date | None = None, top_n: int = 15) -> dict:
     import pit_lake
 
     root = pit_lake.lake_root()
     sig = pit_lake_engine._lake_signature(root)
     as_of_key = as_of.isoformat() if isinstance(as_of, date) else (str(as_of)[:10] if as_of else None)
-    key = (str(root), sig, as_of_key, int(top_n))
+    req_top_n = max(1, int(top_n))
+    cache_top_n = max(_CACHE_MAX_TOP_N, req_top_n)
+    key = (str(root), sig, as_of_key, cache_top_n)
     now = time.monotonic()
     with _lock:
         cached = _overview_cache.get(key)
         if cached is not None and (now - cached[0]) < _CACHE_TTL:
-            return cached[1]
+            return _slice_overview(cached[1], req_top_n)
     lookup = _get_sw_lookup()
     with _lock:
         cached = _overview_cache.get(key)
         if cached is not None and (time.monotonic() - cached[0]) < _CACHE_TTL:
-            return cached[1]
-        panel = pit_lake_engine.query_lake_cross_section(as_of=as_of, industry_lookup=lookup)
-        result = compute_overview(panel["items"], as_of=panel["as_of"], engine=panel["engine"], top_n=top_n)
+            return _slice_overview(cached[1], req_top_n)
+        panel = pit_lake_engine.query_lake_cross_section(
+            as_of=as_of,
+            industry_lookup=lookup,
+            include_fundamentals=False,
+        )
+        result = compute_overview(panel["items"], as_of=panel["as_of"], engine=panel["engine"], top_n=cache_top_n)
         if len(_overview_cache) > 64:
             _overview_cache.clear()
         _overview_cache[key] = (time.monotonic(), result)
-        return result
+        return _slice_overview(result, req_top_n)

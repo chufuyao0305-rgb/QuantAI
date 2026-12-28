@@ -4,7 +4,7 @@ D-048: supplements Zhitu with full-history daily bars (no 366-day cap) and
 adjustment factors. No redirects, no retries, bounded bytes; restrictions carry
 `scraped_public_unlicensed`.
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import io
 import json
 import math
@@ -366,3 +366,90 @@ def tdx_daily_package(trade_date: date | str, *, a_shares_only: bool = True) -> 
         return _tdx_parse_package(content, ymd, a_shares_only=a_shares_only)
     except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
         raise RuntimeError(f"TDX package {url} corrupt: {exc}") from exc
+
+
+_CN_TZ = timezone(timedelta(hours=8))
+_REALTIME_RESTRICTIONS = [
+    "provider_snapshot_not_proof_of_freshness",
+    "not_point_in_time",
+    "scraped_public_unlicensed",
+    "personal_only",
+]
+
+
+def _normalize_realtime_code(code: str) -> tuple[str, str, str]:
+    """Accept '000001.SZ' or 'CN:SZ:000001' -> (tencent_symbol, provider_code, bare_digits)."""
+    raw = str(code or "").strip().upper()
+    if raw.startswith("CN:") and len(raw.split(":")) == 3:
+        _, mkt, digits = raw.split(":")
+        raw = f"{digits}.{mkt}"
+    tx_sym, digits = _symbol(raw)
+    mkt_upper = tx_sym[:2].upper()
+    return tx_sym, f"{digits}.{mkt_upper}", digits
+
+
+def tencent_realtime_quote(code: str) -> dict:
+    """On-demand single-security Tencent live quote snapshot (SH/SZ/BJ)."""
+    tx_sym, provider_code, digits = _normalize_realtime_code(code)
+    url = f"https://qt.gtimg.cn/q={tx_sym}"
+    raw = _get(url, referer="https://gu.qq.com/")
+    text_body = raw.decode("gbk", "replace")
+    m = re.search(r'="([^"]*)"', text_body)
+    if not m or not m.group(1):
+        raise snapshots.InvalidSample("REALTIME_SCHEMA_INVALID")
+    parts = m.group(1).split("~")
+    if len(parts) < 38:
+        raise snapshots.InvalidSample("REALTIME_SCHEMA_INVALID")
+
+    price = _num(parts[3])
+    prev_close = _num(parts[4])
+    open_ = _num(parts[5])
+    vol_raw = _num(parts[6])
+    high = _num(parts[33])
+    low = _num(parts[34])
+    amt_wan = _num(parts[37])
+    stamp = str(parts[30] or "").strip()
+
+    if prev_close is None or prev_close <= 0 or price is None or price < 0:
+        raise snapshots.InvalidSample("REALTIME_SCHEMA_INVALID")
+    if not re.fullmatch(r"\d{14}", stamp):
+        raise snapshots.InvalidSample("REALTIME_SCHEMA_INVALID")
+    as_of = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=_CN_TZ)
+
+    # Suspended or pre-open quotes report open == 0 and volume == 0.
+    trading = price > 0 and (open_ is not None and open_ > 0)
+    if trading:
+        if high is None or low is None or high <= 0 or low <= 0:
+            raise snapshots.InvalidSample("REALTIME_SCHEMA_INVALID")
+
+    star = digits[:3] in ("688", "689")
+    if vol_raw is not None and vol_raw > 0:
+        volume_shares = int(round(vol_raw)) if star else int(round(vol_raw * 100))
+        volume_unit = "shares" if star else "lot_100_shares"
+    else:
+        volume_shares = 0 if trading else None
+        volume_unit = "shares" if star else "lot_100_shares"
+
+    amount_cny = round(amt_wan * 10000.0, 2) if amt_wan is not None and amt_wan >= 0 else 0.0
+    eff_price = price if trading else None
+    return dict(
+        provider_code=provider_code,
+        source_id="tencent_realtime",
+        currency="CNY",
+        trading=trading,
+        price=eff_price,
+        open=open_ if trading else None,
+        high=high if trading else None,
+        low=low if trading else None,
+        previous_close=prev_close,
+        change=round(eff_price - prev_close, 4) if eff_price is not None else None,
+        change_pct=round((eff_price / prev_close - 1) * 100, 4) if eff_price is not None else None,
+        volume_shares=volume_shares,
+        provider_volume_unit=volume_unit,
+        amount_cny=amount_cny,
+        as_of=as_of.isoformat(),
+        timestamp_basis="provider_local_time_assumed_Asia/Shanghai",
+        retrieved_at=datetime.now(timezone.utc).isoformat(),
+        restrictions=list(_REALTIME_RESTRICTIONS),
+    )
+

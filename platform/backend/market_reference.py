@@ -418,7 +418,7 @@ def sync_catalog(db, space, source: str = "auto") -> dict:
     errors: list[str] = []
 
     if source == "auto":
-        for name, loader in (("tencent", _catalog_from_tencent), ("zhitu", _catalog_from_zhitu), ("lake", _catalog_from_lake)):
+        for name, loader in (("tencent", _catalog_from_tencent), ("lake", _catalog_from_lake)):
             try:
                 rows = loader()
                 if rows:
