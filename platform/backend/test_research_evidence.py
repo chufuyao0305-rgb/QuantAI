@@ -1,5 +1,4 @@
 """Unit tests for research_evidence quantitative summary, PIT disclosure filter, and citation audit."""
-from types import SimpleNamespace
 import research_evidence
 
 
@@ -20,22 +19,41 @@ def test_quantitative_summary_computes_return_drawdown_and_volatility():
     assert summary["avg_volume"] == 20000.0
 
 
-def test_pit_disclosures_strictly_filters_future_disclosures(monkeypatch):
-    fake_inst = SimpleNamespace(local_symbol="000001", market="XSHE", name="平安银行")
-    fake_db = SimpleNamespace(execute=lambda *a, **kw: SimpleNamespace(first=lambda: fake_inst))
+def _single_instrument(monkeypatch):
+    import market_reference
+    monkeypatch.setattr(market_reference, "instruments",
+                        lambda *a, **kw: [dict(local_symbol="000001", market="XSHE", provider_symbol="000001.SZ")])
 
-    def fake_fund(db, space, sym, market=None):
-        assert sym == "000001" and market == "XSHE"
-        return dict(items=[
-            dict(kind="income", report_period="2023-12-31", disclosed_at="2024-03-15", dataset_id="d1", summary={"jlr": 460}),
-            dict(kind="income", report_period="2024-03-31", disclosed_at="2024-04-20", dataset_id="d1", summary={"jlr": 149}),
-        ])
 
-    monkeypatch.setattr(research_evidence.stock_research, "fundamental_disclosures", fake_fund)
-    # As of 2024-04-01: ONLY 2024-03-15 disclosure is visible (2024-04-20 MUST be excluded!)
-    visible = research_evidence.pit_disclosures(fake_db, "w1", "inst-1", "2024-04-01")
-    assert len(visible) == 1
-    assert visible[0]["disclosed_at"] == "2024-03-15"
+def test_pit_disclosures_prefers_lake_figures_and_hides_future_disclosures(monkeypatch):
+    import pit_fundamentals_lake
+    _single_instrument(monkeypatch)
+    calls = []
+
+    def fake_lake(symbol, as_of, limit):
+        calls.append((symbol, as_of))
+        return [dict(report_period="2024-03-31", disclosed_at="2024-04-20", roe=3.1, source="em"),
+                dict(report_period="2023-12-31", disclosed_at="2024-03-15", roe=12.5, net_profit=float("nan"), source="em")]
+
+    monkeypatch.setattr(pit_fundamentals_lake, "read_history_pit", fake_lake)
+    monkeypatch.setattr(research_evidence.stock_research, "fundamental_disclosures",
+                        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("dataset fallback must not run")))
+    visible = research_evidence.pit_disclosures(None, "w1", "inst-1", "2024-04-01")
+    assert calls == [("CN:SZ:000001", "2024-04-01")]
+    assert [d["disclosed_at"] for d in visible] == ["2024-03-15"]
+    assert visible[0]["summary"] == {"roe": 12.5}
+
+
+def test_pit_disclosures_falls_back_to_dataset_and_hides_future_disclosures(monkeypatch):
+    import pit_fundamentals_lake
+    _single_instrument(monkeypatch)
+    monkeypatch.setattr(pit_fundamentals_lake, "read_history_pit", lambda *a, **kw: [])
+    monkeypatch.setattr(research_evidence.stock_research, "fundamental_disclosures", lambda *a, **kw: dict(items=[
+        dict(kind="income", report_period="2023-12-31", disclosed_at="2024-03-15", dataset_id="d1"),
+        dict(kind="income", report_period="2024-03-31", disclosed_at="2024-04-20", dataset_id="d1"),
+    ]))
+    visible = research_evidence.pit_disclosures(None, "w1", "inst-1", "2024-04-01")
+    assert [d["disclosed_at"] for d in visible] == ["2024-03-15"]
 
 
 def test_single_stock_evidence_is_strict_json_when_lake_values_are_missing(monkeypatch):

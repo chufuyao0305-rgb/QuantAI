@@ -61,8 +61,49 @@ def quantitative_summary(bars: list[dict]) -> dict:
     )
 
 
+LAKE_FIELDS = ("roe", "np_margin", "gp_margin", "net_profit", "revenue", "eps_ttm",
+               "net_profit_yoy", "revenue_yoy", "equity_yoy", "debt_to_assets", "current_ratio", "cfo_to_np")
+
+
+def lake_symbol(inst) -> str:
+    raw_market = str(inst.get("market") or "").upper()
+    sym = str(inst.get("local_symbol") or "").strip()
+    if raw_market in ("SH", "SSE", "XSHG", "CN_SH", "SHANGHAI"):
+        ex = "SH"
+    elif raw_market in ("SZ", "SZSE", "XSHE", "CN_SZ", "SHENZHEN"):
+        ex = "SZ"
+    elif raw_market in ("BJ", "BSE", "CN_BJ", "BEIJING"):
+        ex = "BJ"
+    elif len(sym) == 6 and sym.isdigit():
+        ex = "SH" if sym.startswith(("60", "68")) else ("SZ" if sym.startswith(("00", "30")) else ("BJ" if sym.startswith(("43", "83", "87", "92")) else ""))
+    else:
+        ex = ""
+    return f"CN:{ex}:{sym}" if ex and len(sym) == 6 else str(inst.get("provider_symbol") or sym)
+
+
+def lake_disclosures(inst, as_of_iso: str, limit: int) -> list[dict]:
+    """Strictly PIT quarterly statements with figures from the PIT fundamentals lake."""
+    try:
+        import pit_fundamentals_lake
+        lake_rows = pit_fundamentals_lake.read_history_pit(lake_symbol(inst), as_of_iso, limit=limit)
+    except Exception:
+        return []
+    return [dict(
+        kind="quarterly_pit",
+        report_period=r.get("report_period"),
+        disclosed_at=str(r.get("disclosed_at"))[:10],
+        source_dataset_id=f"pit_fundamentals_lake:{r.get('source') or 'unknown'}",
+        summary={k: round(float(r[k]), 6) for k in LAKE_FIELDS
+                 if r.get(k) is not None and math.isfinite(float(r[k]))},
+    ) for r in lake_rows if r.get("disclosed_at") and str(r.get("disclosed_at"))[:10] <= as_of_iso]
+
+
 def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> list[dict]:
-    """Load strictly point-in-time (`disclosed_at <= as_of`) financial disclosures."""
+    """Load strictly point-in-time (`disclosed_at <= as_of`) financial disclosures.
+
+    The fundamentals lake carries the reported figures; workspace PIT datasets only list which
+    statements were disclosed, so they are the fallback.
+    """
     import market_reference
     import pit_backtest
 
@@ -70,14 +111,16 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
     if not rows:
         return []
     inst = rows[0]
+    as_of_iso = str(as_of)[:10]
+    items = lake_disclosures(inst, as_of_iso, limit)
+    if items:
+        return items[:limit]
     try:
         bundle = stock_research.fundamental_disclosures(
             db, space, inst["local_symbol"], max(limit, 8), pit_backtest.load, market=inst.get("market")
         )
     except Exception:
         bundle = {}
-    as_of_iso = str(as_of)[:10]
-    items = []
     for row in bundle.get("items") or []:
         disclosed = row.get("disclosed_at")
         if not disclosed or str(disclosed)[:10] > as_of_iso:
@@ -90,8 +133,7 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
             summary=row.get("summary") or {},
         ))
     items.sort(key=lambda x: (x["disclosed_at"], str(x.get("report_period") or "")), reverse=True)
-    if items:
-        return items[:limit]
+    return items[:limit]
 
     # Fallback: read strictly PIT quarterly statements from the local PIT fundamentals lake (`disclosed_at <= as_of`).
     try:
