@@ -108,6 +108,17 @@ async function consume(turn) {
   return { events, outcome: await turn.outcome };
 }
 
+// Each streamed token is its own event; runs keep stdout under the adapter's 64KB cap at 4096 output tokens.
+function eventRuns(events) {
+  const runs = [];
+  for (const e of events) {
+    const last = runs.at(-1);
+    if (last && last.type === e.event.type) last.count += 1;
+    else runs.push({ seq: e.seq, type: e.event.type, count: 1 });
+  }
+  return runs;
+}
+
 function checkCompleted(result) {
   const { events, outcome } = result;
   assert.equal(outcome.status, 'completed', 'turn ' + outcome.status + ': ' + JSON.stringify(outcome.error ?? outcome.reason ?? null));
@@ -142,7 +153,7 @@ try {
     ...(workflowPrompt !== null ? { prompt_sha256: transport.calls.promptSha256 } : {}),
     answer:result.outcome.answer,usage:result.outcome.usage,
     transport_calls:transport.calls.count,external_calls:transport.calls.count,
-    events:result.events.map(e=>({seq:e.seq,type:e.event.type}))})+'\n');
+    events:eventRuns(result.events)})+'\n');
 } catch (error) {
   const reason=String(error?.message ?? error).replaceAll(process.env.DEEPSEEK_API_KEY || '\0', '[redacted]').slice(0, 300);
   process.stderr.write('ENGINE_CONTRACT_FAILED ' + reason + '\n'); process.exitCode=1;
