@@ -22,8 +22,14 @@ def _engine_env():
     return env
 
 
-def run(check_live,output_limit=512,*,evidence,timeout_seconds=25):
-    if not 0<timeout_seconds<=25:
+def engine_timeout(output_limit):
+    # Streaming time grows with the output cap; the engine's own watchdog fires 5 seconds earlier.
+    return 25+output_limit//32
+
+
+def run(check_live,output_limit=512,*,evidence,timeout_seconds=None):
+    timeout_seconds=timeout_seconds or engine_timeout(output_limit)
+    if not 0<timeout_seconds<=engine_timeout(4096):
         raise ValueError('ENGINE_INVALID_LIMIT')
     from live_model_budget import require_enabled
     require_enabled()

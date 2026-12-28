@@ -127,7 +127,10 @@ function checkCompleted(result) {
   assert.ok(outcome.answer?.trim());
 }
 
-const watchdog = setTimeout(() => process.exit(2), 20000);
+const watchdog = setTimeout(() => {
+  process.stderr.write('ENGINE_CONTRACT_FAILED watchdog timeout\n');
+  process.exit(2);
+}, (20 + Math.floor(outputLimit / 32)) * 1000);
 try {
   const transport = deepseekTransport();
   const result = await consume(engineWith(transport).ask(question));
