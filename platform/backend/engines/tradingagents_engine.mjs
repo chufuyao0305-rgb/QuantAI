@@ -140,5 +140,8 @@ try {
     answer:result.outcome.answer,usage:result.outcome.usage,
     transport_calls:transport.calls.count,external_calls:transport.calls.count,
     events:result.events.map(e=>({seq:e.seq,type:e.event.type}))})+'\n');
-} catch (_) { process.stderr.write('ENGINE_CONTRACT_FAILED\n'); process.exitCode=1; }
+} catch (error) {
+  const reason=String(error?.message ?? error).replaceAll(process.env.DEEPSEEK_API_KEY || '\0', '[redacted]').slice(0, 300);
+  process.stderr.write('ENGINE_CONTRACT_FAILED ' + reason + '\n'); process.exitCode=1;
+}
 finally { clearTimeout(watchdog); }

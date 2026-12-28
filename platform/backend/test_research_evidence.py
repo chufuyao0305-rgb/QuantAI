@@ -38,6 +38,21 @@ def test_pit_disclosures_strictly_filters_future_disclosures(monkeypatch):
     assert visible[0]["disclosed_at"] == "2024-03-15"
 
 
+def test_single_stock_evidence_is_strict_json_when_lake_values_are_missing(monkeypatch):
+    import json
+    nan = float("nan")
+    monkeypatch.setattr(research_evidence, "pit_disclosures", lambda *a: [
+        dict(kind="quarterly_pit", report_period="2024-09-30", disclosed_at="2024-10-26", summary={"roe": nan, "eps_ttm": 1.5})])
+    history = dict(provider_symbol="600519.SH", price_basis="raw", items=[
+        dict(date="2024-10-30", open=1500.0, high=1510.0, low=1490.0, close=1505.0, volume=nan),
+        dict(date="2024-10-31", open=1505.0, high=1520.0, low=1500.0, close=1515.0, volume=float("inf"))])
+    evidence, facts = research_evidence.enrich_single_stock_evidence(None, "w1", "inst-1", history, "2024-10-31")
+    json.dumps(evidence, allow_nan=False)
+    json.dumps(facts, allow_nan=False)
+    assert evidence["fundamental_disclosures"][0]["summary"] == {"roe": None, "eps_ttm": 1.5}
+    assert evidence["bars"][0]["volume"] is None and evidence["bars"][1]["close"] == 1515.0
+
+
 def test_audit_citations_flags_grounded_vs_unverified_and_future_dates():
     valid = ["2024-01-02", "2024-01-03", "2024-01-04"]
     good = research_evidence.audit_citations(

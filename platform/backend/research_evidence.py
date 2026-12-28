@@ -120,7 +120,7 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
                     k: round(float(r[k]), 6)
                     for k in ("roe", "np_margin", "gp_margin", "net_profit", "revenue", "eps_ttm",
                               "net_profit_yoy", "revenue_yoy", "equity_yoy", "debt_to_assets", "current_ratio", "cfo_to_np")
-                    if r.get(k) is not None
+                    if r.get(k) is not None and math.isfinite(float(r[k]))
                 },
             ))
     except Exception:
@@ -128,11 +128,22 @@ def pit_disclosures(db, space, instrument_id, as_of: str, limit: int = 4) -> lis
     return items[:limit]
 
 
+def finite(value):
+    """Replace NaN/inf (missing values in lake Parquet) with None so evidence stays strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite(v) for v in value]
+    return value
+
+
 def enrich_single_stock_evidence(db, space, instrument_id, history: dict, as_of: str) -> tuple[dict, list[dict]]:
     """Build enriched single-stock AI evidence packet + structured audit facts."""
-    bars = history.get("items") or []
-    qsum = quantitative_summary(bars)
-    disclosures = pit_disclosures(db, space, instrument_id, as_of)
+    bars = finite(history.get("items") or [])
+    qsum = finite(quantitative_summary(bars))
+    disclosures = finite(pit_disclosures(db, space, instrument_id, as_of))
     evidence = dict(
         kind="single_stock",
         instrument=history.get("provider_symbol"),

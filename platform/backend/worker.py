@@ -291,6 +291,8 @@ def execute(self, task_id, attempt):
         except (ValueError,OSError,SQLAlchemyError) as error:
             code=str(error) if isinstance(error,ValueError) and str(error).startswith(
                 ('LIVE_MODEL_','DEEPSEEK_','REPLAY_','MODEL_CONFIG_','ANALYSIS_')) else 'ANALYSIS_FAILED'
+            if code=='ANALYSIS_FAILED':
+                logging.warning("Analysis task %s failed", task, exc_info=True)
             with engine.begin() as db:
                 tasks.finish(db,task,attempt,token,error=code)
         return

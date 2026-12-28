@@ -47,7 +47,7 @@ def run(check_live,output_limit=512,*,evidence,timeout_seconds=25):
     try:
         while True:
             try:
-                output,_=process.communicate(timeout=0.5)
+                output,err=process.communicate(timeout=0.5)
                 break
             except subprocess.TimeoutExpired:
                 if time.monotonic()>deadline:
@@ -55,6 +55,8 @@ def run(check_live,output_limit=512,*,evidence,timeout_seconds=25):
                 if not check_live():
                     raise ValueError('ANALYSIS_STOPPED')
         if process.returncode or len(output)>65536 or not check_live():
+            _log.warning('engine failed rc=%s out_bytes=%s stderr=%s',process.returncode,len(output or b''),
+                         (err or b'').decode('utf-8',errors='replace').strip()[-300:])
             raise ValueError('ENGINE_CONTRACT_FAILED')
         result=json.loads(output)
         if (result.get('commit')!=COMMIT or result.get('external_calls')!=1
