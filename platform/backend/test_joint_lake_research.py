@@ -109,12 +109,12 @@ def test_lake_research_frozen_builds_pit_evidence_and_detects_tamper(tmp_path):
     assert ev['excess_return'] == round(-0.223589 - (-0.088585), 6)
     assert ev['top_features'][0]['feature'] == 'RESI5'
 
-    # Validate offline output contract with CN:SH:600519 evidence
+    # Validate the live output contract with CN:SH:600519 evidence
     from engines.tradingagents import COMMIT
     ev_hash = digest(top['evidence'])
     answer = json.dumps(dict(
         schema_version=1, instrument='CN:SH:600519', as_of='2026-12-17',
-        label='up_session', evidence_sha256=ev_hash,
+        label='up_session', evidence_sha256=ev_hash, assessment='Closed above the open.',
         citations=[dict(
             snapshot_version=top['evidence']['snapshot_version'],
             instrument='CN:SH:600519', date='2026-12-17',
@@ -123,10 +123,10 @@ def test_lake_research_frozen_builds_pit_evidence_and_detects_tamper(tmp_path):
     ))
     validated = joint_screens.validate_output(
         top['evidence'],
-        dict(commit=COMMIT, transport_calls=1, external_calls=0, answer=answer),
-        live=False,
+        dict(commit=COMMIT, transport_calls=1, external_calls=1, answer=answer, mode='deepseek_live',
+             estimated_peak_amount='0.01'),
     )
-    assert validated['synthetic'] is False
+    assert validated['synthetic'] is False and validated['external_calls'] == 1
 
     # Tampering predictions.parquet must raise JOINT_PREDICTION_LINEAGE_INVALID
     (tmp_path / 'output' / 'predictions.parquet').write_bytes(b'tampered')

@@ -154,7 +154,18 @@ def finish(db,space,reservation,actual=None):
     db.execute(text('UPDATE budget_reservations SET status=:status,actual=:actual WHERE id=:id'),dict(id=reservation,status=status,actual=actual))
 
 
-def reserve_live_call(db, space, owner, call_id, output_limit, fingerprint: str, *, input_limit=None):
+def finish_bounded(db, space, reservation, actual):
+    """Settle at most the admitted amount (a retried attempt may bill twice); the global ledger keeps every call."""
+    if actual is not None:
+        admitted = db.scalar(text('SELECT amount FROM budget_reservations WHERE id=:id AND workspace_id=:space'),
+                             dict(id=reservation, space=space))
+        if admitted is not None:
+            actual = str(min(Decimal(actual), admitted))
+    finish(db, space, reservation, actual)
+
+
+def reserve_live_call(db, space, owner, call_id, output_limit, fingerprint: str, *, input_limit=None,
+                      source='unattributed'):
     """Unified live-model reservation across workspace budget + global safety cap.
 
     When the workspace has a configured `research_budgets` policy, the conservative peak
@@ -171,16 +182,16 @@ def reserve_live_call(db, space, owner, call_id, output_limit, fingerprint: str,
         peak = peak_raw.quantize(Decimal('0.000001'), rounding=ROUND_UP)
         reservation_id, _ = reserve(db, space, owner, call_id, fingerprint, peak, live_budget.PRICE_VERSION)
     if input_limit is not None:
-        live_budget.reserve(db, call_id, output_limit, input_limit=input_limit)
+        live_budget.reserve(db, call_id, output_limit, input_limit=input_limit, space=space, source=source)
     else:
-        live_budget.reserve(db, call_id, output_limit)
+        live_budget.reserve(db, call_id, output_limit, space=space, source=source)
     return reservation_id
 
 
 def settle_live_call(db, space, reservation_id, call_id, usage_dict, output_limit):
-    """Settle both the global safety cap and the workspace reservation with actual token cost."""
+    """Settle both ledgers once the provider accepted the call; unusable usage keeps the peak charge."""
     import live_model_budget as live_budget
-    amount = live_budget.settle(db, call_id, usage_dict, output_limit)
+    amount = live_budget.settle_billed(db, call_id, usage_dict, output_limit)
     if reservation_id is not None:
         actual = Decimal(amount).quantize(Decimal('0.000001'), rounding=ROUND_UP)
         finish(db, space, reservation_id, actual=actual)

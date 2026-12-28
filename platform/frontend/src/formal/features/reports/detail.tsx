@@ -7,7 +7,7 @@ import { FormalPage, Guard } from '../../components'
 import { Button, Alert, Descriptions, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { EvidenceDetails } from '@/identity/DailyHistory'
-import { BackLink, fmtCnTime, fmtTimeText, short, term } from '../shared'
+import { BackLink, fmtCnTime, fmtTimeText, reportBanner, short, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -108,7 +108,7 @@ export function ReportDetailPage() {
         <Loadable loading={detail.loading} error={mismatch ? 'missing' : detail.error} reload={detail.reload}>
           {report && detail.data && (
             <>
-              <Alert type="warning" showIcon message={t('reportsHint')} />
+              <Alert showIcon {...reportBanner(t, report as unknown as Record<string, unknown>)} />
               <Panel title={tf('ui.reportInputs')} testId="report-inputs">
                 <Descriptions column={2} size="small" bordered>
                   <Descriptions.Item label={t('reportSnapshot')}>{report.inputs.dataset_version_id}</Descriptions.Item>
@@ -122,11 +122,11 @@ export function ReportDetailPage() {
                   </Descriptions.Item>
                 </Descriptions>
               </Panel>
-              <div className="formal-row-actions">
+              {report.inputs.dataset_version_id && <div className="formal-row-actions">
                 <Button size="small" onClick={() => setEvidence(report.inputs.dataset_version_id)}>
                   {t('historyTitle')}
                 </Button>
-              </div>
+              </div>}
               {report.workflow_execution && <Panel title={tf('workflow.execution')} testId="workflow-report">
                 {report.workflow_execution.steps.map((step) => <div key={step.id ?? step.node}>
                   <strong>{tf('workflow.node.' + step.node)}</strong>

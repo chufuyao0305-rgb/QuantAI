@@ -16,13 +16,13 @@ def test_graph_fans_out_and_runs_prompt_through_transport():
     calls = []
     progress = []
 
-    def transport(check_live, output_limit, evidence):
-        assert check_live() and output_limit == 512
+    def transport(check_live, output_limit, evidence, node_id):
+        assert check_live() and output_limit == 512 and node_id == "model"
         calls.append(evidence["prompt"])
         return {
-            "answer": "fixture",
+            "answer": "observation",
             "usage": {},
-            "external_calls": 0,
+            "external_calls": 1,
             "prompt_sha256": sha256(evidence["prompt"].encode()).hexdigest(),
         }
 
@@ -50,6 +50,15 @@ def test_graph_does_not_complete_failed_model():
             'instrument_id': 'fixture', 'as_of': '2024-01-01', 'dataset_sha256': 'example', 'output_token_limit': 512,
         }, fail, lambda: True, lambda kind, payload: progress.append((kind, payload)))
     assert progress[-1] == ('step.started', {'node_id': 'model', 'kind': 'model'})
+
+
+def test_graph_caps_live_model_nodes():
+    graph = [{"id": "source", "kind": "evidence"}]
+    for n in range(4):
+        graph += [{"id": f"p{n}", "kind": "prompt", "dependencies": ["source"], "prompt": "Review"},
+                  {"id": f"m{n}", "kind": "model", "dependencies": [f"p{n}"]}]
+    with pytest.raises(ValidationError, match="model"):
+        GraphDefinition(name="Too many", graph=graph)
 
 
 def test_graph_rejects_cycle():

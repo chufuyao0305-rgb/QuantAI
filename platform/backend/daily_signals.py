@@ -76,7 +76,7 @@ def _offline_daily_ai_brief(digest_payload: dict) -> dict:
     )
 
 
-def build_daily_ai_brief(digest_payload: dict, *, db=None, use_live: bool = True) -> dict:
+def build_daily_ai_brief(digest_payload: dict, *, db=None, use_live: bool = True, space=None, user=None) -> dict:
     """Generate concise post-close strategy signal brief via DeepSeek with safe offline fallback."""
     if not use_live:
         return _offline_daily_ai_brief(digest_payload)
@@ -122,7 +122,7 @@ def build_daily_ai_brief(digest_payload: dict, *, db=None, use_live: bool = True
             ),
         )
         parsed, usage, cost = strategy_ai_draft._call_deepseek_json(
-            _DAILY_AI_SYSTEM_PROMPT, compact, db=db
+            _DAILY_AI_SYSTEM_PROMPT, compact, db=db, space=space, user=user, source="daily_signal_brief"
         )
         summary = str(parsed.get("summary") or "").strip()
         action_note = str(parsed.get("action_note") or "").strip()
@@ -728,7 +728,7 @@ def run_pipeline(
         )
 
         if include_ai_brief:
-            ai_brief = build_daily_ai_brief(digest_payload, db=db, use_live=True)
+            ai_brief = build_daily_ai_brief(digest_payload, db=db, use_live=True, space=space, user=user)
             digest_payload["ai_brief"] = ai_brief
             rebalance_plan["ai_brief"] = ai_brief
 

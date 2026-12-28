@@ -109,14 +109,9 @@ def seed_report_history(db, space, owner, count=23):
 
 if __name__ == "__main__":
     import tasks
-    seed("browser-data")
-    seed("browser-m2")
-    seed("browser-m3b")
-    seed("browser-m3c")
-    seed("browser-m4a")
-    seed("browser-m4b")
-    seed("browser-m4c")
-    seed("browser-session")
+    import real_bars
+    spaces = [seed(login)[0] for login in ("browser-data", "browser-m2", "browser-m3b", "browser-m3c",
+                                           "browser-m4a", "browser-m4b", "browser-m4c", "browser-session")]
     paging_space,_=seed('browser-report-pages')
     with engine.begin() as db:
         owner=db.scalar(text('SELECT user_id FROM memberships WHERE workspace_id=:space'),dict(space=paging_space))
@@ -127,6 +122,10 @@ if __name__ == "__main__":
         db.execute(text("INSERT INTO memberships(user_id,workspace_id,role) VALUES (:user,:space,'researcher')"),
                    dict(user=researcher, space=research_space))
     space, _ = seed("browser")
+    # AI research and joint screening accept only real data: recorded A-share bars, never synthetic prices.
+    with engine.begin() as db:
+        real_bars.seed_lake(db, spaces + [research_space, space])
+        real_bars.pit_dataset(db, spaces[3])
     # Hold one real queued delivery for the browser's cancel/reconnect exercise.
     with engine.begin() as db:
         owner = db.scalar(text("SELECT user_id FROM memberships WHERE workspace_id=:space"), dict(space=space))

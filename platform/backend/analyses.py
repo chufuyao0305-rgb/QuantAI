@@ -1,11 +1,13 @@
-"""Offline report scaffold; deliberately no live model transport."""
+"""Research run admission and live or replayed report assembly."""
 from hashlib import sha256
 import json
+from uuid import UUID, uuid5
 from sqlalchemy import text
 import analysis_prechecks as checks
+import live_model_budget as live_budget
+import model_replay
 import research_budgets as budgets
 import tasks
-import workflow_versions
 
 
 def submit(db,space,user,key,token,body):
@@ -26,69 +28,95 @@ def submit(db,space,user,key,token,body):
     return str(task),True
 
 
+def model_call_id(task,inputs,node_id=None):
+    """Ledger key of one model call: the task id for the run's first model node, a derived id for later ones."""
+    graph=(inputs.get('workflow') or {}).get('graph') or []
+    model_nodes=[n['id'] for n in graph if n.get('kind')=='model']
+    if node_id is None or not model_nodes or node_id==model_nodes[0]:
+        return task
+    if node_id not in model_nodes:
+        raise ValueError('ENGINE_CONTRACT_FAILED')
+    return uuid5(UUID(str(task)),node_id)
+
+
+def model_call_ids(task,inputs):
+    graph=(inputs.get('workflow') or {}).get('graph') or []
+    nodes=[n['id'] for n in graph if n.get('kind')=='model'] or [None]
+    return [model_call_id(task,inputs,node) for node in nodes]
+
+
 def settle(db,task,succeeded):
-    row=db.execute(text('SELECT t.workspace_id,r.reservation_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).first()
+    row=db.execute(text('SELECT t.workspace_id,t.attempt,r.reservation_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).first()
     if row:
         actual = None
         if succeeded:
-            if row.inputs.get('mode') == 'deepseek_live':
-                import live_model_budget as live_budget
-                actual = live_budget.actual_amount(db, task) or '0'
+            if row.inputs.get('mode') == live_budget.LIVE_MODE:
+                actual = live_budget.actual_total(db, model_call_ids(task, row.inputs), row.attempt)
             else:
                 actual = '0'
-        budgets.finish(db,row.workspace_id,row.reservation_id,actual)
+        budgets.finish_bounded(db,row.workspace_id,row.reservation_id,actual)
     else:
         import joint_screens
         joint_screens.settle(db,task,succeeded)
 
 
-def report(db,task,engine_result=None,workflow_execution=None):
+def replayed(db,task):
+    """Recorded result for a replay run, verified against its immutable recording."""
     row=db.execute(text('SELECT t.workspace_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).one()
+    recording=model_replay.get(db,row.workspace_id,row.inputs['replay_recording_id'])
+    return recording
+
+
+def report(db,task,engine_result=None,workflow_execution=None,recording=None):
+    row=db.execute(text('SELECT t.workspace_id,t.owner_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).one()
     body=checks.Input(**{k:row.inputs[k] for k in checks.Input.model_fields})
-    _,fingerprint=checks.frozen(db,row.workspace_id,body)
+    values,fingerprint=checks.frozen(db,row.workspace_id,body)
     expected=sha256(json.dumps(row.inputs,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     if fingerprint!=expected:
         raise checks.AdmissionError('ANALYSIS_PRECHECK_MISMATCH')
-    if body.workflow_version_id=='offline-evidence-v2' and (
-        not engine_result or engine_result.get('commit')!=row.inputs['engine_commit']):
-        raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
-    if body.mode=='deepseek_live':
-        if not engine_result or engine_result.get('mode')!='deepseek_live':
+    replay=body.mode==live_budget.REPLAY_MODE
+    if replay:
+        if recording is None or recording['id']!=row.inputs['replay_recording_id']:
             raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
-        import bars as bars_mod
-        import research_evidence
-        snap_ref = str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake'
-        facts = [dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
-        citation_audit = None
-        history = bars_mod.history(db, row.workspace_id, True, str(body.instrument_id),
-                                   str(body.dataset_version_id) if body.dataset_version_id else None,
-                                   'raw', None, body.as_of)
-        if history and history.get('items'):
-            _, extra_facts = research_evidence.enrich_single_stock_evidence(
-                db, row.workspace_id, str(body.instrument_id), history, row.inputs['as_of'])
-            facts.extend(extra_facts)
-            valid_dates = [str(b.get('date') or b.get('trade_date'))[:10] for b in history['items']]
-            citation_audit = research_evidence.audit_citations(
-                engine_result.get('answer', ''), valid_dates, row.inputs['as_of'])
-        out = dict(kind='live_research_report',schema_version=1,synthetic=row.inputs['synthetic'],
-                   engine='TradingAgents',engine_result=engine_result,external_calls=1,currency='CNY',
-                   estimated_peak_amount=engine_result['estimated_peak_amount'],
-                   input_hash=expected,inputs=row.inputs,
-                   facts=facts,
-                   inferences=[engine_result['answer']],risks=[],uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None)
-        if citation_audit is not None:
-            out['citation_audit'] = citation_audit
-        return out
-    workflow = row.inputs.get("workflow")
-    report = dict(kind='offline_research_report',schema_version=1,synthetic=True,
-      engine='TradingAgents' if engine_result else 'deterministic-contract-scaffold',engine_result=engine_result,external_calls=0,actual_amount='0',currency='CNY',
-      input_hash=expected,inputs=row.inputs,
-      facts=[dict(code='SYNTHETIC_DATA_REFERENCE',snapshot_id=str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake',sha256=row.inputs['dataset_sha256'])],
-      inferences=[],risks=['SYNTHETIC_ONLY','NOT_INVESTMENT_ANALYSIS'],
-      uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None)
+        engine_result=recording['result'].get('engine_result')
+        workflow_execution=recording['result'].get('workflow_execution')
+    workflow=row.inputs.get('workflow')
+    if body.workflow_version_id=='offline-evidence-v2':
+        if (not engine_result or engine_result.get('commit')!=row.inputs['engine_commit']
+                or engine_result.get('mode')!=live_budget.LIVE_MODE):
+            raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
+    elif not workflow or workflow_execution is None:
+        raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
+    if not replay:
+        model_replay.record(db,row.workspace_id,'analysis',checks.replay_key(values),
+                            dict(engine_result=engine_result,workflow_execution=workflow_execution),
+                            model=row.inputs['provider_model'],source_task=task,user=row.owner_id)
+    snap_ref=str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake'
+    facts=[dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
+    out=dict(kind='live_research_report',schema_version=1,synthetic=False,
+             engine='TradingAgents' if engine_result else 'model-workflow',
+             engine_result=engine_result,external_calls=0 if replay else len(model_call_ids(task,row.inputs)),currency='CNY',
+             input_hash=expected,inputs=row.inputs,facts=facts,risks=[],
+             uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None,
+             inferences=[engine_result['answer']] if engine_result else [])
+    if replay:
+        out.update(actual_amount='0',estimated_peak_amount='0',replay=model_replay.provenance(recording),
+                   original_amount=(engine_result or {}).get('estimated_peak_amount'))
+    elif engine_result:
+        out['estimated_peak_amount']=engine_result['estimated_peak_amount']
     if workflow:
-        report["engine"] = "offline-workflow"
-        if workflow.get("graph") and workflow_execution is None:
-            raise checks.AdmissionError("ENGINE_CONTRACT_FAILED")
-        report["workflow_execution"] = workflow_execution or workflow_versions.execute(workflow, row.inputs)
-    return report
+        out['workflow_execution']=workflow_execution
+        return out
+    import bars as bars_mod
+    import research_evidence
+    history=bars_mod.history(db,row.workspace_id,True,str(body.instrument_id),
+                             str(body.dataset_version_id) if body.dataset_version_id else None,
+                             'raw',None,body.as_of)
+    if history and history.get('items'):
+        _,extra_facts=research_evidence.enrich_single_stock_evidence(
+            db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
+        facts.extend(extra_facts)
+        valid_dates=[str(b.get('date') or b.get('trade_date'))[:10] for b in history['items']]
+        out['citation_audit']=research_evidence.audit_citations(
+            engine_result.get('answer',''),valid_dates,row.inputs['as_of'])
+    return out

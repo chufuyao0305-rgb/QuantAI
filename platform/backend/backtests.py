@@ -151,15 +151,17 @@ def result(db, task):
         JOIN strategies s ON s.id=b.strategy_id WHERE b.task_id=:id"""), dict(id=task)).one()
     strategy = dict(id=str(row.strategy_id), kind=row.kind, params=row.params, provenance=row.provenance)
     evidence = None
+    synthetic = True
     if row.provenance:
         source, manifest, ohlcv = source_rows(db,row.workspace_id,row.provenance)
         evidence = dict(dataset_version_id=str(source.id),dataset_sha256=source.sha256,
                         as_of=manifest['end_date'],price_basis='raw',volume_unit='shares')
+        synthetic = source.source_id == 'fixture'
     else:
         ohlcv = synthetic_universe.ohlcv()
     orders, equity, final_cash = _run_backtest(strategy, ohlcv)
     import backtest_engine_unified
-    payload = dict(kind='rule_baseline_backtest', schema_version=1, synthetic=True,
+    payload = dict(kind='rule_baseline_backtest', schema_version=1, synthetic=synthetic,
                 strategy=strategy, external_calls=0, input_evidence=evidence, mode='exploratory',
                 execution=dict(account=100000,open_cost=0.0005,close_cost=0.0015,
                                min_cost=0,trade_unit=1,tax_model=None,slippage_model=None,
@@ -169,7 +171,7 @@ def result(db, task):
                              final_equity=equity[-1]['equity'],
                              return_rate=round((equity[-1]['equity'] - 100000.0) / 100000.0, 6)),
                 orders=orders, equity=equity,
-                risks=['SYNTHETIC_ONLY', 'RULE_BASELINE_NOT_INVESTMENT'],
+                risks=['SYNTHETIC_ONLY' if synthetic else 'SINGLE_INSTRUMENT_SNAPSHOT', 'RULE_BASELINE_NOT_INVESTMENT'],
                 uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])
     return backtest_engine_unified.enrich_backtest_result(payload, engine_name='baseline', initial_cash=100000.0)
 
@@ -177,10 +179,12 @@ def result(db, task):
 def source_rows(db, space, provenance):
     """Verify the exact report evidence, without resolving the current snapshot head."""
     import io
+    import os
     import pyarrow.parquet as pq
     import snapshots
-    row = db.execute(text(snapshots.QUERY + " AND s.id=:id AND s.source_id='fixture'"),
-                     dict(space=space,id=provenance['dataset_version_id'])).first()
+    authorized = str(space) == os.environ.get('QUANTAI_ZHITU_WORKSPACE')
+    row = db.execute(text(snapshots.QUERY + " AND s.id=:id AND (s.source_id='fixture' OR :authorized)"),
+                     dict(space=space,id=provenance['dataset_version_id'],authorized=authorized)).first()
     if row is None or str(row.instrument_id) != provenance['instrument_id']:
         raise ValueError('BACKTEST_EVIDENCE_MISSING')
     manifest, data = snapshots.verified(row)

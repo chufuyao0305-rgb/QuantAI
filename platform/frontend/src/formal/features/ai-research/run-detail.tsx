@@ -6,7 +6,7 @@ import { useLoad, Loadable, KpiRow, KpiCard, Panel } from '../../kit'
 import { useMemo, useEffect, useState } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { ReloadOutlined } from '@ant-design/icons'
-import { BackLink, TaskDetailData, fmtCnTime, term } from '../shared'
+import { BackLink, TaskDetailData, fmtCnTime, reportBanner, term } from '../shared'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -23,8 +23,7 @@ function TaskResult({ data }: { data: TaskDetailData }) {
   if (data.operation === 'analysis' && (result.kind === 'offline_research_report' || result.kind === 'live_research_report')) {
     return (
       <>
-        <Alert type={result.kind === 'live_research_report' ? 'info' : 'warning'} showIcon
-          message={result.kind === 'live_research_report' ? 'DeepSeek Flash' : t('offlineReport')} />
+        <Alert showIcon {...reportBanner(t, result)} />
         <p className="qa-dim formal-note">{t('reportUncertainty')}</p>
         <Descriptions column={1} size="small" bordered>
           <Descriptions.Item label={t('reportFacts')}>

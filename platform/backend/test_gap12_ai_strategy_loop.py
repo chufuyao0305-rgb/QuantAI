@@ -10,7 +10,7 @@ def _post(c, path, body, key=None):
     return c.post('/api/v1/' + path, json=body, headers={'Idempotency-Key': key or str(uuid4())})
 
 
-def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client):
+def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client, monkeypatch):
     space, _ = sign_in(client)
     with engine.begin() as db:
         pit_id = _make_pit_dataset(db, space, n_days=40)
@@ -21,7 +21,7 @@ def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client):
     draft_res = client.post('/api/v1/strategies/ai-draft', json=dict(
         prompt='低估值 PE<25 且动量上涨，均线多头，选前3只股票，持有5天，止损8%，止盈20%',
         name='AI Value Momentum V1',
-        mode='offline',
+        mode='rules',
     ))
     assert draft_res.status_code == 200, draft_res.text
     draft = draft_res.json()['data']
@@ -36,10 +36,12 @@ def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client):
     assert len(client.get('/api/v1/strategies').json()['data']['items']) == before_count
 
     # Live mode must fail closed when DEEPSEEK_API_KEY / QUANTAI_LIVE_MODELS_ENABLED is unset
-    live_res = client.post('/api/v1/strategies/ai-draft', json=dict(
-        prompt='动量策略',
-        mode='live',
-    ))
+    with monkeypatch.context() as off:
+        off.delenv('QUANTAI_LIVE_MODELS_ENABLED', raising=False)
+        live_res = client.post('/api/v1/strategies/ai-draft', json=dict(
+            prompt='动量策略',
+            mode='live',
+        ))
     assert live_res.status_code == 409
     assert live_res.json()['error']['code'] == 'DEEPSEEK_DISABLED'
 
@@ -61,7 +63,7 @@ def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client):
     assert bt1_detail['status'] == 'succeeded', bt1_detail
 
     # 4. AI diagnoses backtest V1 and proposes validated optimized DSL draft
-    diag_res = client.post(f'/api/v1/backtests/{bt1_task}/ai-diagnose', json=dict(mode='offline'))
+    diag_res = client.post(f'/api/v1/backtests/{bt1_task}/ai-diagnose', json=dict(mode='rules'))
     assert diag_res.status_code == 200, diag_res.text
     diag = diag_res.json()['data']
     assert diag['backtest_task_id'] == bt1_task
@@ -118,7 +120,7 @@ def test_diagnose_backtest_unwraps_dict_standard_metrics_and_handles_turnover_an
         'read',
         lambda db, space, user, tid: [dict(id=str(tid), operation='backtest', status='succeeded', result=fake_result)],
     )
-    out = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't1', strategy_ai_draft.DiagnoseRequest(mode='offline'))
+    out = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't1', strategy_ai_draft.DiagnoseRequest(mode='rules'))
     obs = out['observed_metrics']
     assert abs(obs['max_drawdown'] - 0.1501) < 1e-6
     assert abs(obs['sharpe_ratio'] - (-0.38)) < 1e-6
@@ -149,7 +151,7 @@ def test_diagnose_backtest_unwraps_dict_standard_metrics_and_handles_turnover_an
         'read',
         lambda db, space, user, tid: [dict(id=str(tid), operation='backtest', status='succeeded', result=fake_mom)],
     )
-    out2 = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't2', strategy_ai_draft.DiagnoseRequest(mode='offline'))
+    out2 = strategy_ai_draft.diagnose_backtest(None, 'sp', 'u', 't2', strategy_ai_draft.DiagnoseRequest(mode='rules'))
     codes2 = {d['code'] for d in out2['diagnosis']}
     assert 'HIGH_TURNOVER' in codes2
     assert 'UNDERPERFORM_BENCHMARK' in codes2

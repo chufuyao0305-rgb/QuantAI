@@ -43,22 +43,28 @@ QUEUE_BY_OPERATION = {
 # Single-process harnesses (tests, capacity probes) consume every class plus the legacy default queue.
 ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
 
-def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS):
+def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS, call_id=None, attempt=1):
+    """One DeepSeek call under the shared ledger; `call_id` keys further calls of the same task."""
     from engines.tradingagents import run
 
     live_budget.require_enabled()
     if not check_live():
         raise ValueError('ANALYSIS_STOPPED')
+    call = live_budget.attempt_call(call_id or task, attempt)
     with engine.begin() as db:
-        live_budget.reserve(db, task, output_limit, input_limit=input_limit)
+        space = source = None
+        if str(call) != str(task):
+            owner = db.execute(text('SELECT workspace_id, operation FROM tasks WHERE id=:id'), dict(id=task)).one()
+            space, source = owner.workspace_id, 'task:' + owner.operation
+        live_budget.reserve(db, call, output_limit, input_limit=input_limit, space=space, source=source)
     try:
-        result = run(check_live, output_limit, evidence=evidence, live=True)
+        result = run(check_live, output_limit, evidence=evidence)
         with engine.begin() as db:
-            result['estimated_peak_amount'] = live_budget.settle(db, task, result['usage'], output_limit)
+            result['estimated_peak_amount'] = live_budget.settle(db, call, result['usage'], output_limit)
         return result
     except Exception:
         with engine.begin() as db:
-            live_budget.release(db, task)
+            live_budget.release(db, call)
         raise
 
 
@@ -157,22 +163,29 @@ def execute(self, task_id, attempt):
                 with engine.begin() as db:
                     joint_screens.lock_parent(db,task)
                     child,parent=joint_screens.child_input(db,task)
-                from engines.tradingagents import run
                 def check_live():
                     with engine.begin() as db:
                         active=db.scalar(text('SELECT status FROM tasks WHERE id=:id'),dict(id=child.parent_id))
                         return active=='queued' and tasks.live(db,task,attempt,token,renew=True)
                 output_limit=parent.inputs['model']['max_output_tokens']
-                live=parent.inputs['request']['mode']==live_budget.LIVE_MODE
-                if live:
-                    output=run_live(task,check_live,output_limit,child.evidence,input_limit=live_budget.JOINT_INPUT_TOKENS)
+                mode=parent.inputs['request']['mode']
+                recording_id=joint_screens.candidate_of(parent,child).get('replay_recording_id')
+                if mode==live_budget.LIVE_MODE:
+                    output=run_live(task,check_live,output_limit,child.evidence,input_limit=live_budget.JOINT_INPUT_TOKENS,attempt=attempt)
+                elif mode==live_budget.REPLAY_MODE:
+                    import model_replay
+                    if not check_live(): raise ValueError('ANALYSIS_STOPPED')
+                    with engine.connect() as db:
+                        output=model_replay.get(db,child.workspace_id,recording_id)['result']
                 else:
-                    output=run(check_live,output_limit,evidence=child.evidence)
-                validated=joint_screens.validate_output(child.evidence,output,live)
+                    raise ValueError('JOINT_MODE_RETIRED')
+                validated=joint_screens.validate_output(child.evidence,output,mode,recording_id)
                 with engine.begin() as db:
                     joint_screens.lock_parent(db,task)
                     def publish():
                         joint_screens.child_input(db,task)
+                        if mode==live_budget.LIVE_MODE:
+                            joint_screens.record_replay(db,child,parent,output,task)
                         return validated
                     tasks.finish(db,task,attempt,token,publish=publish)
             else:
@@ -180,7 +193,7 @@ def execute(self, task_id, attempt):
                     tasks.finish(db,task,attempt,token,publish=lambda:joint_screens.aggregate(db,task))
         except (ValueError,OSError,SQLAlchemyError) as error:
             code=str(error)
-            if not isinstance(error,ValueError) or not (code.startswith(('JOINT_','BUDGET_','LIVE_MODEL_','DEEPSEEK_')) or code in ('ANALYSIS_STOPPED','ENGINE_TIMEOUT','ENGINE_CONTRACT_FAILED')):
+            if not isinstance(error,ValueError) or not (code.startswith(('JOINT_','BUDGET_','LIVE_MODEL_','DEEPSEEK_','REPLAY_')) or code in ('ANALYSIS_STOPPED','ENGINE_TIMEOUT','ENGINE_CONTRACT_FAILED')):
                 code='JOINT_EVALUATION_FAILED'
             with engine.begin() as db:
                 if joint_operation=='joint_evaluate': joint_screens.lock_parent(db,task)
@@ -237,45 +250,47 @@ def execute(self, task_id, attempt):
             def check_live():
                 with engine.begin() as db:
                     return tasks.live(db,task,attempt,token,renew=True)
-            if inputs.get("workflow", {}).get("graph"):
-                from engines.tradingagents import run
+            recording=None
+            if inputs.get('mode')==live_budget.REPLAY_MODE:
+                progress('step.started', {'node_id': 'replay', 'kind': 'replay'})
+                with engine.connect() as db:
+                    recording=analyses.replayed(db,task)
+                progress('step.completed', {'node_id': 'replay', 'kind': 'replay'})
+            elif inputs.get('mode')!=live_budget.LIVE_MODE:
+                raise ValueError('ANALYSIS_MODE_RETIRED')
+            elif inputs.get("workflow", {}).get("graph"):
                 from workflow_versions import execute_graph
-                is_live_graph = inputs.get('mode') == live_budget.LIVE_MODE and inputs["workflow"].get("allow_live") is True
-                def run_graph_model(check_fn, limit, *, evidence, live=False):
-                    if live:
-                        return run_live(task, check_fn, limit, evidence)
-                    return run(check_fn, limit, evidence=evidence)
-                workflow_execution = execute_graph(inputs["workflow"], inputs, run_graph_model, check_live, progress, live=is_live_graph)
-            if inputs['workflow_version_id']=='offline-evidence-v2':
-                from engines.tradingagents import run
+                def run_graph_model(check_fn, limit, *, evidence, node_id):
+                    return run_live(task, check_fn, limit, evidence, call_id=analyses.model_call_id(task, inputs, node_id),
+                                    attempt=attempt)
+                workflow_execution = execute_graph(inputs["workflow"], inputs, run_graph_model, check_live, progress)
+            elif inputs['workflow_version_id']=='offline-evidence-v2':
+                import bars
+                import research_evidence
+                from datetime import date
+                import analysis_prechecks as checks_mod
                 output_limit=inputs.get('output_token_limit',512)
-                if inputs['mode']==live_budget.LIVE_MODE:
-                    import bars
-                    import research_evidence
-                    from datetime import date
-                    with engine.connect() as db:
-                        import analysis_prechecks as checks_mod
-                        space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
-                        snap_id = inputs.get('dataset_version_id')
-                        history=bars.history(db,space,True,inputs['instrument_id'],snap_id,
-                                             'raw',None,date.fromisoformat(inputs['as_of']))
-                        actual_sha = (history.get('artifact_sha256') or checks_mod.lake_bars_sha256(history['items'])) if history and history.get('items') else None
-                        if not history or not history['items'] or actual_sha != inputs['dataset_sha256']:
-                            raise ValueError('ANALYSIS_SOURCE_CHANGED')
-                        evidence, _ = research_evidence.enrich_single_stock_evidence(
-                            db, space, inputs['instrument_id'], history, inputs['as_of'])
-                    evidence['language'] = inputs['language']
-                    progress('step.started', {'node_id': 'engine', 'kind': 'model'})
-                    engine_result=run_live(task,check_live,output_limit,evidence)
-                    progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
-                else:
-                    progress('step.started', {'node_id': 'engine', 'kind': 'model'})
-                    engine_result=run(check_live,output_limit)
-                    progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
+                with engine.connect() as db:
+                    space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
+                    snap_id = inputs.get('dataset_version_id')
+                    history=bars.history(db,space,True,inputs['instrument_id'],snap_id,
+                                         'raw',None,date.fromisoformat(inputs['as_of']))
+                    actual_sha = (history.get('artifact_sha256') or checks_mod.lake_bars_sha256(history['items'])) if history and history.get('items') else None
+                    if not history or not history['items'] or actual_sha != inputs['dataset_sha256']:
+                        raise ValueError('ANALYSIS_SOURCE_CHANGED')
+                    evidence, _ = research_evidence.enrich_single_stock_evidence(
+                        db, space, inputs['instrument_id'], history, inputs['as_of'])
+                evidence['language'] = inputs['language']
+                progress('step.started', {'node_id': 'engine', 'kind': 'model'})
+                engine_result=run_live(task,check_live,output_limit,evidence,attempt=attempt)
+                progress('step.completed', {'node_id': 'engine', 'kind': 'model'})
+            else:
+                raise ValueError('ANALYSIS_WORKFLOW_RETIRED')
             with engine.begin() as db:
-                tasks.finish(db,task,attempt,token,publish=lambda:analyses.report(db,task,engine_result,workflow_execution))
+                tasks.finish(db,task,attempt,token,publish=lambda:analyses.report(db,task,engine_result,workflow_execution,recording))
         except (ValueError,OSError,SQLAlchemyError) as error:
-            code=str(error) if isinstance(error,ValueError) and str(error).startswith(('LIVE_MODEL_','DEEPSEEK_')) else 'ANALYSIS_FAILED'
+            code=str(error) if isinstance(error,ValueError) and str(error).startswith(
+                ('LIVE_MODEL_','DEEPSEEK_','REPLAY_','MODEL_CONFIG_','ANALYSIS_')) else 'ANALYSIS_FAILED'
             with engine.begin() as db:
                 tasks.finish(db,task,attempt,token,error=code)
         return
@@ -469,7 +484,7 @@ def dispatch(publish=publish_task):
         try:
             publish(str(item.task_id), item.attempt, item.operation)
         except Exception:
-            logging.warning("Broker publish failed for outbox %s", item.id)
+            logging.warning("Broker publish failed for outbox %s", item.id, exc_info=True)
             db.execute(text("""UPDATE outbox SET retry_count=retry_count+1,
                                due_at=clock_timestamp()+interval '5 seconds' WHERE id=:id"""), dict(id=item.id))
             return False

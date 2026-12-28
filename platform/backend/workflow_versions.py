@@ -1,4 +1,4 @@
-"""Workspace-scoped offline research workflows and immutable prompt revisions."""
+"""Workspace-scoped research workflows and immutable prompt revisions."""
 import json
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
@@ -30,10 +30,15 @@ class GraphNode(BaseModel, extra="forbid"):
     prompt: str | None = Field(default=None, max_length=2000)
 
 
+MAX_MODEL_NODES = 3
+RUN_MODES = ["deepseek_live", "replay"]
+
+
 class GraphDefinition(BaseModel, extra="forbid"):
     name: str = Field(min_length=1, max_length=80)
     graph: list[GraphNode] = Field(min_length=2, max_length=12)
-    allow_live: bool = False
+    # Every model node calls DeepSeek; the flag is kept so published definitions stay readable.
+    allow_live: bool = True
 
     @model_validator(mode="after")
     def valid_graph(self):
@@ -43,8 +48,8 @@ class GraphDefinition(BaseModel, extra="forbid"):
         model_nodes = [node for node in self.graph if node.kind == "model"]
         if not model_nodes:
             raise ValueError("Include a model node")
-        if self.allow_live and len(model_nodes) > 3:
-            raise ValueError("Live graph workflows support at most 3 model nodes")
+        if len(model_nodes) > MAX_MODEL_NODES:
+            raise ValueError("Graph workflows support at most 3 model nodes")
         for node in self.graph:
             deps = node.dependencies
             if len(set(deps)) != len(deps) or any(dependency not in nodes for dependency in deps):
@@ -77,10 +82,12 @@ def publish(db, space, user, definition):
 
 
 def as_item(row):
+    """Linear definitions have no model node and graphs over the node limit cannot run; both stay listed as retired."""
     defn = row.definition or {}
-    modes = ["offline_contract", "deepseek_live"] if (defn.get("graph") and defn.get("allow_live") is True) else ["offline_contract"]
-    return dict(id=str(row.id), version=row.version, engine="offline-workflow",
-                modes=modes, **defn)
+    graph = defn.get("graph") or []
+    runnable = bool(graph) and len([n for n in graph if n.get("kind") == "model"]) <= MAX_MODEL_NODES
+    return dict(id=str(row.id), version=row.version, engine="model-workflow",
+                modes=list(RUN_MODES) if runnable else [], retired=not runnable, **defn)
 
 
 def list_for_workspace(db, space):
@@ -101,21 +108,7 @@ def get(db, space, identifier):
     return as_item(row) if row else None
 
 
-def execute(workflow, inputs):
-    evidence = {key: inputs[key] for key in ("instrument_id", "as_of", "dataset_sha256")}
-    results = []
-    for kind in workflow["nodes"]:
-        if kind == "evidence":
-            result = evidence
-        elif kind == "prompt":
-            result = {"rendered_prompt": workflow["prompt"] + "\n" + json.dumps(evidence, sort_keys=True)}
-        else:
-            result = {"limitations": ["SYNTHETIC_ONLY", "HISTORICAL_AVAILABILITY_UNVERIFIED"]}
-        results.append({"node": kind, "output": result})
-    return {"mode": "offline_workflow", "steps": results}
-
-
-def execute_graph(workflow, inputs, run_model, check_live, on_progress=None, *, live=False):
+def execute_graph(workflow, inputs, run_model, check_live, on_progress=None):
     nodes = {node["id"]: node for node in workflow["graph"]}
     sequence = TopologicalSorter({key: node["dependencies"] for key, node in nodes.items()})
     evidence = {key: inputs[key] for key in ("instrument_id", "as_of", "dataset_sha256")}
@@ -137,19 +130,15 @@ def execute_graph(workflow, inputs, run_model, check_live, on_progress=None, *, 
             rendered = next(iter(dependencies.values()))["rendered_prompt"]
             if len(rendered.encode("utf-8")) > 16000:
                 raise ValueError("WORKFLOW_PROMPT_LIMIT")
-            if live:
-                response = run_model(check_live, inputs["output_token_limit"],
-                                     evidence={"kind": "workflow_prompt", "prompt": rendered}, live=True)
-            else:
-                response = run_model(check_live, inputs["output_token_limit"],
-                                     evidence={"kind": "workflow_prompt", "prompt": rendered})
+            response = run_model(check_live, inputs["output_token_limit"],
+                                 evidence={"kind": "workflow_prompt", "prompt": rendered}, node_id=key)
             if response.get("prompt_sha256") != sha256(rendered.encode("utf-8")).hexdigest():
                 raise ValueError("WORKFLOW_PROMPT_MISMATCH")
             result = {k: response[k] for k in ("answer", "usage", "prompt_sha256", "external_calls")}
         else:
-            result = {"limitations": ["SYNTHETIC_ONLY", "HISTORICAL_AVAILABILITY_UNVERIFIED"] if not live else ["LIVE_WORKFLOW_BOUNDED", "NOT_INVESTMENT_ADVICE"]}
+            result = {"limitations": ["LIVE_WORKFLOW_BOUNDED", "HISTORICAL_AVAILABILITY_UNVERIFIED", "NOT_INVESTMENT_ADVICE"]}
         outputs[key] = result
         steps.append({"id": key, "node": kind, "output": result})
         if on_progress:
             on_progress('step.completed', {'node_id': key, 'kind': kind})
-    return {"mode": "offline_workflow", "steps": steps}
+    return {"mode": "deepseek_workflow", "steps": steps}

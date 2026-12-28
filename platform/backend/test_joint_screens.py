@@ -1,4 +1,4 @@
-"""M3-C synthetic contract acceptance, with actual offline Node engine calls."""
+"""M3-C joint screening acceptance: real Node engine calls against the loopback DeepSeek test double."""
 import copy
 from decimal import Decimal
 from uuid import uuid4
@@ -11,6 +11,7 @@ import joint_screens as joint
 import research_budgets as budgets
 from strategy_versions import digest,encoded
 from test_tasks import isolated_dispatch,consumer,wait_for
+import deepseek_test_double
 
 
 def post(client,path,body,key=None):
@@ -19,12 +20,13 @@ def post(client,path,body,key=None):
 
 @pytest.fixture(scope='module')
 def real_training():
-    # Train/replay once using actual Qlib. Each test registers a copy of these
-    # immutable engine artifacts in its own workspace; joint AI calls stay real.
+    # Train once with actual Qlib on recorded real A-share daily bars (AI admission refuses synthetic
+    # instruments). Each test registers a copy of these immutable artifacts in its own workspace.
+    import real_bars
     import trainings
     from engines.train_process import run
     return run(lambda:True,dict(securities=5,sessions=60,seed=42,params=trainings.DEFAULT_PARAMS,
-                               segments=[dict(train=[3,29],valid=[30,39],test=[40,58])]))
+                               segments=[dict(train=[3,29],valid=[30,39],test=[40,58])],bars_rows=real_bars.training_rows(60)))
 
 
 def setup(client,monkeypatch,real_training,policy=True):
@@ -36,8 +38,8 @@ def setup(client,monkeypatch,real_training,policy=True):
         train=submit_training(client);worker.execute.run(train,1)
     result=client.get('/api/v1/tasks/'+train).json()['data']['result']
     mapping=post(client,'joint-mappings',dict(name='Contract labels v1')).json()['data']
-    model=post(client,'model-configs',dict(name='Joint offline config')).json()['data']
-    if policy: assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    model=post(client,'model-configs',dict(name='Joint DeepSeek config')).json()['data']
+    if policy: assert client.put('/api/v1/budgets',json=dict(monthly_limit='1',concurrency=1,expected_version=0)).status_code==200
     body=dict(prediction_id=result['prediction_id'],mapping_version_id=mapping['id'],model_config_version_id=model['id'],
               as_of=result['as_of'],candidate_limit=3)
     return space,train,result,body
@@ -66,7 +68,7 @@ def test_joint_real_engine_evidence_formula_limits_and_export(client,monkeypatch
     space,train,original,body=setup(client,monkeypatch,real_training)
     body['candidate_limit']=2
     admission,quote=submit(client,body)
-    assert quote['candidate_count']==2 and quote['estimated_amount']=='0' and quote['external_calls_enabled'] is False
+    assert quote['candidate_count']==2 and Decimal(quote['estimated_amount'])>0 and quote['external_calls_enabled'] is True
     assert quote['output_token_upper']==1024
     task=admission['task_id']
     worker.execute.run(task,1)  # Early aggregation must not fail/complete the parent.
@@ -81,7 +83,7 @@ def test_joint_real_engine_evidence_formula_limits_and_export(client,monkeypatch
     assert detail['status']=='succeeded',detail
     report=detail['result']
     assert report['completion']=='complete' and report['counts']==dict(total=5,selected=2,evaluated=2,unassessed=0,not_selected=3)
-    assert report['as_of']==body['as_of'] and report['external_calls']==0
+    assert report['as_of']==body['as_of'] and report['external_calls']==2 and report['synthetic'] is False
     assert len(evidence)==2
     for ev in evidence:
         assert all(b['date']<=body['as_of'] for b in ev['bars'])
@@ -91,7 +93,8 @@ def test_joint_real_engine_evidence_formula_limits_and_export(client,monkeypatch
         assert candidate['raw_score']==raw[index]['score'] and candidate['quant_rank']==index+1
         assert candidate['quant_score']==pytest.approx(100*(4-index)/4,abs=1e-8)
         if index<2:
-            expected=Decimal('0.8')*Decimal(str(candidate['quant_score']))+Decimal('0.2')*Decimal(report['mapping']['config'][candidate['label']])
+            assert candidate['score_source']=='ai_score'
+            expected=Decimal('0.8')*Decimal(str(candidate['quant_score']))+Decimal('0.2')*Decimal(str(candidate['ai_score']))
             assert candidate['joint_score']==pytest.approx(float(expected),abs=1e-8)
             assert candidate['citations'][0]['evidence_sha256']==candidate['evidence_sha256']
         else:
@@ -99,10 +102,10 @@ def test_joint_real_engine_evidence_formula_limits_and_export(client,monkeypatch
     assert client.get('/api/v1/joint-screens/'+task+'/export').json()==detail
     with engine.connect() as db:
         rows=db.execute(text('SELECT b.status,b.actual FROM joint_children c JOIN budget_reservations b ON b.id=c.reservation_id WHERE c.parent_id=:id'),dict(id=task)).all()
-        assert len(rows)==2 and all(r.status=='settled' and r.actual==0 for r in rows)
+        assert len(rows)==2 and all(r.status=='settled' and 0<r.actual<=Decimal(quote['estimated_amount'])/2 for r in rows)
         for child in admission['children']:
             payload=db.scalar(text('SELECT payload FROM task_results WHERE task_id=:id'),dict(id=child['task_id']))
-            assert payload['engine_result']['engine']=='TradingAgents'
+            assert payload['engine_result']['engine']=='TradingAgents' and payload['origin']=='deepseek-flash'
             assert payload['engine_result']['events'][-1]['type']=='turn.completed'
 
 
@@ -152,7 +155,7 @@ def test_precheck_idempotency_expiry_and_input_binding(client,monkeypatch,real_t
     quote=post(client,'joint-screens/precheck',body).json()['data']
     with engine.begin() as db: db.execute(text("UPDATE joint_prechecks SET expires_at=now()-interval '1 second' WHERE token_hash=:id"),dict(id=__import__('hashlib').sha256(quote['precheck_token'].encode()).hexdigest()))
     assert post(client,'joint-screens',dict(body,precheck_token=quote['precheck_token'])).status_code==409
-    for n in (0,6,True): assert post(client,'joint-screens/precheck',dict(body,candidate_limit=n)).status_code==422
+    for n in (0,21,True): assert post(client,'joint-screens/precheck',dict(body,candidate_limit=n)).status_code==422
     assert post(client,'joint-screens/precheck',dict(body,as_of='2099-01-01')).status_code==422
 
 
@@ -228,7 +231,8 @@ def test_actual_joint_process_cancel_lease_and_late_result(client,monkeypatch,re
     actual,spawn=tradingagents.run,tradingagents.subprocess.Popen
     processes=[]
     def tracked(*args,**kwargs):
-        assert not any('KEY' in k or 'DATABASE' in k for k in kwargs['env'])
+        assert [k for k in kwargs['env'] if 'KEY' in k]==['DEEPSEEK_API_KEY']
+        assert not any('DATABASE' in k for k in kwargs['env'])
         process=spawn(*args,**kwargs);processes.append(process);return process
     def trigger():
         if 'cancel' in stop:
@@ -246,11 +250,13 @@ def test_actual_joint_process_cancel_lease_and_late_result(client,monkeypatch,re
             calls+=1
             if calls==3: trigger()
             return check_live()
-        return actual(live,limit,transport_mode='stall',**kwargs)
+        deepseek_test_double.behave(stall=True)
+        return actual(live,limit,**kwargs)
     with monkeypatch.context() as patch:
         patch.setattr(tradingagents.subprocess,'Popen',tracked)
         patch.setattr(tradingagents,'run',interrupted)
         worker.execute.run(child,1)
+    deepseek_test_double.behave()
     assert processes and all(p.poll() is not None for p in processes)
     with engine.connect() as db: assert db.scalar(text('SELECT count(*) FROM task_results WHERE task_id=:id'),dict(id=child))==0
     if 'lease' in stop:
@@ -363,7 +369,8 @@ def test_real_broker_duplicate_delivery_and_parent_reconciliation(client,monkeyp
             wait_for(str(delivered),'succeeded')
         # Coordinator reconciliation is idempotent after a lost post-child callback.
         with engine.begin() as db: joint.reconcile(db);joint.reconcile(db)
-        assert worker.dispatch()
+        # The consumer's own post-child reconcile may still hold the parent row; wait for it to commit.
+        assert any(worker.dispatch() or __import__('time').sleep(.125) for _ in range(40))
         wait_for(parent,'succeeded')
         worker.execute.delay(str(delivered),1)
         detail=client.get('/api/v1/joint-screens/'+parent).json()['data']
@@ -382,8 +389,9 @@ def test_timeout_and_final_lease_exhaustion_release_budget(client,monkeypatch,re
     children=admission['children']
     from engines import tradingagents
     actual=tradingagents.run
+    deepseek_test_double.behave(stall=True)
     with monkeypatch.context() as patch:
-        patch.setattr(tradingagents,'run',lambda check,limit,**kw:actual(check,limit,timeout_seconds=.3,transport_mode='stall',**kw))
+        patch.setattr(tradingagents,'run',lambda check,limit,**kw:actual(check,limit,**{**kw,'timeout_seconds':.3}))
         worker.execute.run(children[0]['task_id'],1)
     child=children[1]['task_id']
     for attempt in range(1,4):
@@ -413,6 +421,36 @@ def test_joint_populated_downgrade_preserves_history(client,monkeypatch,real_tra
     assert result.returncode!=0 and 'preserve history' in result.stderr
     with engine.connect() as db: assert db.scalar(text('SELECT version_num FROM alembic_version'))==expected
     assert client.get('/api/v1/joint-screens/'+admission['task_id']).status_code==200
+
+
+def test_replay_reuses_recorded_evaluations_without_new_calls(client,monkeypatch,real_training):
+    space,_,_,body=setup(client,monkeypatch,real_training)
+    body['candidate_limit']=2
+    for mode,code in (('offline_contract','JOINT_MODE_RETIRED'),('replay','JOINT_REPLAY_MISSING')):
+        refused=post(client,'joint-screens/precheck',dict(body,mode=mode))
+        assert refused.status_code==422 and refused.json()['error']['code']==code
+    live=complete(client,submit(client,body)[0]['task_id'])
+    calls=deepseek_test_double.calls()
+    admission,quote=submit(client,dict(body,mode='replay'))
+    assert quote['estimated_amount']=='0' and quote['external_calls_enabled'] is False
+    replayed=complete(client,admission['task_id'])
+    assert deepseek_test_double.calls()==calls
+    report=replayed['result']
+    assert report['external_calls']==0 and report['actual_amount'] in ('0','0.000000') and 'REPLAYED_RECORDING' in report['restrictions']
+    assert [c['label'] for c in report['candidates']]==[c['label'] for c in live['result']['candidates']]
+    with engine.connect() as db:
+        assert db.scalar(text("SELECT count(*) FROM live_model_calls l JOIN joint_children c ON c.task_id=l.task_id WHERE c.parent_id=:id"),
+                         dict(id=admission['task_id']))==0
+
+
+def test_synthetic_candidates_are_refused(client,monkeypatch,real_training):
+    space,_,_,body=setup(client,monkeypatch,real_training)
+    with engine.connect() as db:
+        inputs,_=joint.frozen(db,space,joint.Input(**body))
+        joint.admissible(db,space,joint.Input(**body),inputs)
+        inputs['candidates'][0]['instrument']='SYNTH_0'
+        with pytest.raises(ValueError,match='JOINT_DATA_SYNTHETIC'):
+            joint.admissible(db,space,joint.Input(**body),inputs)
 
 
 def test_pending_parent_cannot_starve_ready_aggregation_batch(client,monkeypatch,real_training):

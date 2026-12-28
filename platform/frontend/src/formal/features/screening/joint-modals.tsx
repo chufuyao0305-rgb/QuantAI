@@ -40,7 +40,7 @@ export function JointDetailModal({
       onCancel={onClose}
       footer={<Button onClick={onClose}>{t('jointClose')}</Button>}
     >
-      <Alert type="warning" showIcon message={view.result?.mode === 'deepseek_live' ? 'DeepSeek Flash' : t('jointHint')} />
+      <Alert type="warning" showIcon message={view.result?.mode === 'deepseek_live' ? 'DeepSeek Flash' : view.result?.mode === 'replay' ? t('jointModeReplay') : t('jointEvaluated')} />
       {error && <Alert type="error" showIcon message={term(t, error)} className="formal-inner-alert" />}
       <p className="qa-dim formal-note" style={{ marginTop: 10 }}>
         <span className="qa-mono">{view.task_id}</span> · {term(t, view.status)} · {t('jointAsOf')}:{' '}
@@ -137,7 +137,9 @@ export function JointDetailModal({
                     row.ai_status === 'evaluated'
                       ? view.result?.mode === 'deepseek_live'
                         ? 'jointEvaluatedLive'
-                        : 'jointEvaluated'
+                        : view.result?.mode === 'replay'
+                          ? 'jointEvaluatedReplay'
+                          : 'jointEvaluated'
                       : row.ai_status === 'not_selected'
                         ? 'jointNotSelected'
                         : 'jointMissing',

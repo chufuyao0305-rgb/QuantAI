@@ -175,7 +175,7 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
             {t('jointCount')}: {quote.candidate_count} · {t('jointTokens')}: {quote.output_token_upper} ·{' '}
             {t('jointCost')}: {quote.estimated_amount} {quote.currency}
           </p>
-          {mode === 'offline_contract' && <p className="qa-dim formal-note">{t('jointNoExternal')}</p>}
+          {mode === 'replay' && <p className="qa-dim formal-note">{t('jointNoExternal')}</p>}
           <Table<JointCandidate>
             className="qa-table"
             rowKey="instrument"

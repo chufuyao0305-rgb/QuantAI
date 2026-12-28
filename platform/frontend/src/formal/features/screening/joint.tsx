@@ -47,8 +47,8 @@ export function JointScreensPage() {
           onChange={c.setMode}
           disabled={c.busy}
           options={[
-            { value: 'offline_contract', label: c.language === 'zh' ? '离线测试' : 'Offline test' },
             { value: 'deepseek_live', label: 'DeepSeek Flash' },
+            { value: 'replay', label: c.language === 'zh' ? '回放实网录制（0 费用）' : 'Replay recordings (0 cost)' },
           ]}
         />
         {c.error && <Alert type="error" showIcon message={term(t, c.error)} />}

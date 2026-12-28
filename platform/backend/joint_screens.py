@@ -1,4 +1,4 @@
-"""Bounded synthetic joint screening using existing tasks, budgets and engine adapter."""
+"""Bounded joint screening of real candidates using existing tasks, budgets and engine adapter."""
 from datetime import date,datetime,time,timezone,timedelta
 from decimal import Decimal,ROUND_HALF_UP
 import math
@@ -10,6 +10,9 @@ from pathlib import Path
 
 from pydantic import BaseModel,Field,field_validator,model_validator
 from sqlalchemy import text
+import model_catalog
+import model_configs
+import model_replay
 import research_budgets as budgets
 import prediction_backtests
 import tasks
@@ -20,12 +23,15 @@ LABELS=('up_session','down_session','flat_session')
 TERMINAL=('succeeded','failed','cancelled')
 FORMULA='rank-percentile-weighted-label-v1'
 TZ=timezone(timedelta(hours=8))
+LEGACY_MODE='offline_contract'
+ADMISSION_MODES=(live_budget.LIVE_MODE,live_budget.REPLAY_MODE)
 
 
 def engine_manifest():
     from engines.tradingagents_paths import resolve_engine_dir
+    from engines.tradingagents import ENGINE_SCRIPT
     root=resolve_engine_dir()
-    script=Path(__file__).with_name('engines')/'tradingagents_offline.mjs'
+    script=Path(__file__).with_name('engines')/ENGINE_SCRIPT
     files={p.relative_to(root/'dist').as_posix():sha256(p.read_bytes()).hexdigest() for p in sorted((root/'dist').rglob('*.js'))}
     if not files: raise ValueError('JOINT_ENGINE_UNAVAILABLE')
     return dict(commit='1441337941cfca71085719daa1997cb3a4335694',
@@ -56,7 +62,8 @@ class Input(BaseModel,extra='forbid'):
     as_of:date
     candidate_limit:int=Field(default=3,ge=1,le=20,strict=True)
     language:Literal['zh','en']='zh'
-    mode:Literal['offline_contract','deepseek_live']='offline_contract'
+    # offline_contract stays parseable so admitted runs remain verifiable; admission rejects it.
+    mode:Literal['offline_contract','deepseek_live','replay']='deepseek_live'
 
     @model_validator(mode='after')
     def check_source(self):
@@ -75,7 +82,7 @@ class Draft(BaseModel,extra='forbid'):
 
 def create_mapping(db,space,user,body):
     config=dict(body.model_dump(mode='json'),formula_version=FORMULA,rounding='half_up_6_decimals',
-                label_definition='synthetic_session_close_vs_open',origin='offline_contract_fixture')
+                label_definition='session_close_vs_open',origin='deepseek_joint_evaluation')
     fingerprint=digest(config)
     row=db.execute(text('INSERT INTO joint_mappings(workspace_id,created_by,config,sha256) VALUES (:space,:user,CAST(:config AS jsonb),:hash) ON CONFLICT(workspace_id,sha256) DO NOTHING RETURNING id'),
                    dict(space=space,user=user,config=encoded(config),hash=fingerprint)).first()
@@ -266,7 +273,8 @@ def frozen(db,space,body):
     model=db.execute(text('SELECT * FROM model_configs WHERE id=:id AND workspace_id=:space'),dict(id=body.model_config_version_id,space=space)).first()
     if model is None: raise ValueError('JOINT_MODEL_MISSING')
     model_data=dict(name=model.name,provider=model.provider,model=model.model,max_output_tokens=model.max_output_tokens)
-    if model.provider!='offline-fixture' or digest(model_data)!=model.input_hash: raise ValueError('JOINT_MODEL_INTEGRITY_FAILED')
+    known=model_configs.is_legacy(model.provider) or model_catalog.model(model.provider,model.model) is not None
+    if not known or digest(model_data)!=model.input_hash: raise ValueError('JOINT_MODEL_INTEGRITY_FAILED')
     if body.lake_research_task_id is not None:
         config,candidates=_lake_research_frozen(db,space,body)
     else:
@@ -310,11 +318,36 @@ def frozen(db,space,body):
         estimate=live_budget.maximum_cost(model.max_output_tokens,input_limit=live_budget.JOINT_INPUT_TOKENS)*sum(c['selected'] for c in candidates)
         inputs.update(estimated_amount=str(estimate),price_version=live_budget.PRICE_VERSION,
                       external_calls_enabled=True,provider_model=live_budget.MODEL)
+    elif body.mode==live_budget.REPLAY_MODE:
+        for candidate in candidates:
+            if not candidate['selected']: continue
+            recording=model_replay.find(db,space,'joint_evaluate',replay_key(candidate['evidence_sha256'],inputs['model']))
+            if recording is None: raise ValueError('JOINT_REPLAY_MISSING')
+            candidate['replay_recording_id']=recording['id']
+        inputs.update(price_version='replay-zero-v1',provider_model=model.model)
     return inputs,digest(inputs)
 
 
+def replay_key(evidence_sha256,model):
+    from engines.tradingagents import COMMIT
+    return model_replay.request_key('joint_evaluate',dict(
+        evidence_sha256=evidence_sha256,provider=model['provider'],model=model['model'],
+        max_output_tokens=model['max_output_tokens'],engine_commit=COMMIT))
+
+
+def admissible(db,space,body,inputs):
+    """New runs need a live or replay mode, a catalog model and real (non-synthetic) candidates."""
+    if body.mode not in ADMISSION_MODES: raise ValueError('JOINT_MODE_RETIRED')
+    if model_configs.is_legacy(inputs['model']['provider']): raise ValueError('MODEL_CONFIG_LEGACY')
+    if model_configs.is_disabled(db,space,body.model_config_version_id): raise ValueError('MODEL_CONFIG_DISABLED')
+    if any(str(c['instrument']).startswith('SYNTH_') for c in inputs['candidates']): raise ValueError('JOINT_DATA_SYNTHETIC')
+
+
 def precheck(db,space,user,body):
+    if body.mode not in ADMISSION_MODES: raise ValueError('JOINT_MODE_RETIRED')
+    if model_configs.is_disabled(db,space,body.model_config_version_id): raise ValueError('MODEL_CONFIG_DISABLED')
     inputs,fingerprint=frozen(db,space,body)
+    admissible(db,space,body,inputs)
     selected_count=sum(c['selected'] for c in inputs['candidates'])
     if body.mode==live_budget.LIVE_MODE:
         live_budget.require_enabled()
@@ -340,6 +373,7 @@ def precheck(db,space,user,body):
 
 def submit(db,space,user,key,token,body):
     policy=budgets.lock(db,space)
+    if body.mode not in ADMISSION_MODES: raise ValueError('JOINT_MODE_RETIRED')
     inputs,fingerprint=frozen(db,space,body)
     previous=db.execute(text("SELECT id,input_hash FROM tasks WHERE workspace_id=:space AND owner_id=:user AND operation='joint_screen' AND idempotency_key=:key"),dict(space=space,user=user,key=key)).first()
     if previous:
@@ -347,6 +381,7 @@ def submit(db,space,user,key,token,body):
         return str(previous.id),False
     row=db.execute(text('SELECT * FROM joint_prechecks WHERE token_hash=:token AND workspace_id=:space AND owner_id=:user AND expires_at>now() FOR UPDATE'),dict(token=sha256(token.encode()).hexdigest(),space=space,user=user)).first()
     if not row or row.consumed_at or policy is None or row.budget_version!=policy.version: raise ValueError('JOINT_PRECHECK_STALE')
+    admissible(db,space,body,inputs)
     if row.input_hash!=fingerprint or digest(row.inputs)!=fingerprint: raise ValueError('JOINT_PRECHECK_MISMATCH')
     # Capacity is rechecked now; actual per-child reservations happen on dispatch.
     usage=budgets.usage(db,space)
@@ -398,27 +433,41 @@ def child_input(db,task):
     if expected is None or expected['evidence']!=child.evidence: raise ValueError('JOINT_EVIDENCE_INTEGRITY_FAILED')
     live=parent.inputs['request'].get('mode')==live_budget.LIVE_MODE
     child_amount=str(live_budget.maximum_cost(parent.inputs['model']['max_output_tokens'],input_limit=live_budget.JOINT_INPUT_TOKENS)) if live else '0'
-    child_price=live_budget.PRICE_VERSION if live else 'offline-zero-v1'
+    child_price=live_budget.PRICE_VERSION if live else parent.inputs['price_version']
     reservation,_=budgets.reserve(db,child.workspace_id,child.owner_id,task,child.sha256,child_amount,child_price)
     db.execute(text('UPDATE joint_children SET reservation_id=:res WHERE task_id=:id'),dict(id=task,res=reservation))
     return child,parent
 
 
 def settle(db,task,succeeded):
-    row=db.execute(text('SELECT c.reservation_id,t.workspace_id,j.inputs FROM joint_children c JOIN tasks t ON t.id=c.task_id JOIN joint_runs j ON j.task_id=c.parent_id WHERE c.task_id=:id'),dict(id=task)).first()
+    row=db.execute(text('SELECT c.reservation_id,t.workspace_id,t.attempt,j.inputs FROM joint_children c JOIN tasks t ON t.id=c.task_id JOIN joint_runs j ON j.task_id=c.parent_id WHERE c.task_id=:id'),dict(id=task)).first()
     if row and row.reservation_id:
         actual = None
         if succeeded:
             if row.inputs.get('request', {}).get('mode') == live_budget.LIVE_MODE:
-                actual = live_budget.actual_amount(db, task) or '0'
+                actual = live_budget.actual_total(db, [task], row.attempt)
             else:
                 actual = '0'
-        budgets.finish(db,row.workspace_id,row.reservation_id,actual)
+        budgets.finish_bounded(db,row.workspace_id,row.reservation_id,actual)
 
 
-def validate_output(evidence,result,live=False):
+def candidate_of(parent,child):
+    return next(c for c in parent.inputs['candidates'] if c['quant_rank']==child.position and c['selected'])
+
+
+def record_replay(db,child,parent,output,task):
+    model=parent.inputs['model']
+    model_replay.record(db,child.workspace_id,'joint_evaluate',replay_key(child.sha256,model),output,
+                        model=model['model'],source_task=task,user=child.owner_id)
+
+
+def validate_output(evidence,result,mode=live_budget.LIVE_MODE,recording_id=None):
+    """`mode` is the run's request mode; replayed results are recorded live outputs re-validated without a new call."""
     import json
     from engines.tradingagents import COMMIT
+    replay=mode==live_budget.REPLAY_MODE
+    live=mode in (live_budget.LIVE_MODE,live_budget.REPLAY_MODE)
+    if replay and not recording_id: raise ValueError('JOINT_ENGINE_CONTRACT_FAILED')
     if result.get('commit')!=COMMIT or result.get('transport_calls')!=1 or result.get('external_calls')!=int(live): raise ValueError('JOINT_ENGINE_CONTRACT_FAILED')
     raw_answer=(result.get('answer') or '').strip()
     if live and raw_answer.startswith('```'):
@@ -460,6 +509,10 @@ def validate_output(evidence,result,live=False):
     if live:
         if result.get('mode')!=live_budget.LIVE_MODE:
             raise ValueError('JOINT_ENGINE_CONTRACT_FAILED')
+        if replay:
+            return dict(kind='joint_evaluation',schema_version=1,evaluation=output,engine_result=result,
+                        origin=live_budget.MODEL,synthetic=is_synth,external_calls=0,
+                        estimated_peak_amount='0',replay_recording_id=recording_id)
         return dict(kind='joint_evaluation',schema_version=1,evaluation=output,engine_result=result,
                     origin=live_budget.MODEL,synthetic=is_synth,external_calls=1,
                     estimated_peak_amount=result['estimated_peak_amount'])
@@ -470,7 +523,12 @@ def validate_output(evidence,result,live=False):
 def reconcile(db,batch_size=100):
     # Called after recovery/settlement commits. Never lock a parent while holding
     # a child row from tasks.recover: all joint transitions use parent -> child.
-    parents=db.execute(text("SELECT t.id,t.workspace_id FROM tasks t JOIN joint_runs j ON j.task_id=t.id WHERE t.status='queued' ORDER BY t.created_at LIMIT :batch FOR UPDATE OF t SKIP LOCKED"),dict(batch=batch_size)).all()
+    # Parents already queued for aggregation need nothing; ready ones go first so pending parents cannot starve them.
+    parents=db.execute(text("SELECT t.id,t.workspace_id FROM tasks t JOIN joint_runs j ON j.task_id=t.id WHERE t.status='queued' "
+                            "AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.task_id=t.id AND o.attempt=t.attempt) "
+                            "ORDER BY EXISTS(SELECT 1 FROM joint_children c JOIN tasks child ON child.id=c.task_id "
+                            "WHERE c.parent_id=t.id AND child.status NOT IN ('succeeded','failed','cancelled')),t.created_at "
+                            "LIMIT :batch FOR UPDATE OF t SKIP LOCKED"),dict(batch=batch_size)).all()
     for p in parents:
         parent=p.id
         pending=db.execute(text(
@@ -505,7 +563,8 @@ def aggregate(db,parent):
     result=[]
     map_config=frozen_row.inputs['mapping']['config']
     mode=frozen_row.inputs['request']['mode']
-    live=mode==live_budget.LIVE_MODE
+    replay=mode==live_budget.REPLAY_MODE
+    live=mode in (live_budget.LIVE_MODE,live_budget.REPLAY_MODE)
     external_calls=0
     for candidate in frozen_row.inputs['candidates']:
         item=dict(candidate)
@@ -516,7 +575,7 @@ def aggregate(db,parent):
             if child.status=='succeeded':
                 if child.payload is None or digest(child.payload)!=child.result_sha256 or digest(child.evidence)!=child.sha256:
                     raise ValueError('JOINT_CHILD_INTEGRITY_FAILED')
-                valid=validate_output(child.evidence,child.payload['engine_result'],live)
+                valid=validate_output(child.evidence,child.payload['engine_result'],mode,candidate.get('replay_recording_id'))
                 external_calls+=valid['external_calls']
                 if valid!=child.payload: raise ValueError('JOINT_CHILD_INTEGRITY_FAILED')
                 label=valid['evaluation']['label']
@@ -568,7 +627,7 @@ def aggregate(db,parent):
     usage_rows=[dict(task_id=str(c.task_id),usage=c.payload['engine_result'].get('usage') if c.status=='succeeded' else None,
                      node_version=c.payload['engine_result'].get('node_version') if c.status=='succeeded' else None) for c in children]
     live_actual=Decimal('0')
-    if live:
+    if live and not replay:
         for urow in usage_rows:
             u=urow.get('usage')
             if isinstance(u,dict) and isinstance(u.get('inputTokens'),int) and isinstance(u.get('outputTokens'),int):
@@ -585,6 +644,7 @@ def aggregate(db,parent):
                 price_version=frozen_row.inputs['price_version'],estimated_amount=frozen_row.inputs['estimated_amount'],
                 actual_amount=str(live_actual) if live else '0',currency='CNY',
                 restrictions=base_restrictions+([] if live else ['OFFLINE_CONTRACT_LABELS_NOT_LIVE_AI'])+
+                             (['REPLAYED_RECORDING'] if replay else [])+
                              ['NOT_INVESTMENT_ADVICE']+(['STRICT_UNAVAILABLE'] if is_synth else []))
 
 
@@ -714,7 +774,7 @@ def _forward_return(series: list[tuple[str, float]], as_of_iso: str, horizon: in
 
 def divergence_stats(db, space, user, mode: str = 'deepseek_live', limit: int = 30) -> dict:
     """Aggregate cross-section consensus/divergence samples and compute ex-post PIT-lake forward returns."""
-    if mode not in ('deepseek_live', 'offline_contract', 'all'):
+    if mode not in ('deepseek_live', 'replay', 'offline_contract', 'all'):
         raise ValueError('JOINT_INVALID_MODE')
     rows = db.execute(
         text(

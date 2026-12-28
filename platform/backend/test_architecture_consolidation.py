@@ -89,7 +89,7 @@ def test_joint_screens_productized_limit_and_ai_score_contract():
         estimated_peak_amount="0.01",
         answer=json.dumps(payload),
     )
-    validated = joint_screens.validate_output(evidence, engine_res, live=True)
+    validated = joint_screens.validate_output(evidence, engine_res, mode='deepseek_live')
     assert validated["evaluation"]["ai_score"] == 78.5
     assert validated["evaluation"]["confidence"] == "high"
     assert validated["evaluation"]["key_risks"] == ["short-term volatility"]
@@ -182,8 +182,8 @@ def test_unified_live_budget_coordinates_workspace_and_global(monkeypatch):
         lambda db, space, res_id, actual=None: events.append(("ws_finish", res_id, actual)),
     )
     import live_model_budget
-    monkeypatch.setattr(live_model_budget, "reserve", lambda db, cid, lim: events.append(("gl_reserve", lim)))
-    monkeypatch.setattr(live_model_budget, "settle", lambda db, cid, u, lim: (events.append(("gl_settle", lim)) or "0.012345"))
+    monkeypatch.setattr(live_model_budget, "reserve", lambda db, cid, lim, **_: events.append(("gl_reserve", lim)))
+    monkeypatch.setattr(live_model_budget, "settle_billed", lambda db, cid, u, lim: (events.append(("gl_settle", lim)) or "0.012345"))
     monkeypatch.setattr(live_model_budget, "release", lambda db, cid: events.append(("gl_release",)))
 
     cid = uuid4()
@@ -240,7 +240,7 @@ def test_unified_budget_summary_and_input_limit_coordination(monkeypatch):
     )
     monkeypatch.setattr(
         live_model_budget, "reserve",
-        lambda db, cid, lim, input_limit=live_model_budget.CONTEXT_TOKENS: captured.update(gl_input_limit=input_limit),
+        lambda db, cid, lim, input_limit=live_model_budget.CONTEXT_TOKENS, **_: captured.update(gl_input_limit=input_limit),
     )
     res_id = research_budgets.reserve_live_call(
         None, "sp", "u", uuid4(), 512, "fp", input_limit=live_model_budget.JOINT_INPUT_TOKENS,

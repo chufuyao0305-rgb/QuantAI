@@ -30,10 +30,10 @@ def test_tradingagents_multi_agent_tools_and_delegation():
         ],
     }
 
-    res = tradingagents.run_multi_agent(lambda: True, evidence, live=False, max_calls=6)
+    res = tradingagents.run_multi_agent(lambda: True, evidence, max_calls=6)
     assert res["engine"] == "TradingAgents"
-    assert res["mode"] == "offline_multi"
-    assert res["external_calls"] == 0
+    assert res["mode"] == "deepseek_multi"
+    assert res["external_calls"] == res["transport_calls"]
     # All 4 built-in specialist agents + 16 skills must be activated
     assert set(res["active_agents"]) >= {"equity", "macro", "quant", "risk"}
     assert res["active_skills_count"] >= 16
@@ -62,8 +62,8 @@ def test_tradingagents_multi_agent_accepts_dot_suffix_symbol():
             {"instrument_id": "600009.SH", "date": "2026-12-17", "open": 24.97, "high": 24.98, "low": 24.7, "close": 24.77, "volume": None},
         ],
     }
-    res = tradingagents.run_multi_agent(lambda: True, evidence, live=False, max_calls=6)
-    assert res["external_calls"] == 0
+    res = tradingagents.run_multi_agent(lambda: True, evidence, max_calls=6)
+    assert res["external_calls"] >= 3
     assert "2026-12-17" in res["answer"]
     assert "24.77" in res["answer"]
     guard = ai_hallucination_guard.verify_market_report(res["answer"], evidence["bars"], symbol=evidence["instrument"])

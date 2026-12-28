@@ -255,7 +255,7 @@ export function FundamentalAnomaliesPanel() {
               <Space size={6} wrap>
                 <strong>AI 财报对比结论</strong>
                 <Tag color={compareData.ai_summary.mode === 'deepseek_live' ? 'purple' : 'default'}>
-                  {compareData.ai_summary.mode === 'deepseek_live' ? 'DeepSeek 实时' : '离线规则'}
+                  {compareData.ai_summary.mode === 'deepseek_live' ? 'DeepSeek 实时' : '规则摘要（未调用 AI）'}
                 </Tag>
                 {compareData.ai_summary.leader_code && <Tag color="green">财务占优：{compareData.ai_summary.leader_code}</Tag>}
                 {compareData.ai_summary.cost_cny != null && (

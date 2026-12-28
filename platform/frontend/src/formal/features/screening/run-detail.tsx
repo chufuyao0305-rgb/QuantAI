@@ -46,7 +46,7 @@ type ScreenTask = {
   status: string
   created_at: string
   error_code?: string | null
-  result?: { kind: string; engine?: string; total: number; total_scanned?: number; as_of: string; candidates: ScreenCandidate[] } | null
+  result?: { kind: string; engine?: string; synthetic?: boolean; total: number; total_scanned?: number; as_of: string; candidates: ScreenCandidate[] } | null
 }
 
 export function ScreenRunDetailPage() {
@@ -163,7 +163,7 @@ export function ScreenRunDetailPage() {
                               title: tf('ui.actions'),
                               width: 140,
                               render: (_v, row) =>
-                                row.dataset_version_id ? (
+                                row.dataset_version_id && !task?.result?.synthetic ? (
                                   <Button
                                     size="small"
                                     onClick={() => navigate('/ai-research/new?snapshot=' + row.dataset_version_id)}

@@ -7,7 +7,7 @@ import analysis_prechecks as a
 import research_budgets as b
 import snapshots
 from test_identity import client, sign_in, engine
-from test_snapshots import execute
+from test_snapshots import online_snapshot
 
 
 URL = '/api/v1/analysis-workflow-versions'
@@ -70,36 +70,59 @@ def test_publish_rejects_invalid_graphs_and_keeps_versions_append_only(client):
     assert listed[1]['graph'][1]['prompt'] == 'Summarize the evidence'
 
 
-def test_custom_graph_is_refused_for_live_mode_and_definition_stays_reproducible(client, monkeypatch, tmp_path):
+def test_custom_graph_runs_live_per_model_node_and_definition_stays_reproducible(client, monkeypatch, tmp_path):
+    import worker
+    from decimal import Decimal
     monkeypatch.setattr(snapshots, 'ROOT', tmp_path)
     space, _ = sign_in(client)
-    task = execute(client, space)
+    task = online_snapshot(client, monkeypatch, space)
     snapshot_id = task['result']['snapshot_id']
     snapshot = client.get('/api/v1/snapshots/' + snapshot_id).json()['data']
-    model = client.post('/api/v1/model-configs', json=dict(name='Offline')).json()['data']
-    assert client.put('/api/v1/budgets', json=dict(monthly_limit='0', concurrency=1, expected_version=0)).status_code == 200
+    model = client.post('/api/v1/model-configs', json=dict(name='DeepSeek')).json()['data']
+    assert client.put('/api/v1/budgets', json=dict(monthly_limit='10', concurrency=1, expected_version=0)).status_code == 200
     workflow_id = client.post(URL, json=GRAPH).json()['data']['id']
     body = dict(instrument_id=snapshot['instrument_id'], dataset_version_id=snapshot_id,
                 model_config_version_id=model['id'], as_of=snapshot['manifest']['end_date'],
                 workflow_version_id=workflow_id)
     precheck = '/api/v1/analyses/precheck'
 
-    # Custom graphs and built-in v1 are offline-only; the server refuses live combinations before any budget use.
-    for live_body in ({**body}, {**body, 'workflow_version_id': 'offline-evidence-v1'}):
-        refused = client.post(precheck, json={**live_body, 'mode': 'deepseek_live'})
-        assert refused.status_code == 422, live_body
-        assert refused.json()['error']['code'] == 'ANALYSIS_MODE_MISMATCH'
+    for mode, code in (('offline_contract', 'ANALYSIS_MODE_RETIRED'), ('replay', 'ANALYSIS_REPLAY_MISSING')):
+        refused = client.post(precheck, json={**body, 'mode': mode})
+        assert refused.status_code == 422 and refused.json()['error']['code'] == code
 
     result = client.post(precheck, json=body)
     assert result.status_code == 200, result.text
     data = result.json()['data']
     assert data['inputs']['workflow']['graph'][1]['prompt'] == 'Summarize the evidence'
-    assert not data['external_calls_enabled']
+    assert data['external_calls_enabled'] and data['inputs']['mode'] == 'deepseek_live'
+
+    two_nodes = {'name': 'Two model review', 'graph': [
+        {'id': 'source', 'kind': 'evidence'},
+        {'id': 'ask', 'kind': 'prompt', 'dependencies': ['source'], 'prompt': 'List observations'},
+        {'id': 'first', 'kind': 'model', 'dependencies': ['ask']},
+        {'id': 'check', 'kind': 'prompt', 'dependencies': ['first'], 'prompt': 'Check the observations'},
+        {'id': 'second', 'kind': 'model', 'dependencies': ['check']}]}
+    graph_body = {**body, 'workflow_version_id': client.post(URL, json=two_nodes).json()['data']['id']}
+    single = Decimal(data['estimated_amount'])
+    quote = client.post(precheck, json=graph_body).json()['data']
+    assert Decimal(quote['estimated_amount']) == 2 * single
+    submitted = client.post('/api/v1/analyses', json={**graph_body, 'precheck_token': quote['precheck_token']},
+                            headers={'Idempotency-Key': str(uuid4())})
+    assert submitted.status_code == 202, submitted.text
+    run = submitted.json()['data']['task_id']
+    worker.execute.run(run, 1)
+    report = client.get('/api/v1/tasks/' + run).json()['data']
+    assert report['status'] == 'succeeded', report
+    assert report['result']['external_calls'] == 2 and report['result']['engine'] == 'model-workflow'
+    with engine.connect() as db:
+        settled = db.execute(text("SELECT settlement FROM live_model_calls WHERE workspace_id=:space"),
+                             dict(space=space)).scalars().all()
+    assert settled == ['usage', 'usage']
 
     # A newer version with a different prompt must not change the frozen definition of the earlier version.
     changed = {**GRAPH, 'name': 'Review pipeline v2',
                'graph': [{**GRAPH['graph'][0]}, {**GRAPH['graph'][1], 'prompt': 'Changed prompt'}, *GRAPH['graph'][2:]]}
-    assert client.post(URL, json=changed).json()['data']['version'] == 2
+    assert client.post(URL, json=changed).json()['data']['version'] == 3
     with engine.begin() as db:
         owner = db.scalar(text('SELECT user_id FROM memberships WHERE workspace_id=:space'), dict(space=space))
         reservation, inputs = a.consume(db, space, owner, data['precheck_token'], a.Input(**body), uuid4())

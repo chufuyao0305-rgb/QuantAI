@@ -82,7 +82,7 @@ def test_joint_live_validate_output_accepts_independent_ai_stance():
         mode="deepseek_live", estimated_peak_amount="0.01",
         answer=json.dumps(answer),
     )
-    out = joint_screens.validate_output(evidence, engine_result, live=True)
+    out = joint_screens.validate_output(evidence, engine_result)
     assert out["evaluation"]["ai_stance"] == "bearish"
     assert out["synthetic"] is False
 
@@ -90,7 +90,7 @@ def test_joint_live_validate_output_accepts_independent_ai_stance():
     bad_answer = dict(answer, ai_stance="invalid_stance")
     bad_engine = dict(engine_result, answer=json.dumps(bad_answer))
     try:
-        joint_screens.validate_output(evidence, bad_engine, live=True)
+        joint_screens.validate_output(evidence, bad_engine)
     except ValueError as err:
         assert str(err) == "JOINT_LABEL_INVALID"
     else:

@@ -143,29 +143,23 @@ def test_pit_engine_submission_boundaries(client):
     valued = post(dict(strategy_id=valuation['id'], engine='pit', pit_dataset_id=dataset_b))
     assert valued.status_code == 202
 
-@pytest.mark.parametrize('fixture_version',['fixture-v1','fixture-v2'])
-def test_report_strategy_backtest_provenance(client,monkeypatch,tmp_path,fixture_version):
+@pytest.mark.parametrize('sessions',[3,48])
+def test_report_strategy_backtest_provenance(client,monkeypatch,tmp_path,sessions):
     import snapshots
-    from test_snapshots import execute
+    from test_snapshots import online_snapshot
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
     space,other=sign_in(client)
-    if fixture_version=='fixture-v2':
-        execute(client,space)  # Existing short fixture must extend the same identity, not collide.
-    sync=client.post('/api/v1/data-syncs',json=dict(workspace_id=space,source_id='fixture',fixture_version=fixture_version),headers={'Idempotency-Key':str(uuid4())})
-    assert sync.status_code==202,sync.text
-    sync_id=sync.json()['data']['task_id']
-    worker.execute.run(sync_id,1)
-    sync_detail=client.get('/api/v1/tasks/'+sync_id).json()['data']
+    sync_detail=online_snapshot(client,monkeypatch,space,sessions=sessions)
     assert sync_detail['status']=='succeeded',sync_detail
     snapshot_id=sync_detail['result']['snapshot_id']
     snapshot=client.get('/api/v1/snapshots/'+snapshot_id).json()['data']
     evidence_response=client.get('/api/v1/research-evidence/'+snapshot_id)
     assert evidence_response.status_code==200,evidence_response.text
-    assert len(evidence_response.json()['data']['items'])==(3 if fixture_version=='fixture-v1' else 48)
+    assert len(evidence_response.json()['data']['items'])==sessions
     model=client.post('/api/v1/model-configs',json=dict(name='Provenance')).json()['data']
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
     body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=snapshot_id,
-              model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'],workflow_version_id='offline-evidence-v1')
+              model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
     token=client.post('/api/v1/analyses/precheck',json=body).json()['data']['precheck_token']
     report_id=client.post('/api/v1/analyses',json=dict(**body,precheck_token=token),
                           headers={'Idempotency-Key':str(uuid4())}).json()['data']['task_id']
@@ -184,11 +178,11 @@ def test_report_strategy_backtest_provenance(client,monkeypatch,tmp_path,fixture
     assert result['strategy']['provenance']==provenance
     assert result['input_evidence']['dataset_version_id']==snapshot_id
     assert result['input_evidence']['dataset_sha256']==provenance['dataset_sha256']
-    assert result['metrics']['sessions']==(3 if fixture_version=='fixture-v1' else 48)
+    assert result['metrics']['sessions']==sessions
     assert all(o['instrument_id']==provenance['instrument_id'] for o in result['orders'])
     qlib=client.post('/api/v1/backtests',json=dict(strategy_id=strategy['id'],engine='qlib'),
                      headers={'Idempotency-Key':str(uuid4())})
-    if fixture_version=='fixture-v1':
+    if sessions==3:
         assert qlib.status_code==409 and qlib.json()['error']['code']=='QLIB_EVIDENCE_COVERAGE_UNAVAILABLE'
     else:
         assert qlib.status_code==202,qlib.text

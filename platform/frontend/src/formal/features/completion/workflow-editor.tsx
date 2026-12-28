@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Alert, Button, Input, Select, Switch } from 'antd'
+import { Alert, Button, Input, Select } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 import { Panel } from '../../kit'
@@ -100,20 +100,18 @@ export function WorkflowEditor({
   const { api, onExpired } = useFormal()
   const [name, setName] = useState('')
   const [graph, setGraph] = useState(initialGraph)
-  const [allowLive, setAllowLive] = useState(false)
   const [kind, setKind] = useState<WorkflowNode>('limitations')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<'saved' | 'error'>()
   const [serverCode, setServerCode] = useState('')
   const problems = graphProblems(graph)
   const modelCount = graph.filter((node) => node.kind === 'model').length
-  const liveTooManyModels = allowLive && modelCount > 3
+  const liveTooManyModels = modelCount > 3
 
   useEffect(() => {
     if (!seed) return
     setName(seed.name ?? '')
     setGraph(graphFromWorkflow(seed))
-    setAllowLive(Boolean(seed.allow_live || seed.modes?.includes('deepseek_live')))
     setStatus(undefined)
     setServerCode('')
   }, [seed])
@@ -134,7 +132,6 @@ export function WorkflowEditor({
     if (!version) return
     setName(version.name ?? '')
     setGraph(graphFromWorkflow(version))
-    setAllowLive(Boolean(version.allow_live || version.modes?.includes('deepseek_live')))
     setStatus(undefined)
     setServerCode('')
   }
@@ -144,7 +141,7 @@ export function WorkflowEditor({
     setStatus(undefined)
     setServerCode('')
     try {
-      const created = (await api('analysis-workflow-versions', { name: name.trim(), graph, allow_live: allowLive })) as Workflow
+      const created = (await api('analysis-workflow-versions', { name: name.trim(), graph })) as Workflow
       setStatus('saved')
       onPublished?.(created)
     } catch (reason) {
@@ -173,17 +170,9 @@ export function WorkflowEditor({
           />
         )}
         <Input aria-label={t('workflow.name')} placeholder={t('workflow.name')} maxLength={80} value={name} onChange={(e) => setName(e.target.value)} />
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-          <Switch checked={allowLive} onChange={setAllowLive} data-testid="workflow-allow-live" />
-          <span className="qa-small">{zh ? '允许实盘模型(DeepSeek Live)' : 'Allow DeepSeek Live'}</span>
-        </span>
       </div>
       <p className="qa-dim formal-note">
-        {allowLive
-          ? zh
-            ? '已开启实盘模型执行：每个 model 节点经由预算与速率闸门调用 DeepSeek Live（最多 3 个 model 节点）。'
-            : 'Live LLM enabled: each model node executes via DeepSeek Live budget/rate gates (max 3 model nodes).'
-          : t('workflow.offlineNote')}
+        {t('workflow.offlineNote')}
       </p>
       {graph.map((node) => (
         <div key={node.id} className="formal-toolbar" data-testid={'workflow-node-' + node.id}>
@@ -244,7 +233,7 @@ export function WorkflowEditor({
         </Button>
       </div>
       {liveTooManyModels && (
-        <Alert className="qa-mt12" type="warning" showIcon message={zh ? '实盘模型模式下最多支持 3 个 model 节点' : 'At most 3 model nodes allowed in live mode'} />
+        <Alert className="qa-mt12" type="warning" showIcon message={zh ? '每个工作流最多 3 个 model 节点' : 'At most 3 model nodes per workflow'} />
       )}
       {problems.length > 0 && (
         <Alert

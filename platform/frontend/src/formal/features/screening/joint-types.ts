@@ -19,7 +19,7 @@ export type MapVersion = {
   }
 }
 
-export type JointModel = { id: string; name: string; max_output_tokens: number }
+export type JointModel = { id: string; name: string; max_output_tokens: number; enabled?: boolean }
 
 export type Prediction = { id: string; as_of: string }
 

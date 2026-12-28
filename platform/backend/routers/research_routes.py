@@ -18,7 +18,7 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
                                 body.price_basis, body.start, body.end)
         except (ValueError, OSError, KeyError):
             return reply(req, status=409, code="ARTIFACT_INVALID")
-        if not data or data["source_id"] != "zhitu" or not 1 <= len(data["items"]) <= 8:
+        if not data or data["source_id"] == "fixture" or not 1 <= len(data["items"]) <= 8:
             return reply(req, status=422, code="invalid")
 
         return data, space, user
@@ -36,16 +36,18 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
             reservation_id = research_budgets.reserve_live_call(
                 budget_db, space, user, call_id, deepseek_evidence.OUTPUT_LIMIT,
                 f"deepseek-evidence:{body.instrument_id}:{body.start}:{body.end}",
+                source="deepseek_evidence",
             )
         report = deepseek_evidence.analyze(data)
-        usage = report["usage"]
-        if not isinstance(usage, dict):
-            raise ValueError("LIVE_MODEL_INVALID_USAGE")
         with engine.begin() as budget_db:
-            amount = research_budgets.settle_live_call(budget_db, space, reservation_id, call_id, {
-                "inputTokens": usage.get("prompt_tokens"),
-                "outputTokens": usage.get("completion_tokens"),
-            }, deepseek_evidence.OUTPUT_LIMIT)
+            amount = research_budgets.settle_live_call(
+                budget_db, space, reservation_id, call_id,
+                deepseek_evidence.usage_tokens(report), deepseek_evidence.OUTPUT_LIMIT)
+    except deepseek_evidence.ProviderBilledError as exc:
+        with engine.begin() as budget_db:
+            research_budgets.settle_live_call(budget_db, space, reservation_id, call_id, exc.usage,
+                                              deepseek_evidence.OUTPUT_LIMIT)
+        return reply(req, status=502, code=str(exc))
     except ValueError as exc:
         with engine.begin() as budget_db:
             research_budgets.release_live_call(budget_db, space, reservation_id, call_id)
@@ -65,8 +67,10 @@ def analyze_deepseek_evidence(req: Request, body: DeepSeekEvidenceInput):
 class MultiAgentResearchRequest(BaseModel, extra="forbid"):
     instrument_id: UUID
     as_of: date | None = None
-    mode: Literal["offline_multi", "deepseek_multi"] = "offline_multi"
+    mode: Literal["deepseek_multi", "replay"] = "deepseek_multi"
     max_calls: int = Field(default=6, ge=2, le=8)
+
+MULTI_AGENT_OUTPUT_LIMIT = 1536
 
 @router.post("/api/v1/ai-research/multi-agent")
 def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
@@ -91,33 +95,45 @@ def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
     if not isinstance(prepared, tuple):
         return prepared
     evidence, space, user = prepared
-    live = body.mode == "deepseek_multi"
+    import model_replay
+    replay_key = model_replay.request_key("multi_agent", dict(
+        evidence=evidence, max_calls=body.max_calls, output_limit=MULTI_AGENT_OUTPUT_LIMIT,
+        engine_commit=tradingagents.COMMIT, model="deepseek-chat"))
+    if body.mode == "replay":
+        with engine.connect() as db:
+            recording = model_replay.find(db, space, "multi_agent", replay_key)
+        if recording is None:
+            return reply(req, status=404, code="MULTI_AGENT_REPLAY_MISSING")
+        result = dict(recording["result"], mode="replay", external_calls=0, actual_amount="0",
+                      original_amount=recording["result"].get("actual_amount"), currency="CNY",
+                      replay=model_replay.provenance(recording))
+        with engine.begin() as db:
+            audit(db, req, "multi_agent_research_replayed", user, space)
+        return reply(req, result)
     call_id = uuid4()
     reservation_id = None
     try:
-        if live:
-            live_model_budget.require_enabled()
-            with engine.begin() as budget_db:
-                reservation_id = research_budgets.reserve_live_call(
-                    budget_db, space, user, call_id, 1536 * body.max_calls,
-                    f"multi-agent:{body.instrument_id}:{evidence.get('as_of')}:{body.max_calls}",
-                )
+        live_model_budget.require_enabled()
+        with engine.begin() as budget_db:
+            reservation_id = research_budgets.reserve_live_call(
+                budget_db, space, user, call_id, MULTI_AGENT_OUTPUT_LIMIT * body.max_calls,
+                f"multi-agent:{body.instrument_id}:{evidence.get('as_of')}:{body.max_calls}",
+                source="multi_agent_research",
+            )
         result = tradingagents.run_multi_agent(
-            lambda: True, evidence, output_limit=1536, max_calls=body.max_calls, live=live,
-            timeout_seconds=55 if live else 25,
+            lambda: True, evidence, output_limit=MULTI_AGENT_OUTPUT_LIMIT, max_calls=body.max_calls,
+            timeout_seconds=55,
         )
-        if live:
-            usage = result.get("usage") or {}
-            with engine.begin() as budget_db:
-                amount = research_budgets.settle_live_call(
-                    budget_db, space, reservation_id, call_id, usage, 1536 * body.max_calls,
-                )
-                result["actual_amount"] = amount
-                result["currency"] = "CNY"
+        usage = result.get("usage") or {}
+        with engine.begin() as budget_db:
+            amount = research_budgets.settle_live_call(
+                budget_db, space, reservation_id, call_id, usage, MULTI_AGENT_OUTPUT_LIMIT * body.max_calls,
+            )
+            result["actual_amount"] = amount
+            result["currency"] = "CNY"
     except ValueError as exc:
-        if live:
-            with engine.begin() as budget_db:
-                research_budgets.release_live_call(budget_db, space, reservation_id, call_id)
+        with engine.begin() as budget_db:
+            research_budgets.release_live_call(budget_db, space, reservation_id, call_id)
         code = str(exc)
         status = {
             "DEEPSEEK_DISABLED": 503,
@@ -130,6 +146,7 @@ def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
         result.get("answer") or "", evidence.get("bars") or [], symbol=evidence.get("instrument")
     )
     with engine.begin() as db:
+        model_replay.record(db, space, "multi_agent", replay_key, result, model="deepseek-chat", user=user)
         audit(db, req, "multi_agent_research_completed", user, space)
     return reply(req, result)
 
@@ -244,11 +261,12 @@ def research_summary(req: Request):
 @router.get('/api/v1/research-evidence/{snapshot_id}')
 def research_evidence(req: Request,snapshot_id: UUID):
     def lookup(db,space,user):
-        row=db.execute(text(snapshots.QUERY+" AND s.id=:id AND s.source_id='fixture'"),dict(space=space,id=snapshot_id)).first()
+        authorized=sample_access(space)
+        row=db.execute(text(snapshots.QUERY+" AND s.id=:id AND (s.source_id='fixture' OR :authorized)"),dict(space=space,id=snapshot_id,authorized=authorized)).first()
         if row is None or row.instrument_id is None:
             return reply(req,status=404,code='missing')
         try:
-            data=bars.history(db,space,False,row.instrument_id,snapshot_id,'raw',None,None)
+            data=bars.history(db,space,authorized,row.instrument_id,snapshot_id,'raw',None,None)
         except (ValueError,OSError,KeyError):
             return reply(req,status=409,code='ARTIFACT_INVALID')
         return reply(req,data) if data else reply(req,status=404,code='missing')

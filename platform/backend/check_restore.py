@@ -30,16 +30,19 @@ if sys.argv[1:] == ['prepare']:
     for identifier in (first,second): worker.execute.run(identifier,1)
     with source.begin() as db:
         backtest_comparisons.create(db,space,user,uuid4(),backtest_comparisons.Comparison(runs=[dict(kind='backtest',run_id=first),dict(kind='backtest',run_id=second)]))
-    import datasets,trainings,model_configs,research_budgets,joint_screens
+    import datasets,trainings,model_configs,research_budgets,joint_screens,real_bars
+    # Joint screening admits only real-instrument (PIT) predictions; model calls go to the check's test double.
     with source.begin() as db:
-        dataset,_=datasets.create(db,space,user,datasets.Dataset(name='Restore joint source'))
-        training,_=trainings.submit(db,space,user,uuid4(),trainings.Training(dataset_id=dataset['id'],segments=dict(train=[3,29],valid=[30,39],test=[40,58])))
+        pit_id,sessions=real_bars.pit_dataset(db,space,['CN:SZ:000001','CN:SH:600519','CN:SH:600036'])
+        dataset,_=datasets.create(db,space,user,datasets.Dataset(name='Restore joint source',kind='pit_real',config=dict(pit_dataset_id=pit_id,prefer_adjust='hfq')))
+        training,_=trainings.submit(db,space,user,uuid4(),trainings.Training(dataset_id=dataset['id'],segments=dict(train=[3,sessions-50],valid=[sessions-49,sessions-26],test=[sessions-25,sessions-2]),
+                                                                           params=dict(num_boost_round=10,early_stopping_rounds=3,min_data_in_leaf=2,num_leaves=4)))
     worker.execute.run(training,1)
     with source.begin() as db:
         trained=db.scalar(text('SELECT payload FROM task_results WHERE task_id=:id'),dict(id=training))
         mapping,_=joint_screens.create_mapping(db,space,user,joint_screens.Mapping(name='Restore mapping'))
-        model,_=model_configs.create(db,space,user,model_configs.ModelConfig(name='Restore offline model'))
-        research_budgets.configure(db,space,research_budgets.Policy(monthly_limit='0',concurrency=1,expected_version=0))
+        model,_=model_configs.create(db,space,user,model_configs.ModelConfig(name='Restore model'))
+        research_budgets.configure(db,space,research_budgets.Policy(monthly_limit='1',concurrency=1,expected_version=0))
         body=joint_screens.Input(prediction_id=trained['prediction_id'],as_of=trained['as_of'],mapping_version_id=mapping['id'],model_config_version_id=model['id'],candidate_limit=2)
         quote=joint_screens.precheck(db,space,user,body)
         parent,_=joint_screens.submit(db,space,user,uuid4(),quote['precheck_token'],body)

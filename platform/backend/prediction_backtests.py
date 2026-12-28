@@ -59,15 +59,17 @@ def evidence(db, space, prediction_id):
     lineage = row.lineage or {}
     window_index = lineage.get('window_index', 0)
     artifacts = trainings._window_artifacts(training, lineage)
+    import artifact_store
     predictions = artifacts.get('predictions')
+    if not predictions:
+        raise ValueError('PREDICTION_EVIDENCE_MISSING')
+    predictions = artifact_store.load_json(predictions, row.prediction_sha256)
     if not isinstance(predictions,list) or not predictions:
         raise ValueError('PREDICTION_EVIDENCE_MISSING')
     if sha256(json.dumps(predictions, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest() != row.prediction_sha256:
         raise ValueError('PREDICTION_INTEGRITY_FAILED')
     if row.as_of.isoformat()!=max(p['datetime'] for p in predictions): raise ValueError('PREDICTION_LINEAGE_MISMATCH')
-    model_text = artifacts.get('model_text')
-    if not isinstance(model_text, str) or sha256(model_text.encode()).hexdigest() != row.model_sha256:
-        raise ValueError('MODEL_INTEGRITY_FAILED')
+    model_text = artifact_store.load_text(artifacts.get('model_text'), row.model_sha256)
     preprocessing_hash = lineage.get('preprocessing_sha256')
     if preprocessing_hash and sha256(json.dumps(artifacts.get('preprocessing'), sort_keys=True,separators=(',', ':')).encode()).hexdigest() != preprocessing_hash:
         raise ValueError('MODEL_INTEGRITY_FAILED')

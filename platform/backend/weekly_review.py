@@ -87,7 +87,7 @@ def _offline_ai_commentary(report: dict) -> dict:
     )
 
 
-def build_ai_commentary(report: dict, *, db=None, use_live: bool = True) -> dict:
+def build_ai_commentary(report: dict, *, db=None, use_live: bool = True, space=None, user=None) -> dict:
     """Generate structured Chinese weekly review commentary via DeepSeek with safe offline fallback."""
     if not use_live:
         return _offline_ai_commentary(report)
@@ -128,7 +128,7 @@ def build_ai_commentary(report: dict, *, db=None, use_live: bool = True) -> dict
             ],
         )
         parsed, usage, cost = strategy_ai_draft._call_deepseek_json(
-            _AI_WEEKLY_SYSTEM_PROMPT, compact_payload, db=db
+            _AI_WEEKLY_SYSTEM_PROMPT, compact_payload, db=db, space=space, user=user, source="weekly_review"
         )
         headline = str(parsed.get("headline") or "").strip()
         highlights = [str(x).strip() for x in (parsed.get("highlights") or []) if str(x).strip()][:3]
@@ -389,7 +389,7 @@ def generate_weekly_review(
     )
 
     if include_ai_summary:
-        report["ai_commentary"] = build_ai_commentary(report, db=db, use_live=True)
+        report["ai_commentary"] = build_ai_commentary(report, db=db, use_live=True, space=space, user=user)
 
     webhook_results: list[dict] = []
     if push_webhook and summaries:

@@ -70,7 +70,7 @@ export function BacktestDetailPage() {
   const view = detail.data?.result
   const m = view?.metrics
   const [diagBusy, setDiagBusy] = useState(false)
-  const [diagMode, setDiagMode] = useState<'offline' | 'live'>('offline')
+  const [diagMode, setDiagMode] = useState<'rules' | 'live'>('rules')
   const [diagGoal, setDiagGoal] = useState('')
   const [diagError, setDiagError] = useState('')
   const [diag, setDiag] = useState<{
@@ -96,7 +96,7 @@ export function BacktestDetailPage() {
     actual_amount?: string | null
   } | null>(null)
 
-  async function runDiagnose(modeOverride?: 'offline' | 'live') {
+  async function runDiagnose(modeOverride?: 'rules' | 'live') {
     if (!backtestId) return
     const targetMode = modeOverride ?? diagMode
     setDiagMode(targetMode)
@@ -336,7 +336,7 @@ export function BacktestDetailPage() {
                         onChange={(e) => setDiagMode(e.target.value)}
                         disabled={diagBusy}
                       >
-                        <Radio.Button value="offline">{isZh ? '确定性规则诊断（免费）' : 'Deterministic (Free)'}</Radio.Button>
+                        <Radio.Button value="rules">{isZh ? '规则诊断（不调用 AI）' : 'Rule-based (no AI call)'}</Radio.Button>
                         <Radio.Button value="live">{isZh ? 'DeepSeek 实网深度复盘' : 'DeepSeek Live Review'}</Radio.Button>
                       </Radio.Group>
                       <Input
@@ -385,7 +385,7 @@ export function BacktestDetailPage() {
                             </Descriptions.Item>
                             <Descriptions.Item label={isZh ? '复盘模式' : 'Mode'}>
                               <Tag color={diag.engine_mode === 'live' ? 'blue' : 'default'}>
-                                {diag.engine_mode === 'live' ? 'DeepSeek Live' : 'Offline Rules'}
+                                {diag.engine_mode === 'live' ? 'DeepSeek Live' : (isZh ? '规则诊断（不调用 AI）' : 'Rule-based (no AI call)')}
                               </Tag>
                               {diag.actual_amount && <span className="qa-mono qa-small"> {diag.actual_amount} CNY</span>}
                             </Descriptions.Item>

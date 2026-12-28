@@ -27,7 +27,7 @@ type ResearchInput = {
   manifest: { instrument: string; end_date: string } | null
 }
 
-type ModelOption = { id: string; name: string }
+type ModelOption = { id: string; name: string; enabled?: boolean }
 
 export function AiNewPage() {
   const { api, onExpired, can } = useFormal()
@@ -39,7 +39,7 @@ export function AiNewPage() {
   const requestedWorkflow = search.get('workflow') ?? workflows.data?.active
   const workflow = requestedWorkflow || 'offline-evidence-v2'
   const workflowMeta = (workflows.data?.items ?? []).find((w) => w.id === workflow)
-  const supportsLive = workflow === 'offline-evidence-v2' || Boolean(workflowMeta?.modes?.includes('deepseek_live'))
+  const runnable = workflow === 'offline-evidence-v2' || Boolean(workflowMeta?.modes?.includes('deepseek_live'))
   const inputs = useLoad<{ items: ResearchInput[] }>('research-inputs')
   const models = useLoad<{ items: ModelOption[] }>('model-configs')
 
@@ -67,14 +67,11 @@ export function AiNewPage() {
     setActionError('')
   }, [sourceKind, instrumentId, asOf, snapshot, model, mode, workflow])
 
-  // Only the built-in v2 workflow (or live-enabled graph workflow) has a live contract.
-  useEffect(() => {
-    if (!supportsLive) setMode('offline_contract')
-  }, [supportsLive])
+  const modelItems = (models.data?.items ?? []).filter((m) => m.enabled !== false)
 
   useEffect(() => {
-    if (!model && models.data?.items?.length) setModel(models.data.items[0].id)
-  }, [model, models.data])
+    if (!model && modelItems.length) setModel(modelItems[0].id)
+  }, [model, modelItems])
 
   useEffect(() => {
     if (sourceKind !== 'pit_lake' || (!can('market.read') && !can('snapshots.manage'))) return
@@ -100,12 +97,11 @@ export function AiNewPage() {
 
   const snapshots = (inputs.data?.items ?? []).filter(
     (v) =>
-      (mode === 'deepseek_live' || v.source_id === 'fixture') &&
+      v.source_id !== 'fixture' &&
       v.manifest &&
       v.instrument_id &&
       (!defaultInstrument || v.instrument_id === defaultInstrument),
   )
-  const modelItems = models.data?.items ?? []
   const selectedSnapshot = snapshots.find((s) => s.id === snapshot)
   const language = i18n.language === 'en' ? 'en' : 'zh'
   const reloadAll = () => {
@@ -117,6 +113,7 @@ export function AiNewPage() {
   const resolvedAsOf = sourceKind === 'snapshot' ? selectedSnapshot?.manifest?.end_date ?? '' : asOf
   const canPrecheck =
     !workflows.loading &&
+    runnable &&
     !busy &&
     Boolean(resolvedInstrument) &&
     Boolean(resolvedAsOf) &&
@@ -202,6 +199,7 @@ export function AiNewPage() {
                 : 'Real daily bars and evidence for the selected stock are sent to DeepSeek under the shared CNY 20 monthly budget.'
               : t('admissionHint')}
           </p>
+          {!workflows.loading && !runnable && <Alert type="warning" showIcon message={t('ANALYSIS_WORKFLOW_RETIRED')} />}
           <div className="formal-toolbar" style={{ marginBottom: 8 }}>
             <Select
               style={{ width: 170 }}
@@ -210,8 +208,8 @@ export function AiNewPage() {
               onChange={setMode}
               disabled={busy}
               options={[
-                { value: 'deepseek_live', label: 'DeepSeek Flash', disabled: !supportsLive },
-                { value: 'offline_contract', label: language === 'zh' ? '离线契约测试' : 'Offline test' },
+                { value: 'deepseek_live', label: 'DeepSeek Flash' },
+                { value: 'replay', label: language === 'zh' ? '回放实网录制（0 费用）' : 'Replay recording (0 cost)' },
               ]}
             />
             <Select
@@ -238,6 +236,7 @@ export function AiNewPage() {
                         filterOption={false}
                         onSearch={setInstQuery}
                         loading={instLoading}
+                        aria-label={language === 'zh' ? '研究标的' : 'Research instrument'}
                         style={{ minWidth: 280 }}
                         placeholder={language === 'zh' ? '输入代码或名称搜索真实 A 股（如 600519）' : 'Search A-share symbol or name'}
                         value={instrumentId || undefined}
@@ -273,13 +272,7 @@ export function AiNewPage() {
                   )}
                   <Select
                     style={{ minWidth: 260 }}
-                    aria-label={
-                      mode === 'deepseek_live'
-                        ? language === 'zh'
-                          ? '输出限制配置'
-                          : 'Output limit configuration'
-                        : t('admissionModel')
-                    }
+                    aria-label={t('admissionModel')}
                     placeholder={t('admissionSelect')}
                     value={model || undefined}
                     onChange={setModel}
@@ -308,11 +301,10 @@ export function AiNewPage() {
             <Alert
               type="success"
               showIcon
-              message={t('admissionReady')}
+              message={t('admissionReady', { amount: estimatedAmount || '0' })}
               description={
                 <p className="qa-mono qa-small">
                   {t('admissionHash')}: {hash}
-                  {mode === 'deepseek_live' && ` · ≤ ${estimatedAmount} CNY`}
                 </p>
               }
             />

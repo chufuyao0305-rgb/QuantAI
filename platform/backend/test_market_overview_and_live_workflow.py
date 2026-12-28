@@ -49,21 +49,9 @@ def test_market_overview_breadth_sectors_and_rankings(tmp_path, monkeypatch):
 
 
 def test_live_graph_workflow_definition_and_execution():
-    # Default allow_live is False
-    g_off = workflow_versions.GraphDefinition(
-        name="offline-dag",
-        graph=[
-            workflow_versions.GraphNode(id="ev", kind="evidence"),
-            workflow_versions.GraphNode(id="pr", kind="prompt", dependencies=["ev"], prompt="Analyze:"),
-            workflow_versions.GraphNode(id="md", kind="model", dependencies=["pr"]),
-        ],
-    )
-    assert g_off.allow_live is False
-
-    # allow_live=True accepted up to 3 model nodes
+    # Graph workflows run live by default, up to 3 model nodes
     g_live = workflow_versions.GraphDefinition(
         name="live-dag",
-        allow_live=True,
         graph=[
             workflow_versions.GraphNode(id="ev", kind="evidence"),
             workflow_versions.GraphNode(id="pr", kind="prompt", dependencies=["ev"], prompt="DeepSeek DAG:"),
@@ -88,26 +76,26 @@ def test_live_graph_workflow_definition_and_execution():
             ],
         )
 
-    # Verify execute_graph passes live=True cleanly
+    # execute_graph hands each model node to the injected live transport with its node id
     calls = []
 
-    def fake_model(check_live, limit, *, evidence, live=False):
-        calls.append((live, limit, evidence["kind"]))
+    def transport(check_live, limit, *, evidence, node_id):
+        calls.append((node_id, limit, evidence["kind"]))
         return dict(
             answer="Live DAG verified answer",
             usage=dict(inputTokens=30, outputTokens=15),
             prompt_sha256=sha256(evidence["prompt"].encode("utf-8")).hexdigest(),
-            external_calls=1 if live else 0,
+            external_calls=1,
         )
 
     out = workflow_versions.execute_graph(
         g_live.model_dump(),
         dict(instrument_id="inst-1", as_of="2025-02-14", dataset_sha256="abc", output_token_limit=512),
-        fake_model,
+        transport,
         lambda: True,
-        live=True,
     )
-    assert calls == [(True, 512, "workflow_prompt")]
+    assert out["mode"] == "deepseek_workflow"
+    assert calls == [("md", 512, "workflow_prompt")]
     model_step = next(s for s in out["steps"] if s["id"] == "md")
     assert model_step["output"]["external_calls"] == 1
     assert model_step["output"]["answer"] == "Live DAG verified answer"

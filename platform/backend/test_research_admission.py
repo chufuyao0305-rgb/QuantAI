@@ -8,7 +8,7 @@ import research_budgets as b
 import analysis_prechecks as a
 import snapshots
 from test_identity import client,sign_in,engine
-from test_snapshots import execute
+from test_snapshots import execute,online_snapshot
 
 
 def test_policy_and_atomic_reservations(client):
@@ -67,19 +67,31 @@ def test_policy_and_atomic_reservations(client):
 def test_precheck_frozen_input_and_expiry(client,monkeypatch,tmp_path):
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
     space,second=sign_in(client)
-    task=execute(client,space)
+    task=online_snapshot(client,monkeypatch,space)
     snapshot=client.get('/api/v1/snapshots/'+task['result']['snapshot_id']).json()['data']
-    model=client.post('/api/v1/model-configs',json=dict(name='Offline')).json()['data']
+    model=client.post('/api/v1/model-configs',json=dict(name='DeepSeek')).json()['data']
     body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=snapshot['id'] if 'id' in snapshot else task['result']['snapshot_id'],model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
     url='/api/v1/analyses/precheck'
     assert client.post(url,json=body).json()['error']['code']=='BUDGET_NOT_CONFIGURED'
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
     result=client.post(url,json=body)
     assert result.status_code==200,result.text
     data=result.json()['data']
-    assert not data['external_calls_enabled'] and data['inputs']['synthetic']
+    assert data['external_calls_enabled'] and not data['inputs']['synthetic']
+    assert data['inputs']['mode']=='deepseek_live' and Decimal(data['estimated_amount'])>0
+    assert (data['inputs']['provider'],data['inputs']['provider_model'])==('deepseek','deepseek-flash')
     assert client.post(url,json={**body,'as_of':'2020-01-01'}).status_code==422
     assert client.post(url,json={**body,'mode':'strict'}).status_code==422
+    for mode,code in (('offline_contract','ANALYSIS_MODE_RETIRED'),('replay','ANALYSIS_REPLAY_MISSING')):
+        refused=client.post(url,json={**body,'mode':mode})
+        assert refused.status_code==422 and refused.json()['error']['code']==code
+    refused=client.post(url,json={**body,'workflow_version_id':'offline-evidence-v1'})
+    assert refused.status_code==422 and refused.json()['error']['code']=='ANALYSIS_WORKFLOW_RETIRED'
+    fixture=execute(client,space)['result']['snapshot_id']
+    fixture_snapshot=client.get('/api/v1/snapshots/'+fixture).json()['data']
+    refused=client.post(url,json={**body,'dataset_version_id':fixture,'instrument_id':fixture_snapshot['instrument_id'],
+                                  'as_of':fixture_snapshot['manifest']['end_date']})
+    assert refused.status_code==422 and refused.json()['error']['code']=='ANALYSIS_DATA_SYNTHETIC'
     assert client.post(url,json={**body,'model_config_version_id':str(uuid4())}).status_code==422
     with engine.begin() as db:
         owner=db.scalar(text('SELECT user_id FROM memberships WHERE workspace_id=:space'),dict(space=space))
@@ -118,14 +130,14 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     import worker
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
     space,_=sign_in(client)
-    sid=execute(client,space)['result']['snapshot_id']
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
     snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
-    model=client.post('/api/v1/model-configs',json=dict(name='Report fixture')).json()['data']
+    model=client.post('/api/v1/model-configs',json=dict(name='Report model')).json()['data']
     body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=sid,model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
-    def submit():
-        token=client.post('/api/v1/analyses/precheck',json=body).json()['data']['precheck_token']
-        key=str(uuid4());payload={**body,'precheck_token':token}
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
+    def submit(mode='deepseek_live'):
+        token=client.post('/api/v1/analyses/precheck',json={**body,'mode':mode}).json()['data']['precheck_token']
+        key=str(uuid4());payload={**body,'mode':mode,'precheck_token':token}
         r=client.post('/api/v1/analyses',json=payload,headers={'Idempotency-Key':key})
         assert r.status_code==202,r.text
         return r.json()['data']['task_id'],key,payload
@@ -136,11 +148,25 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     worker.execute.run(task,1)
     result=client.get('/api/v1/tasks/'+task).json()['data']
     assert result['status']=='succeeded' and not result['can_retry']
-    assert result['result']['synthetic'] and result['result']['external_calls']==0
+    assert result['result']['kind']=='live_research_report' and not result['result']['synthetic']
+    assert result['result']['external_calls']==1 and result['result']['engine_result']['mode']=='deepseek_live'
     assert result['result']['engine']=='TradingAgents'
+    with engine.connect() as db:
+        assert db.scalar(text("SELECT settlement FROM live_model_calls WHERE task_id=:id"),dict(id=task))=='usage'
+    spent=Decimal(client.get('/api/v1/budgets').json()['data']['usage']['actual'])
+    replay,_,_=submit('replay')
+    worker.execute.run(replay,1)
+    replayed=client.get('/api/v1/tasks/'+replay).json()['data']
+    assert replayed['status']=='succeeded',replayed
+    assert replayed['result']['external_calls']==0 and replayed['result']['actual_amount']=='0'
+    assert replayed['result']['replay']['source_task_id']==task
+    assert replayed['result']['engine_result']==result['result']['engine_result']
+    assert Decimal(client.get('/api/v1/budgets').json()['data']['usage']['actual'])==spent
+    with engine.connect() as db:
+        assert not db.scalar(text("SELECT count(*) FROM live_model_calls WHERE task_id=:id"),dict(id=replay))
     report_id=task
     listing=client.get('/api/v1/reports').json()['data']
-    assert listing['items'][0]['id']==task and listing['next_cursor'] is None
+    assert {item['id'] for item in listing['items']}=={task,replay} and listing['next_cursor'] is None
     detail=client.get('/api/v1/reports/'+task)
     assert detail.status_code==200 and detail.json()['data']['report']==result['result']
     download=client.get('/api/v1/reports/'+task+'/download')
@@ -150,7 +176,7 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     assert client.get('/api/v1/reports?cursor=invalid').status_code==422
     assert client.get('/api/v1/reports/'+str(uuid4())).status_code==404
     assert client.get('/api/v1/budgets').json()['data']['usage']['active']==0
-    assert client.get('/api/v1/tasks?operation=analysis').json()['data']['items'][0]['task_id']==task
+    assert [i['task_id'] for i in client.get('/api/v1/tasks?operation=analysis').json()['data']['items'][:2]]==[replay,task]
     task,_,_=submit()
     assert client.post('/api/v1/tasks/'+task+'/cancel',json=dict(reason='user_request')).status_code==200
     assert client.get('/api/v1/budgets').json()['data']['usage']['active']==0
@@ -173,7 +199,7 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     assert detail['status']=='failed' and detail['result'] is None and not detail['can_retry']
     assert client.get('/api/v1/budgets').json()['data']['usage']['active']==0
     with engine.begin() as db:
-        db.execute(text("UPDATE task_results SET payload=jsonb_set(payload,'{synthetic}','false') WHERE task_id=:id"),dict(id=report_id))
+        db.execute(text("UPDATE task_results SET payload=jsonb_set(payload,'{synthetic}','true') WHERE task_id=:id"),dict(id=report_id))
     assert client.get('/api/v1/reports/'+report_id).status_code==409
     assert client.get('/api/v1/reports/'+report_id+'/download').status_code==409
     assert client.get('/api/v1/reports').status_code==409
@@ -202,10 +228,10 @@ def test_researcher_analysis_permissions(client,monkeypatch,tmp_path):
     import worker
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
     space,_=sign_in(client)
-    sid=execute(client,space)['result']['snapshot_id']
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
     snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
-    model=client.post('/api/v1/model-configs',json=dict(name='Researcher fixture')).json()['data']
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    model=client.post('/api/v1/model-configs',json=dict(name='Researcher model')).json()['data']
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
     stats=client.post('/api/v1/tasks/login-summary',json=dict(workspace_id=space,days=1),headers={'Idempotency-Key':str(uuid4())}).json()['data']['task_id']
     with engine.begin() as db:
         db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space"),dict(space=space))

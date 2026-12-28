@@ -24,6 +24,43 @@ def execute(client, space, source="fixture", key=None):
     return client.get("/api/v1/tasks/" + task).json()["data"]
 
 
+def online_snapshot(client, monkeypatch, space, sessions=3, code='600519.SH'):
+    """Publish a zhitu-sourced snapshot through the real sync path, replaying recorded real bars as the vendor response."""
+    from datetime import date
+    import real_bars
+    import zhitu_online
+    monkeypatch.setenv('QUANTAI_ZHITU_WORKSPACE', str(space))
+    monkeypatch.setenv('ZHITU_API_TOKEN', 'offline-test-token')
+    instrument, _, _ = snapshots.zhitu_identity(code)
+    recorded = real_bars.load()['instruments'][instrument]
+    history = recorded['bars']
+    chosen = history[-sessions:]
+    previous = {bar['date']: history[i - 1]['close'] if i else bar['open'] for i, bar in enumerate(history)}
+
+    def factor(day):
+        return next(f['factor'] for f in recorded['factors']['hfq'] if f['date'] <= day)
+
+    def fetch(basis, start, stop, token, provider_code=None):
+        assert provider_code == code
+        records = []
+        for bar in chosen:
+            scale = factor(bar['date']) if basis == 'br' else 1
+            records.append(dict(t=bar['date'], sf=0, o=bar['open'] * scale, h=bar['high'] * scale, l=bar['low'] * scale,
+                                c=bar['close'] * scale, pc=previous[bar['date']] * scale, v=bar['volume_shares'],
+                                a=bar['amount_cny']))
+        return records, snapshots.digest(snapshots.encode(records))
+    original = zhitu_online.prepare
+    monkeypatch.setattr(zhitu_online, 'prepare', lambda start, stop, reserve, existing=None, provider_code=None:
+                        original(start, stop, reserve, fetch, existing, provider_code=provider_code))
+    response = client.post('/api/v1/data-syncs/online', json=dict(
+        provider_code=code, start_date=chosen[0]['date'], end_date=chosen[-1]['date']),
+        headers={'Idempotency-Key': str(uuid4())})
+    assert response.status_code == 202, response.text
+    task = response.json()['data']['task_id']
+    worker.execute.run(task, 1)
+    return client.get('/api/v1/tasks/' + task).json()['data']
+
+
 def test_snapshot_reuse_and_integrity(client, monkeypatch, tmp_path):
     monkeypatch.setattr(snapshots, "ROOT", tmp_path)
     space, _ = sign_in(client)

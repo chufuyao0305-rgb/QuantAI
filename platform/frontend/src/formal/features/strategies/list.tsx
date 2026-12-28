@@ -35,6 +35,7 @@ export function StrategiesListPage() {
   const [actionError, setActionError] = useState('')
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiName, setAiName] = useState('')
+  const [aiMode, setAiMode] = useState<'live' | 'rules'>('live')
   const [aiDraft, setAiDraft] = useState<{
     name: string
     kind: string
@@ -42,6 +43,8 @@ export function StrategiesListPage() {
     rationale: string[]
     warnings: string[]
     validation: { valid: boolean; safe_no_exec: boolean }
+    engine_mode?: string
+    actual_amount?: string | null
   } | null>(null)
   const [aiBusy, setAiBusy] = useState(false)
   const [aiError, setAiError] = useState('')
@@ -53,7 +56,7 @@ export function StrategiesListPage() {
       const res = await api('strategies/ai-draft', {
         prompt: aiPrompt.trim(),
         ...(aiName.trim() ? { name: aiName.trim() } : {}),
-        mode: 'offline',
+        mode: aiMode,
       })
       setAiDraft(res as typeof aiDraft)
     } catch (reason) {
@@ -312,6 +315,17 @@ export function StrategiesListPage() {
                 onChange={(e) => setAiName(e.target.value)}
                 style={{ width: 180 }}
               />
+              <Select
+                aria-label="AI Draft Mode"
+                value={aiMode}
+                onChange={setAiMode}
+                disabled={aiBusy}
+                style={{ width: 220 }}
+                options={[
+                  { value: 'live', label: 'DeepSeek 实网生成（计入月预算）' },
+                  { value: 'rules', label: '规则草稿（不调用 AI）' },
+                ]}
+              />
               <Button type="primary" disabled={aiBusy || aiPrompt.trim().length < 2} onClick={() => void generateAiDraft()}>
                 生成 DSL 草稿
               </Button>
@@ -323,6 +337,9 @@ export function StrategiesListPage() {
                   type="info"
                   showIcon
                   message={`已通过静态安全校验（无 eval/exec）：${aiDraft.name}，请审阅参数后手动确认保存`}
+                  description={aiDraft.engine_mode === 'rules'
+                    ? '规则草稿：按关键词匹配生成，未调用 AI'
+                    : `DeepSeek 实网生成${aiDraft.actual_amount ? ' · ' + aiDraft.actual_amount + ' CNY' : ''}`}
                 />
                 {aiDraft.rationale.length > 0 && (
                   <p className="qa-dim formal-note">{aiDraft.rationale.join(' ')}</p>

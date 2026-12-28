@@ -213,6 +213,14 @@ check.ps1新增check_https_capacity.py：临时自签证书仅作为本次客户
 
 开发期间按改动选择类型检查、针对性测试及必要迁移验证。check.ps1保留为阶段集成验收入口；容量探针默认关闭，只有显式-Capacity才运行数据库/直接Worker、真实队列及HTTPS负载测量。阶段末完整验收示例：`./backend/check.ps1 -SyntheticOnly -Capacity`。旧文档中“check.ps1自动测容量”的历史描述由本条替代。
 
+## 063：只走真实模型与真实数据
+
+本节取代下文 016—019 与 M3-C 段落中“离线契约模型/固定离线响应/fixture 快照”的说明。AI 分析、联合选股、多智能体、工作流模型节点、策略草稿与诊断不再提供模拟模型输出：要么调用 DeepSeek 实网（受 20 元共享月上限与工作区预算约束），要么回放此前实网调用的不可变录制（0 费用，报告注明录制时间与来源任务）。基于真实指标的规则诊断/摘要保留，界面统一标注“不调用 AI”。合成行情、合成证券与 fixture 快照不能进入 AI 研究。
+
+自动化测试不访问供应商：`check.ps1` 与 `conftest.py` 在本机回环端口启动 `deepseek_test_double.py`（DeepSeek 兼容替身），通过 `QUANTAI_DEEPSEEK_BASE_URL` 指向它；该变量只接受本机回环地址，部署环境不得设置。浏览器套件使用 `real_bars.py` 录制的 5 只 A 股 2024H2 真实日线（`fixtures/real_daily_bars.json`，腾讯公开日线+新浪复权因子），写入隔离的 PIT 湖并登记到各测试工作区；需要刷新录制时运行 `python real_bars.py record`。
+
+升级前按既有流程停写、备份并 verify，再 `alembic upgrade head` 到 063；063 会停用历史模拟配置并生成同名 DeepSeek 配置。回退 063 在存在引用 DeepSeek 配置的运行时会拒绝，需恢复升级前备份。
+
 ## M2 本机模型配置（016）
 
 本批仅支持离线契约模型配置，不调用真实模型。使用既有备份流程后执行Alembic upgrade head，再启动应用；不应把配置保存理解为真实分析成功。管理员可在正式工作区“研究模型配置”保存不可变配置版本，研究者仅可读取，最多展示最近50项。同名不同参数可形成多个版本，UUID为唯一版本引用。当前不含凭据、外部endpoint、预算和分析任务执行。

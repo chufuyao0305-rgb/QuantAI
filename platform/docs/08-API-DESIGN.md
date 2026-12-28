@@ -1,5 +1,27 @@
 # API 设计契约
 
+## 只走真实模型与真实数据（063，2026-12-28）
+
+本节取代下文 016/018/019 等章节中“仅离线契约模型 / 仅 fixture 快照 / mode 仅 offline_contract”的描述。
+
+GET `/model-catalog`（models.read）返回服务端模型目录：供应商 deepseek、型号 deepseek-flash（上下文 1,048,576、最大输出 4096、输入 2 元/百万 Token、输出 8 元/百万 Token、price_version），以及 `legacy_providers=["offline-fixture"]` 与 `endpoint_overridden`。POST `/model-configs` 的 provider/model 必须命中目录，否则 422；`offline-fixture` 配置标记 `legacy=true`、`mode=legacy_fixture`，不可重新启用（409 `MODEL_CONFIG_LEGACY`，数据库 CHECK 同时约束）。063 迁移停用全部历史模拟配置，并按原名称与输出上限生成对应 DeepSeek 配置；已有报告仍引用原配置以保持可追溯。
+
+`QUANTAI_DEEPSEEK_BASE_URL` 只允许覆盖为本机回环的 `http://` 地址（自动化测试的 DeepSeek 兼容替身），其他值一律 `DEEPSEEK_ENDPOINT_INVALID`；`/model-usage/summary` 返回 `endpoint_overridden` 与本月实网录制、回放运行计数，前端在覆盖时显式警示结果不是真实模型输出。
+
+模式：单股分析与联合选股 `mode ∈ {deepseek_live, replay}`，多智能体 `mode ∈ {deepseek_multi, replay}`；旧值 `offline_contract` 返回 422 `ANALYSIS_MODE_RETIRED` / `JOINT_MODE_RETIRED`，已排队的旧离线任务在 worker 中明确失败。`offline-evidence-v1` 工作流退役（`ANALYSIS_WORKFLOW_RETIRED`）；图工作流每个 model 节点都实际调用 DeepSeek（最多 3 个），按节点独立预留与结算，提示词只含证据标识。分析拒绝 fixture 快照与合成行情（`ANALYSIS_DATA_SYNTHETIC`），联合选股拒绝合成证券（`JOINT_DATA_SYNTHETIC`）。策略草稿与回测/滚动研究诊断 `mode ∈ {live, rules}`：`rules` 是基于真实指标的确定性规则输出，界面标注“不调用 AI”。
+
+回放（replay）：实网成功的输出写入不可变的 `model_call_recordings`，键为（工作区、kind、transport、请求 SHA-256），transport 区分 `provider` 与 `loopback_test_double`，两者互不复用。回放不发起外部调用、费用为 0，报告携带 `replay` 来源（recording_id、recorded_at、source_task_id、provider、model）；无相同输入的录制时返回 `ANALYSIS_REPLAY_MISSING` / `JOINT_REPLAY_MISSING`（422）/ `MULTI_AGENT_REPLAY_MISSING`（404）。
+
+账本：重试按尝试次数使用独立账本键（第 n>1 次为 `uuid5(call, "attempt:n")`），结算汇总本任务全部尝试的实际金额，工作区预算最多扣到预留额度。
+
+## AI 管理治理增量（062，2026-12-28）
+
+`live_model_calls` 增加 workspace_id、source（功能来源，`^[a-z0-9_:.-]{1,64}$`）、settlement（usage/peak_hold）与 settled_at。以任务 ID 预留时自动继承任务工作区与 `task:<operation>`；历史行按 tasks 回填，其余标 `unattributed`。供应商已受理（HTTP 2xx）的调用一律结算：有效用量按实际 Token，无可用用量按预留峰值 `peak_hold`，二者都不可释放；仅请求未被受理（网络错误、4xx/5xx）才释放预留。日报/周报摘要、策略草稿、回测与滚动研究诊断、基本面对比的实网调用在带有工作区与成员时同时受工作区研究预算（月额度与并发）约束；预留与结算在独立短事务中提交，不随业务事务回滚，也不在外部调用期间持有账本锁。
+
+GET `/model-usage/summary`（budgets.read）：当前工作区北京时间本自然月的调用次数、已结算/在途预留金额、输入/输出 Token、按 source 与按日汇总、超过 30 分钟未结算预留的笔数与金额、共享上限总额（不披露其他工作区明细）以及研究引擎/AI 助手两个实网开关状态。GET `/model-usage` 明细增加 settlement 字段，共享上限取后端常量而非前端写死。
+
+PUT `/model-configs/{id}/status`（models.manage，CSRF，审计 model_config_enabled/disabled）接受 `{"enabled": bool}`，不存在或跨工作区返回 404。停用只拦截新的分析/联合选股预检与提交（`MODEL_CONFIG_DISABLED`，分析与联合选股均 422；063 前联合选股为 409）；已冻结输入的任务、报告复核与历史阅读不受影响，配置本身仍不可变。GET `/model-configs` 返回 enabled、disabled_at 与分析运行引用数 analysis_runs。
+
 ## M4-C 资讯、预警与站内通知（2026-12-15）
 
 均带/api/v1、会话/工作区/CSRF保护，news.manage/alerts.manage仅admin/researcher，资源本人私有。POST /news-imports接受fixture_version=synthetic-news-v1/v2与Idempotency-Key，返回既有news_import任务；输入固定/零外部调用，重复导入只补未有来源/修订。GET /news支持带时区as_of、instrument、label、before UUID及limit（默认20/最多50），只在可见来源集合后分页；GET /news/{id}与/{id}/export同样支持as_of，未来来源/条目不返回。发布时间、可得时间与实际采集时间分字段，摘要许可样例body=null；无任意URL/正文导入字段。

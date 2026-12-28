@@ -51,12 +51,17 @@ test('task cancellation, event replay and summaries', async ({ page, context }) 
   await expect(items.getByText('已取消', { exact: true })).toBeVisible()
   const replay = await context.request.get(stream.url(), { headers: { 'Last-Event-ID': '1' } })
   expect((await replay.text()).match(/^id: \d+/gm)).toEqual(['id: 2'])
+  // 登录统计入口已迁至 系统管理 · 审计页；结果在任务中心呈现。
+  await open(page, '/settings/audit')
   await main(page).getByRole('button', { name: '生成统计' }).click()
+  await open(page, '/tasks')
   await expect(page.getByText('登录 1 次 · 1 个账号').first()).toBeVisible({ timeout: 45000 })
   await page.reload()
   await expect(page.getByText('登录 1 次 · 1 个账号').first()).toBeVisible()
+  await open(page, '/settings/audit')
   await pick(page, '统计周期', '全部周期（1、7、30 天）')
   await main(page).getByRole('button', { name: '生成统计' }).click()
+  await open(page, '/tasks')
   await expect(page.getByText('共 3 项 · 成功 3 · 失败 0 · 取消 0').first()).toBeVisible({ timeout: 45000 })
   await pick(page, '任务状态', '已完成')
   await pick(page, '任务类型', '登录统计')
@@ -243,7 +248,7 @@ test('all-session cancellation and cross-tab sign-out', async ({page, context}) 
 })
 
 
-test('offline model configuration versions', async ({page}) => {
+test('DeepSeek model configuration versions', async ({page}) => {
   await login(page, 'browser')
   await open(page, '/ai-admin/models')
   const models = panel(page, 'model-configs-panel')
@@ -253,6 +258,7 @@ test('offline model configuration versions', async ({page}) => {
   await create.getByRole('button', {name: '保存配置版本', exact: true}).click()
   await expect(create.getByRole('alert')).toContainText('配置版本已保存')
   await expect(rows(models)).toHaveCount(1)
+  await expect(rows(models).first()).toContainText('deepseek-flash')
   await create.getByLabel('配置名称', {exact: true}).fill('Local contract baseline')
   await create.getByRole('button', {name: '保存配置版本', exact: true}).click()
   await expect(rows(models)).toHaveCount(1)
@@ -268,7 +274,7 @@ test('offline model configuration versions', async ({page}) => {
 
 
 for (const researcher of [false, true]) {
-test(`offline research workflow produces and exports engine report${researcher ? ' as researcher' : ''}`, async ({page, context}) => {
+test(`live research workflow on real bars produces and exports engine report${researcher ? ' as researcher' : ''}`, async ({page, context}) => {
   await login(page, researcher ? 'browser-research-admin' : 'browser-data')
   await open(page, '/ai-admin/models')
   const models = panel(page, 'model-configs-panel')
@@ -278,14 +284,9 @@ test(`offline research workflow produces and exports engine report${researcher ?
   await expect(create.getByText('配置版本已保存')).toBeVisible()
   await expect(rows(models)).toHaveCount(1)
   await open(page, '/ai-admin/usage')
+  await main(page).getByLabel('每月额度（CNY）', {exact: true}).fill('10')
   await main(page).getByRole('button', {name: '保存预算', exact: true}).click()
   await expect(main(page).getByText('预算已保存')).toBeVisible()
-  await open(page, '/data/sources')
-  await panel(page, 'data-sync-actions-panel').getByRole('button', {name: '导入快照', exact: true}).click()
-  await expect.poll(async () => {
-    const r = await context.request.get('/api/v1/tasks?operation=data_sync')
-    return (await r.json()).data.items[0]?.status
-  }, {timeout: 45000}).toBe('succeeded')
   if (researcher) {
     const session = (await (await context.request.get('/api/v1/auth/me')).json()).data
     await page.getByRole('button', {name: '退出登录', exact: true}).click()
@@ -309,10 +310,12 @@ test(`offline research workflow produces and exports engine report${researcher ?
   }
   const admission = panel(page, 'ai-new-panel')
   await main(page).getByRole('button', {name: '刷新'}).click()
-  await pick(page, '合成研究快照', /SYNTH_01/)
+  await pick(page, '研究标的', /600519/)
+  await admission.getByLabel('证据截止日期', {exact: true}).fill('2024-12-31')
   await pick(page, '模型配置版本', /^Research contract model/)
   await admission.getByRole('button', {name: '检查研究输入', exact: true}).click()
-  await admission.getByRole('button', {name: '提交离线研究任务', exact: true}).click()
+  await expect(admission.getByText(/预检通过，预计费用上限 [0-9.]+ CNY。/)).toBeVisible()
+  await admission.getByRole('button', {name: '提交研究任务', exact: true}).click()
   await expect(admission.getByText('任务已提交，可在“我的研究任务”查看进度，在“研究报告”查看结果。', {exact: true})).toBeVisible()
   await expect.poll(async () => {
     const r = await context.request.get('/api/v1/analyses')
@@ -324,8 +327,9 @@ test(`offline research workflow produces and exports engine report${researcher ?
   await runs.getByRole('link', {name: '查看报告', exact: true}).first().click()
   await expect(page).toHaveURL(/\/reports\/[0-9a-f-]+$/)
   const detail = main(page)
-  await expect(detail.getByText('仅合成数据', {exact: true}).first()).toBeVisible()
-  await expect(detail.getByText('TradingAgents 实际编排，模型响应为固定离线替身。', {exact: true})).toBeVisible()
+  await expect(detail.getByText('历史可得时间未验证', {exact: true}).first()).toBeVisible()
+  await expect(detail.getByText('仅合成数据', {exact: true})).toHaveCount(0)
+  await expect(detail.getByText('TradingAgents 实际编排，模型响应来自 DeepSeek 实网或其实网录制回放。', {exact: true})).toBeVisible()
   const download = page.waitForEvent('download')
   await detail.getByRole('link', {name: '导出报告 JSON', exact: true}).click()
   expect((await download).suggestedFilename()).toMatch(/^research-report-.*\.json$/)
@@ -344,6 +348,7 @@ test('M2 candidate evidence report strategy Qlib browser closure', async ({page,
   await create.getByRole('button', {name: '保存配置版本', exact: true}).click()
   await expect(rows(panel(page, 'model-configs-panel'))).toHaveCount(1)
   await open(page, '/ai-admin/usage')
+  await main(page).getByLabel('每月额度（CNY）', {exact: true}).fill('10')
   await main(page).getByRole('button', {name: '保存预算', exact: true}).click()
   await expect(main(page).getByText('预算已保存')).toBeVisible()
   await open(page, '/data/sources')
@@ -365,13 +370,15 @@ test('M2 candidate evidence report strategy Qlib browser closure', async ({page,
   await expect(runs.getByRole('link', {name: '查看结果', exact: true})).toBeVisible({timeout: 60000})
   await runs.getByRole('link', {name: '查看结果', exact: true}).click()
   await expect(page).toHaveURL(/\/screening\/runs\/[0-9a-f-]+$/)
-  await panel(page, 'screen-run-candidates').getByRole('button', {name: '研究此候选', exact: true}).first().click()
-  await expect(page).toHaveURL(/\/ai-research\/new\?snapshot=/)
+  // Synthetic screening candidates cannot be handed to AI research; research runs on recorded real bars.
+  await expect(panel(page, 'screen-run-candidates').getByRole('button', {name: '研究此候选', exact: true})).toHaveCount(0)
+  await open(page, '/ai-research/new')
   const admission = panel(page, 'ai-new-panel')
-  await expect(admission.locator('div.ant-select[aria-label="合成研究快照"] .ant-select-selection-item')).toContainText('SYNTH_01')
+  await pick(page, '研究标的', /600519/)
+  await admission.getByLabel('证据截止日期', {exact: true}).fill('2024-12-31')
   await pick(page, '模型配置版本', /^M2 closure model/)
   await admission.getByRole('button', {name: '检查研究输入', exact: true}).click()
-  await admission.getByRole('button', {name: '提交离线研究任务', exact: true}).click()
+  await admission.getByRole('button', {name: '提交研究任务', exact: true}).click()
   await expect.poll(async () => {
     const r = await context.request.get('/api/v1/analyses')
     return (await r.json()).data.items[0]?.status
@@ -381,15 +388,8 @@ test('M2 candidate evidence report strategy Qlib browser closure', async ({page,
   await reports.getByRole('link', {name: '查看报告', exact: true}).first().click()
   await expect(page).toHaveURL(/\/reports\/[0-9a-f-]+$/)
   const reportDetail = main(page)
-  const [evidenceResponse] = await Promise.all([
-    page.waitForResponse(r => r.url().includes('/api/v1/research-evidence/')),
-    reportDetail.getByRole('button', {name: '历史行情与股票详情', exact: true}).click(),
-  ])
-  expect(evidenceResponse.status()).toBe(200)
-  expect((await evidenceResponse.json()).data.items).toHaveLength(48)
-  const evidence = page.getByRole('dialog', {name: '历史行情与股票详情', exact: true})
-  await expect(evidence.locator('tbody tr')).toHaveCount(48)
-  await evidence.getByRole('button', {name: '关闭详情', exact: true}).click()
+  await expect(reportDetail).toContainText('DeepSeek 实网生成，不构成投资建议。')
+  await expect(panel(page, 'report-engine')).toContainText('deepseek')
   await reportDetail.getByRole('link', {name: /研究报告$/}).click()
   await expect(reports.getByRole('link', {name: '以此报告创建策略', exact: true}).first()).toBeVisible()
   await reports.getByRole('link', {name: '以此报告创建策略', exact: true}).first().click()

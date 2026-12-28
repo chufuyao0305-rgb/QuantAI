@@ -353,10 +353,12 @@ class PitDatasetSubmit(BaseModel, extra='forbid'):
 def available_workflows(db, space):
     selected = db.scalar(text("SELECT workflow_id FROM workspace_analysis_workflows WHERE workspace_id=:space"),
                          dict(space=space))
+    if selected in analysis_prechecks.RETIRED_WORKFLOWS:
+        selected = None
     return {"items": [*analysis_prechecks.WORKFLOWS, *workflow_versions.list_for_workspace(db, space)], "active": selected or "offline-evidence-v2"}
 
 class PublishWorkflow(BaseModel, extra="forbid"):
-    workflow_id: Literal["offline-evidence-v1", "offline-evidence-v2"]
+    workflow_id: Literal["offline-evidence-v2"]
 
 def run_backup_rehearsal(req, action, handler):
     import subprocess
@@ -479,7 +481,9 @@ def access_comparison(req,identifier,download=False):
 
 def joint_error(req,error):
     code=str(error)
-    status=404 if code.endswith('_MISSING') else 422 if code.startswith('BUDGET_') or code in ('JOINT_AS_OF_MISMATCH','JOINT_DRAFT_SELECTION_INVALID','JOINT_INVALID_MODE') else 409
+    refused=('JOINT_AS_OF_MISMATCH','JOINT_DRAFT_SELECTION_INVALID','JOINT_INVALID_MODE','JOINT_MODE_RETIRED',
+             'JOINT_REPLAY_MISSING','JOINT_DATA_SYNTHETIC','MODEL_CONFIG_LEGACY','MODEL_CONFIG_DISABLED')
+    status=422 if code.startswith('BUDGET_') or code in refused else 404 if code.endswith('_MISSING') else 409
     return reply(req,status=status,code=code)
 
 def access_joint_screen(req,identifier,download=False):

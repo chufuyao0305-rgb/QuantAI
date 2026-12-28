@@ -1,12 +1,10 @@
 """End-to-end integration test for the real A-share PIT Quant -> AI Joint Screen -> Portfolio loop."""
-from datetime import date, timedelta
-import math
 from uuid import uuid4
 
 from sqlalchemy import text
 
 from test_identity import client, sign_in, engine
-import pit_data
+import real_bars
 import worker
 
 
@@ -15,45 +13,14 @@ def _post(c, path, body, key=None):
     return c.post("/api/v1/" + path, json=body, headers=headers)
 
 
-def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client):
+def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client, monkeypatch):
+    # Realistic real-data trainings exceed the inline limit, so predictions and model text are read back from files.
+    monkeypatch.setenv("QUANTAI_ARTIFACT_EXTERNALIZE_BYTES", "1024")
     space, _ = sign_in(client)
 
-    # 1. Store a verified 3-stock, 30-session real A-share PIT dataset with Sina hfq factors
-    symbols = [
-        ("CN:SZ:000001", date(1991, 4, 3), 10.0, 1.0),
-        ("CN:SH:600519", date(2001, 8, 27), 50.0, 2.0),
-        ("CN:SZ:300750", date(2018, 6, 11), 20.0, 1.5),
-    ]
-    dates = []
-    cur = date(2024, 1, 2)
-    while len(dates) < 30:
-        if cur.weekday() < 5:
-            dates.append(cur)
-        cur += timedelta(days=1)
-    bars = []
-    for s_idx, (inst, _, base, _) in enumerate(symbols):
-        prev = base
-        for i, d in enumerate(dates):
-            drift = 0.008 * math.sin(i * 0.7 + s_idx * 1.9) + 0.003 * ((i + s_idx) % 3 - 1)
-            o = round(prev, 4)
-            c = round(max(1.0, o * (1.0 + drift)), 4)
-            h = round(max(o, c) * 1.015, 4)
-            l = round(min(o, c) * 0.985, 4)
-            vol = 100000 + i * 2500 + s_idx * 5000
-            bars.append(dict(
-                instrument=inst, date=d.isoformat(), open=o, high=h, low=l, close=c,
-                volume_shares=vol, amount_cny=round(c * vol, 2),
-                available_at=f"{d.isoformat()}T15:00:00+08:00",
-            ))
-            prev = c
-    factors = {inst: dict(hfq=[dict(date=dates[0].isoformat(), factor=fac)], qfq=[]) for inst, _, _, fac in symbols}
-    prepared = pit_data.build(
-        bars, [],
-        [dict(instrument_id=inst, listing_date=ipo) for inst, ipo, _, _ in symbols],
-        dates[0], dates[-1], factors, requests_used=3,
-    )
+    # 1. Store the recorded real Tencent daily bars + Sina adjustment factors as a verified PIT dataset
     with engine.begin() as db:
-        pit_id = pit_data.store(db, space, prepared)
+        pit_id, sessions = real_bars.pit_dataset(db, space, ["CN:SZ:000001", "CN:SH:600519", "CN:SH:600036"])
 
     # 2. Register a `pit_real` quant dataset linked to the PIT dataset
     ds_res = client.post("/api/v1/datasets", json=dict(
@@ -64,7 +31,7 @@ def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client
     assert ds_res.status_code == 201, ds_res.text
     ds = ds_res.json()["data"]
     assert ds["kind"] == "pit_real" and ds["synthetic"] is False
-    assert ds["config"]["securities"] == 3 and ds["config"]["sessions"] == 30 and ds["config"]["price_basis"] == "hfq"
+    assert ds["config"]["securities"] == 3 and ds["config"]["sessions"] == sessions and ds["config"]["price_basis"] == "hfq"
 
     # 3. Train real Qlib/LightGBM model on the real A-share PIT dataset
     tr_res = _post(client, "trainings", dict(
@@ -84,7 +51,7 @@ def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client
 
     # 4. Run Joint Quant + AI Screen on real A-share prediction
     assert client.put("/api/v1/budgets", json=dict(monthly_limit="50", concurrency=2, expected_version=0)).status_code == 200
-    model_cfg = client.post("/api/v1/model-configs", json=dict(name="Offline Contract")).json()["data"]
+    model_cfg = client.post("/api/v1/model-configs", json=dict(name="DeepSeek Flash")).json()["data"]
     mapping = client.post("/api/v1/joint-mappings", json=dict(name="Real PIT Mapping", quant_weight="0.7")).json()["data"]
     js_input = dict(
         prediction_id=prediction_id,
@@ -93,7 +60,7 @@ def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client
         as_of=as_of,
         candidate_limit=2,
         language="zh",
-        mode="offline_contract",
+        mode="deepseek_live",
     )
     pre = client.post("/api/v1/joint-screens/precheck", json=js_input)
     assert pre.status_code == 200, pre.text
@@ -110,7 +77,7 @@ def test_real_pit_ashare_end_to_end_train_joint_screen_draft_to_portfolio(client
     js_done = client.get(f"/api/v1/joint-screens/{parent_id}").json()["data"]
     assert js_done["status"] == "succeeded", js_done
     report = js_done["result"]
-    assert report["synthetic"] is False
+    assert report["synthetic"] is False and report["mode"] == "deepseek_live"
     assert len(report["joint_order"]) == 2
     assert all(s.startswith("CN:") for s in report["joint_order"])
 

@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { Api } from './Watchlists'
 
 export const detailZh = {
-  offlineReport: '合成离线报告：未调用模型，不构成投资分析。', reportEvidence: '证据快照与摘要', reportUncertainty: '历史可得时间未验证；无投资建议。',
+  offlineReport: '历史模拟报告（已退役）：迁移前的离线运行，未调用模型，不构成投资分析。', liveReport: 'DeepSeek 实网生成，不构成投资建议。', replayReport: '回放报告：复用 {{at}} 的 DeepSeek 实网录制，未产生新的模型调用与费用。', reportEvidence: '证据快照与摘要', reportUncertainty: '历史可得时间未验证；无投资建议。',
   taskDetails: '任务详情', taskClose: '关闭详情', taskIdentifier: '任务 ID',
   taskRun: '运行 ID', taskInputHash: '输入摘要', taskResultHash: '结果摘要',
   taskEvents: '执行事件', taskNoEvents: '暂无执行事件', taskNoResult: '暂无结果',
@@ -12,7 +12,7 @@ export const detailZh = {
   taskResult: '任务结果', taskStatus: '状态', taskSequence: '序号',
 }
 export const detailEn: Record<keyof typeof detailZh, string> = {
-  offlineReport: 'Synthetic offline report: no model calls; not investment analysis.', reportEvidence: 'Evidence snapshot and hash', reportUncertainty: 'Historical availability is unverified. No investment recommendation.',
+  offlineReport: 'Legacy simulation report (retired): pre-migration offline run without model calls; not investment analysis.', liveReport: 'Generated live by DeepSeek; not investment advice.', replayReport: 'Replay report: reuses the DeepSeek live recording from {{at}} with no new model calls or charges.', reportEvidence: 'Evidence snapshot and hash', reportUncertainty: 'Historical availability is unverified. No investment recommendation.',
   taskDetails: 'Task details', taskClose: 'Close details', taskIdentifier: 'Task ID',
   taskRun: 'Run ID', taskInputHash: 'Input hash', taskResultHash: 'Result hash',
   taskEvents: 'Execution events', taskNoEvents: 'No execution events', taskNoResult: 'No result yet',

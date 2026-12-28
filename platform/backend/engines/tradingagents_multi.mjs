@@ -2,9 +2,7 @@
  * Multi-agent TradingAgents bridge with QuantAI local read-only PIT tool providers
  * and activated builtinCatalog (equity / macro / quant / risk agents + 16 skills).
  *
- * Modes:
- * - `offline_multi`: deterministic multi-turn tool-call + sub-agent delegation contract (0 external calls).
- * - `deepseek_multi`: live DeepSeek multi-turn tool-calling & specialist delegation bounded by `maxCalls`.
+ * Live DeepSeek multi-turn tool-calling & specialist delegation bounded by `maxCalls`.
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -13,6 +11,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveTradingAgentsDir } from './tradingagents_paths.mjs';
+import { deepseekBaseURL } from './model_endpoint.mjs';
 
 const COMMIT = '1441337941cfca71085719daa1997cb3a4335694';
 const upstream = resolveTradingAgentsDir();
@@ -23,16 +22,15 @@ if (existsSync(treePath)) {
 }
 
 const outputLimit = Number(process.argv[2] || 1536);
-const mode = process.argv[3] || 'offline_multi';
+const mode = process.argv[3];
 const evidencePath = process.argv[4];
 const maxCalls = Math.max(2, Math.min(Number(process.argv[5] || 6), 10));
-assert.ok(['offline_multi', 'deepseek_multi'].includes(mode), 'Unsupported multi-agent mode');
+assert.equal(mode, 'deepseek_multi', 'Unsupported multi-agent mode');
 assert.ok(evidencePath, 'Evidence file is required');
 
 const evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
 const version = JSON.parse(await readFile(join(upstream, 'package.json'), 'utf8')).version;
-const live = mode === 'deepseek_multi';
-const endpoint = live ? 'https://api.deepseek.com' : 'https://offline-multi.invalid/v1';
+const endpoint = deepseekBaseURL();
 const nativeFetch = globalThis.fetch;
 const fixedTime = new Date((evidence.as_of || '2025-01-15') + 'T07:00:00Z');
 
@@ -261,120 +259,6 @@ function buildLocalPitProvider(ev) {
   };
 }
 
-function makeChunk(choices, usage) {
-  return `data: ${JSON.stringify({
-    id: 'multi-fixture',
-    object: 'chat.completion.chunk',
-    created: 0,
-    model: 'offline-multi-fixture',
-    choices,
-    ...(usage ? { usage } : {}),
-  })}\n\n`;
-}
-
-function toTaSymbol(raw) {
-  const parts = String(raw || '').split(':');
-  if (parts.length === 3 && parts[0] === 'CN') {
-    const mic = parts[1] === 'SH' ? 'XSHG' : (parts[1] === 'SZ' ? 'XSHE' : 'BJSE');
-    return `${mic}:${parts[2]}`;
-  }
-  return String(raw || '000001.SZ').replace(/:/g, '.');
-}
-
-function offlineMultiTransport() {
-  const calls = { count: 0 };
-  const textBytes = new TextEncoder();
-  const sym = toTaSymbol(evidence.instrument || 'CN:SZ:000001');
-  const lastDate = evidence.bars?.at(-1)?.date || evidence.as_of || '2025-01-15';
-  const lastClose = evidence.bars?.at(-1)?.close ?? 10.0;
-
-  return {
-    calls,
-    async fetch(input, init) {
-      assert.equal(String(input), `${endpoint}/chat/completions`);
-      const body = JSON.parse(init.body);
-      const toolNames = (body.tools || []).map(t => t.function?.name).filter(Boolean);
-      calls.count++;
-      const step = calls.count;
-
-      let delta;
-      let finish = 'stop';
-
-      if (step === 1 && toolNames.includes('quote')) {
-        // Step 1: Main agent calls local PIT quote tool
-        delta = {
-          role: 'assistant',
-          tool_calls: [{
-            index: 0,
-            id: 'call-quote-1',
-            type: 'function',
-            function: { name: 'quote', arguments: JSON.stringify({ symbols: [sym] }) },
-          }],
-        };
-        finish = 'tool_calls';
-      } else if (step === 2 && toolNames.includes('run_agent')) {
-        // Step 2: Main agent delegates to specialist quant agent via run_agent
-        delta = {
-          role: 'assistant',
-          tool_calls: [{
-            index: 0,
-            id: 'call-run-agent-quant',
-            type: 'function',
-            function: {
-              name: 'run_agent',
-              arguments: JSON.stringify({
-                agent: 'quant',
-                title: `Quant PIT review for ${sym}`,
-                brief: `Review PIT quantitative metrics and daily price history for ${sym} through ${lastDate} using local tools.`,
-              }),
-            },
-          }],
-        };
-        finish = 'tool_calls';
-      } else if (step === 3 && !toolNames.includes('run_agent') && toolNames.includes('price_history')) {
-        // Step 3: Inside delegated quant specialist — calls local price_history tool
-        delta = {
-          role: 'assistant',
-          tool_calls: [{
-            index: 0,
-            id: 'call-hist-1',
-            type: 'function',
-            function: { name: 'price_history', arguments: JSON.stringify({ symbol: sym, interval: 'daily', period: '3mo' }) },
-          }],
-        };
-        finish = 'tool_calls';
-      } else if (step === 4 && !toolNames.includes('run_agent')) {
-        // Step 4: Quant specialist returns structured assessment to main agent
-        delta = {
-          role: 'assistant',
-          content: `[Quant Specialist] Verified local PIT history for ${sym} through ${lastDate}; latest close ${lastClose}. Risk: historical pattern is non-predictive.`,
-        };
-      } else {
-        // Final synthesis by main agent combining verified tool outputs + specialist brief
-        delta = {
-          role: 'assistant',
-          content:
-            `Multi-Agent Research Report (${sym}, as of ${lastDate}):\n` +
-            `- Observations: Verified local PIT close ${lastClose} on ${lastDate} via quantai-local-pit tools.\n` +
-            `- Specialist Review (quant): Confirmed historical price series and quantitative risk metrics.\n` +
-            `- Risks & Uncertainties: Historical observations do not guarantee future returns; not investment advice.`,
-        };
-      }
-
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(textBytes.encode(makeChunk([{ index: 0, delta, finish_reason: null }])));
-          controller.enqueue(textBytes.encode(makeChunk([{ index: 0, delta: {}, finish_reason: finish }])));
-          controller.enqueue(textBytes.encode(makeChunk([], { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 })));
-          controller.enqueue(textBytes.encode('data: [DONE]\n\n'));
-          controller.close();
-        },
-      });
-      return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
-    },
-  };
-}
-
 function flattenToolHistory(messages) {
   return messages.map(m => {
     if (m.role === 'tool') {
@@ -429,7 +313,7 @@ function deepseekMultiTransport() {
 
 const catalog = builtinCatalog();
 const localProvider = buildLocalPitProvider(evidence);
-const transport = live ? deepseekMultiTransport() : offlineMultiTransport();
+const transport = deepseekMultiTransport();
 
 const limits = {
   ...DEFAULT_LIMITS,
@@ -440,7 +324,7 @@ const engine = createEngine({
   model: {
     provider: 'openai-compatible',
     baseURL: endpoint,
-    model: live ? 'deepseek-chat' : 'offline-multi-fixture',
+    model: 'deepseek-chat',
     thinking: 'none',
     sampling: { thinking: {}, plain: {} },
   },
@@ -461,7 +345,7 @@ const question =
   `and delegate to specialist agents (quant, equity, risk) where helpful. Cite exact YYYY-MM-DD dates from tool outputs. ` +
   `Distinguish observations, interpretations, risks, and uncertainties. Do not invent numbers or recommend trades.`;
 
-const watchdog = setTimeout(() => process.exit(2), live ? 55000 : 20000);
+const watchdog = setTimeout(() => process.exit(2), 55000);
 try {
   const turn = engine.ask(question);
   const events = [];
@@ -490,7 +374,7 @@ try {
     answer: outcome.answer,
     usage: outcome.usage,
     transport_calls: transport.calls.count,
-    external_calls: live ? transport.calls.count : 0,
+    external_calls: transport.calls.count,
     events: events.map(e => ({ seq: e.seq, type: e.event.type })),
   }) + '\n');
 } catch (err) {

@@ -131,6 +131,16 @@ export type TaskDetailData = {
   events: TaskEvent[]
 }
 
+export function reportBanner(
+  t: (key: string, options?: Record<string, unknown>) => string,
+  result: Record<string, unknown>,
+): { type: 'info' | 'warning'; message: string } {
+  if (result.kind !== 'live_research_report') return { type: 'warning', message: t('offlineReport') }
+  const replay = result.replay as { recorded_at?: string } | undefined
+  if (replay) return { type: 'info', message: t('replayReport', { at: fmtTimeText(replay.recorded_at) }) }
+  return { type: 'info', message: t('liveReport') }
+}
+
 /* ------------------------------------------------------------------ */
 /* 策略详情                                                            */
 /* ------------------------------------------------------------------ */

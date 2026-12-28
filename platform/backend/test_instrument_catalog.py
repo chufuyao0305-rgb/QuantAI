@@ -99,7 +99,7 @@ def test_ai_precheck_direct_pit_lake_adjusted_cache_and_bj_news_filter(client, m
     model_res = client.post("/api/v1/model-configs", json={"name": "lake-test-model"})
     assert model_res.status_code in (200, 201)
     model_id = model_res.json()["data"]["id"]
-    assert client.put("/api/v1/budgets", json=dict(monthly_limit="0", concurrency=1, expected_version=0)).status_code == 200
+    assert client.put("/api/v1/budgets", json=dict(monthly_limit="10", concurrency=1, expected_version=0)).status_code == 200
     pre = client.post(
         "/api/v1/analyses/precheck",
         json={
@@ -107,12 +107,12 @@ def test_ai_precheck_direct_pit_lake_adjusted_cache_and_bj_news_filter(client, m
             "model_config_version_id": model_id,
             "as_of": "2026-12-17",
             "language": "zh",
-            "mode": "offline_contract",
+            "mode": "deepseek_live",
             "workflow_version_id": "offline-evidence-v2",
         },
     )
-    assert pre.status_code == 200
-    assert pre.json()["data"]["precheck_token"]
+    assert pre.status_code == 200, pre.text
+    assert pre.json()["data"]["precheck_token"] and pre.json()["data"]["inputs"]["synthetic"] is False
 
     # Adjusted on-demand bars hit in-memory TTL cache on repeated calls
     bars._ADJUSTED_BARS_CACHE.clear()

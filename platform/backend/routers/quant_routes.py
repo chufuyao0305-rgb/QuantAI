@@ -97,7 +97,7 @@ def ai_draft_strategy(req: Request, body: dict):
         return reply(req, status=422, code='INVALID_DRAFT_REQUEST')
     def draft(db, space, user):
         try:
-            result = strategy_ai_draft.generate_draft(parsed, db=db)
+            result = strategy_ai_draft.generate_draft(parsed, db=db, space=space, user=user)
         except ValueError as error:
             code = str(error)
             status = 409 if code in ('DEEPSEEK_DISABLED', 'LIVE_MODEL_BUDGET_EXCEEDED') else 422
@@ -701,6 +701,8 @@ def compare_fundamentals(req: Request, body: dict | None = None):
                 as_of=as_of,
                 include_ai_summary=include_ai,
                 db=db,
+                space=space,
+                user=user,
             )
         except ValueError as err:
             return reply(req, status=400, code=str(err))

@@ -10,6 +10,14 @@ $env:QUANTAI_ARTIFACT_ROOT = Join-Path (Resolve-Path ../.tmp) ("m1-check-" + [gu
 New-Item -ItemType Directory -Force -Path $env:QUANTAI_ARTIFACT_ROOT | Out-Null
 $python = (Resolve-Path ../.tmp/m1/Scripts/python.exe).Path
 try {
+    # Every model call in the suites goes to the loopback DeepSeek test double, never the provider.
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+    $listener.Start(); $doublePort = $listener.LocalEndpoint.Port; $listener.Stop()
+    $modelDouble = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList "deepseek_test_double.py $doublePort" -PassThru
+    $env:QUANTAI_DEEPSEEK_BASE_URL = "http://127.0.0.1:$doublePort"
+    $env:DEEPSEEK_API_KEY = "test-double-key"
+    $env:QUANTAI_TRADINGAGENTS_LIVE_ENABLED = "1"
+    $env:QUANTAI_LIVE_MODELS_ENABLED = "1"
     $redis = docker run --rm -d -p 127.0.0.1::6379 redis:7-alpine
     $redisPort = (docker port $redis 6379/tcp).Split(':')[-1]
     $env:QUANTAI_BROKER_URL = "redis://127.0.0.1:$redisPort/0"
@@ -77,6 +85,7 @@ try {
     & $python check_broker.py online $probe
     }
     if (!$ApiOnly) {
+        $env:QUANTAI_PIT_LAKE_ROOT = $env:QUANTAI_ARTIFACT_ROOT + "-lake"
         & $python test_identity.py
         & $python check_process_health.py reset
         $worker = Start-Process -WindowStyle Hidden -FilePath $python -ArgumentList '-m celery -A worker:queue worker -Q quantai,quantai-io,quantai-ai,quantai-compute --pool=solo --concurrency=1 --without-gossip --without-mingle' -PassThru
@@ -99,7 +108,7 @@ try {
         if ($playwrightExit -ne 0) { throw "playwright browser suite failed with exit code $playwrightExit" }
     }
 } finally {
-    foreach ($child in @($worker,$coordinator)) {
+    foreach ($child in @($worker,$coordinator,$modelDouble)) {
         if ($child -and !$child.HasExited) { $child.Kill(); $child.WaitForExit() }
     }
     if ($redis) { docker stop -t 2 $redis }

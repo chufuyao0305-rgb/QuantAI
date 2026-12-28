@@ -117,7 +117,7 @@ type LakeDiagnosisItem = {
 }
 
 type LakeDiagnosisResponse = {
-  mode: 'offline' | 'live'
+  mode: 'rules' | 'live'
   task_id: string
   diagnosis: LakeDiagnosisItem[]
   suggested_config: {
@@ -300,7 +300,7 @@ export function LakeResearchPanel() {
     }
   }
 
-  async function runDiagnose(mode: 'offline' | 'live') {
+  async function runDiagnose(mode: 'rules' | 'live') {
     if (!view) return
     setDiagnosing(true)
     setActionError('')
@@ -529,8 +529,8 @@ export function LakeResearchPanel() {
                   ? isZh ? '账本独立对账 PASS' : 'Ledger Reconciled PASS'
                   : isZh ? '账本对账 FAIL' : 'Reconciliation FAIL'}
               </Tag>
-              <Button size="small" loading={diagnosing} onClick={() => void runDiagnose('offline')}>
-                {isZh ? 'AI 诊断（规则）' : 'AI Diagnose (Rules)'}
+              <Button size="small" loading={diagnosing} onClick={() => void runDiagnose('rules')}>
+                {isZh ? '规则诊断（不调用 AI）' : 'Rule-based (no AI call)'}
               </Button>
               <Button size="small" type="primary" ghost loading={diagnosing} onClick={() => void runDiagnose('live')}>
                 {isZh ? 'AI 诊断（DeepSeek）' : 'AI Diagnose (DeepSeek)'}
@@ -558,7 +558,7 @@ export function LakeResearchPanel() {
               style={{ marginBottom: 12 }}
               message={
                 <Space wrap size={8}>
-                  <span>{isZh ? `AI 归因诊断与参数调优建议（${diag.mode === 'live' ? 'DeepSeek 实网' : '离线确定性规则'}）` : `AI Diagnosis & Tuning (${diag.mode})`}</span>
+                  <span>{isZh ? `AI 归因诊断与参数调优建议（${diag.mode === 'live' ? 'DeepSeek 实网' : '规则诊断（不调用 AI）'}）` : `AI Diagnosis & Tuning (${diag.mode})`}</span>
                   <Button size="small" type="primary" onClick={() => applySuggestedConfig(diag.suggested_config)}>
                     {isZh ? '一键回填建议参数到表单' : 'Apply Suggested Params'}
                   </Button>

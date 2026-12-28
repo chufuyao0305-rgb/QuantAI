@@ -274,6 +274,8 @@ def compare_instruments_fundamentals(
     include_ai_summary: bool = False,
     db=None,
     rows_override: dict[str, list[dict]] | None = None,
+    space=None,
+    user=None,
 ) -> dict:
     """Compare 2..6 instruments side-by-side on PIT fundamentals + anomaly flags + optional DeepSeek synthesis."""
     cleaned = []
@@ -340,7 +342,9 @@ def compare_instruments_fundamentals(
                     for e in entries if e.get("found")
                 ],
             )
-            parsed, usage, cost = strategy_ai_draft._call_deepseek_json(_COMPARE_SYSTEM_PROMPT, compact, db=db)
+            parsed, usage, cost = strategy_ai_draft._call_deepseek_json(
+                _COMPARE_SYSTEM_PROMPT, compact, db=db, space=space, user=user, source="fundamental_compare"
+            )
             verdict = str(parsed.get("verdict") or "").strip()
             if not verdict:
                 raise ValueError("AI_EMPTY_VERDICT")

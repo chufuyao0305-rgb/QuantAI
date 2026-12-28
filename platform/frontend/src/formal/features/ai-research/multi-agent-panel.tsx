@@ -4,7 +4,7 @@ import { RobotOutlined, SafetyCertificateOutlined, ToolOutlined, WarningOutlined
 import { useFormal } from '../../context'
 import { Panel } from '../../kit'
 import i18n from '../../i18n'
-import { errorLabel, Instrument } from '../shared'
+import { errorLabel, fmtTimeText, Instrument } from '../shared'
 import { useTranslation } from 'react-i18next'
 
 type MultiAgentResult = {
@@ -17,6 +17,7 @@ type MultiAgentResult = {
   tool_calls: { capability: string; method: string; instrument?: string; rows?: number }[]
   delegation_trace: { seq: number; type: string; agent?: string; tool?: string }[]
   answer: string
+  replay?: { recorded_at: string; source_task_id: string | null }
   hallucination_guard?: {
     passed: boolean
     evidence_date_range?: string[]
@@ -38,7 +39,7 @@ export function MultiAgentResearchPanel({ defaultInstrument }: { defaultInstrume
   const [loadingOpts, setLoadingOpts] = useState(false)
   const [instrumentId, setInstrumentId] = useState(defaultInstrument ?? '')
   const [asOf, setAsOf] = useState('')
-  const [mode, setMode] = useState<'offline_multi' | 'deepseek_multi'>('deepseek_multi')
+  const [mode, setMode] = useState<'deepseek_multi' | 'replay'>('deepseek_multi')
   const [maxCalls, setMaxCalls] = useState<number>(6)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
@@ -131,8 +132,8 @@ export function MultiAgentResearchPanel({ defaultInstrument }: { defaultInstrume
             onChange={(v) => setMode(v)}
             disabled={busy}
             options={[
-              { value: 'offline_multi', label: zh ? '离线多智能体契约 (0 费用)' : 'Offline Multi-Agent Contract (0 cost)' },
-              { value: 'deepseek_multi', label: zh ? 'DeepSeek 多智能体实战 (月预算护栏)' : 'DeepSeek Live Multi-Agent (Budgeted)' },
+              { value: 'deepseek_multi', label: zh ? 'DeepSeek 多智能体实网 (月预算护栏)' : 'DeepSeek Live Multi-Agent (Budgeted)' },
+              { value: 'replay', label: zh ? '回放实网录制 (0 费用)' : 'Replay live recording (0 cost)' },
             ]}
           />
         </Col>
@@ -157,6 +158,11 @@ export function MultiAgentResearchPanel({ defaultInstrument }: { defaultInstrume
         <div style={{ marginTop: 16 }}>
           <Space wrap style={{ marginBottom: 12 }}>
             <Tag color="blue">{result.engine} · {result.mode}</Tag>
+            {result.replay && (
+              <Tag color="purple">
+                {zh ? '回放录制于 ' : 'Recorded at '}{fmtTimeText(result.replay.recorded_at)}
+              </Tag>
+            )}
             {result.active_agents.map((a) => (
               <Tag key={a} color="geekblue">Agent: {a}</Tag>
             ))}

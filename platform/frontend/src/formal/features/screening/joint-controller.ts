@@ -53,7 +53,7 @@ export function useJointController() {
   const [draftView, setDraftView] = useState<JointDraft>()
   const [selection, setSelection] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
-  const [mode, setMode] = useState('offline_contract')
+  const [mode, setMode] = useState('deepseek_live')
   const [error, setError] = useState('')
   const submitKey = useRef(crypto.randomUUID())
   const draftKeys = useRef(new Map<string, string>())
@@ -115,7 +115,7 @@ export function useJointController() {
           setSourceKind('prediction')
         }
         setMaps(m.items)
-        setModels(c.items)
+        setModels(c.items.filter((model) => model.enabled !== false))
         setItems(r.items)
         setCursor(r.next_cursor)
         setDrafts(d.items)

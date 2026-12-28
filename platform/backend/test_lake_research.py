@@ -141,7 +141,7 @@ def test_diagnose_lake_research_identifies_cost_drag_and_suggests_tuning():
 
     diag = strategy_ai_draft.diagnose_lake_research(
         _FakeDB(), "ws-1", "u-1", "a496da27-491e-4760-8cd1-5d087c73ebf1",
-        strategy_ai_draft.DiagnoseRequest(mode="offline"),
+        strategy_ai_draft.DiagnoseRequest(mode="rules"),
     )
     codes = {d["code"] for d in diag["diagnosis"]}
     assert "COST_DRAG_ALPHA" in codes and "HIGH_DRAWDOWN" in codes

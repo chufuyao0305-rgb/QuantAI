@@ -5,7 +5,7 @@ import { useState, useEffect } from 'react'
 import { FormalPage, Guard } from '../../components'
 import { Button, Alert, Input, Descriptions } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import { ModelUsage } from '../../modelManagement'
+import { AiUsageSummary, ModelUsage } from '../../modelManagement'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -95,6 +95,7 @@ export function AiAdminUsagePage() {
       }
     >
       <Guard perm="budgets.read">
+        <AiUsageSummary />
         <ModelUsage />
         <Loadable loading={loading} error={error} reload={reload}>
           {data && (

@@ -1,33 +1,35 @@
 import {test,expect} from '@playwright/test'
 import {login,open,panel,rows,main,pick,pickText,locale,downloadJson} from './helpers'
 
-test('M3-C real offline joint screening, frozen evidence, export, draft and bilingual read',async({page,context})=>{
+test('M3-C live joint screening on real PIT bars, frozen evidence, export, draft and bilingual read',async({page,context})=>{
  test.setTimeout(300000)
  await login(page,'browser-m3c')
  await open(page,'/screening/joint')
  const runsPanel=panel(page,'joint-runs-panel')
  const draftsPanel=panel(page,'joint-drafts-panel')
  await expect(runsPanel).toContainText('暂无联合选股运行')
- // Create a dataset and train a prediction via the formal pages.
+ // Create a dataset from the seeded real PIT bars and train a prediction via the formal pages.
  await open(page,'/quant/datasets')
  const datasets=panel(page,'datasets-panel')
  const createDataset=panel(page,'dataset-create-panel')
  await createDataset.getByLabel('数据集名称',{exact:true}).fill('M3-C browser source')
  await createDataset.getByRole('button',{name:'创建数据集',exact:true}).click()
  await expect(rows(datasets)).toHaveCount(1)
+ await expect(rows(datasets).first()).toContainText('真实 PIT')
  await open(page,'/quant/experiments')
  const trainings=panel(page,'trainings-panel')
  await pick(page,'选择数据集','M3-C browser source')
  const [trained]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/trainings')&&r.request().method()==='POST'),panel(page,'training-form').getByRole('button',{name:'发起训练',exact:true}).click()])
  expect(trained.status(),await trained.text()).toBe(202)
  await expect(trainings.getByText('查看结果',{exact:true}).first()).toBeVisible({timeout:120000})
- // Offline model configuration and research budget.
+ // DeepSeek model configuration and research budget.
  await open(page,'/ai-admin/models')
  const modelCreate=panel(page,'model-config-create-panel')
- await modelCreate.getByLabel('配置名称',{exact:true}).fill('M3-C offline model')
+ await modelCreate.getByLabel('配置名称',{exact:true}).fill('M3-C model')
  await modelCreate.getByRole('button',{name:'保存配置版本',exact:true}).click()
  await expect(main(page).getByRole('alert').filter({hasText:'配置版本已保存'})).toBeVisible()
  await open(page,'/ai-admin/usage')
+ await main(page).getByLabel('每月额度（CNY）',{exact:true}).fill('10')
  await main(page).getByRole('button',{name:'保存预算',exact:true}).click()
  await expect(main(page).getByRole('alert').filter({hasText:'预算已保存'})).toBeVisible()
  // Joint screening page: save mapping version, select sources, precheck, limit guard.
@@ -38,13 +40,13 @@ test('M3-C real offline joint screening, frozen evidence, export, draft and bili
  await panel(page,'joint-mapping-panel').getByRole('button',{name:'保存新映射版本',exact:true}).click()
  await expect.poll(()=>pickText(page,'标签映射版本')).toContain('M3-C mapping v1')
  await pick(page,'量化预测来源',/·/)
- await pick(page,'离线模型配置',/^M3-C offline model/)
+ await pick(page,'模型配置',/^M3-C model/)
  await submitPanel.getByLabel('评估候选上限（1—5）',{exact:true}).fill('6')
  await expect(submitPanel.getByRole('button',{name:'预检联合选股',exact:true})).toBeDisabled()
  await submitPanel.getByLabel('评估候选上限（1—5）',{exact:true}).fill('2')
  await submitPanel.getByRole('button',{name:'预检联合选股',exact:true}).click()
  await expect(main(page).getByText(/输出Token上限:\s*1024/)).toBeVisible()
- await expect(main(page).getByText(/预计费用:\s*0(\.0+)?\s*CNY/)).toBeVisible()
+ await expect(main(page).getByText(/预计费用:\s*0\.\d+\s*CNY/)).toBeVisible()
  const [submitted]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/joint-screens')&&r.request().method()==='POST'),submitPanel.getByRole('button',{name:'提交联合选股',exact:true}).click()])
  expect(submitted.status(),await submitted.text()).toBe(202)
  const id=(await submitted.json()).data.task_id
@@ -57,7 +59,8 @@ test('M3-C real offline joint screening, frozen evidence, export, draft and bili
  await expect(rows(candidatesTable)).toHaveCount(5)
  await expect(report).toContainText('2 / 2 / 5')
  const detail=(await (await context.request.get('/api/v1/joint-screens/'+id)).json()).data
- expect(detail.result.external_calls).toBe(0)
+ expect(detail.result.external_calls).toBe(2)
+ expect(detail.result.mode).toBe('deepseek_live')
  expect(detail.result.completion).toBe('complete')
  for(const candidate of detail.result.candidates){
   expect(candidate.evidence.bars.every((b:{date:string})=>b.date<=detail.result.as_of)).toBeTruthy()
@@ -69,7 +72,7 @@ test('M3-C real offline joint screening, frozen evidence, export, draft and bili
  await evidenceRow.locator('.ant-table-row-expand-icon').click()
  const expanded=report.locator('tr.ant-table-expanded-row')
  await expect(expanded).toContainText(selected.evidence_sha256)
- await expect(expanded).toContainText('15:00:00+08:00')
+ await expect(expanded).toContainText('15:00:00 GMT+8')
  await expect(rows(expanded)).toHaveCount(selected.evidence.bars.length)
  // Export equals the persisted detail.
  const [download]=await Promise.all([page.waitForEvent('download'),report.getByRole('button',{name:'导出联合结果',exact:true}).click()])
@@ -101,7 +104,7 @@ test('M3-C real offline joint screening, frozen evidence, export, draft and bili
  await enRun.getByText('View joint results',{exact:true}).click()
  const reportEn=page.getByRole('dialog',{name:'View joint results'})
  await expect(reportEn).toBeVisible()
- await expect(reportEn).toContainText('fixed offline responses')
+ await expect(reportEn).toContainText('Evaluated by DeepSeek')
  await expect(reportEn).toContainText('Original quant score')
  await reportEn.getByRole('button',{name:'Close joint results',exact:true}).click()
  expect((await (await context.request.get('/api/v1/tasks')).json()).data.items.length).toBe(before)
@@ -110,7 +113,7 @@ test('M3-C real offline joint screening, frozen evidence, export, draft and bili
  await expect(submitPanel).toBeVisible()
  await pick(page,'量化预测来源',/·/)
  await pick(page,'标签映射版本','M3-C mapping v1')
- await pick(page,'离线模型配置',/^M3-C offline model/)
+ await pick(page,'模型配置',/^M3-C model/)
  await page.route('**/api/v1/joint-screens/precheck',route=>route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:{code:'unavailable'}})}))
  await submitPanel.getByRole('button',{name:'预检联合选股',exact:true}).click()
  await expect(main(page).getByRole('alert').filter({hasText:'服务暂时不可用，请重试。'})).toBeVisible()

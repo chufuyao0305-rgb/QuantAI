@@ -5,6 +5,7 @@ from sqlalchemy import text
 from test_identity import client,sign_in,engine
 from test_paper import post,advance,order,read as account_read
 import paper,portfolios,worker
+from test_joint_screens import real_training  # noqa: F401  (module-scoped pytest fixture)
 
 
 def setup(c,minimum='1',cash='100000'):
@@ -228,23 +229,24 @@ def test_plan_pagination_and_confirm_key_conflict(client):
     assert post(client,'rebalance-plans/'+runs[0]['id']+'/confirm',dict(plan_sha256='0'*64)).status_code==409
 
 
-def test_actual_research_draft_mapping_cutoff_and_source_integrity(client):
-    from test_trainings import make_dataset
-    from test_joint_screens import submit as joint_submit,complete as joint_complete
-    _,a,p=setup(client)
-    ds=make_dataset(client).json()['data']
-    training=post(client,'trainings',dict(dataset_id=ds['id'],segments=dict(train=[3,15],valid=[16,19],test=[20,25]))).json()['data']['task_id']
-    worker.execute.run(training,1)
-    trained=client.get('/api/v1/tasks/'+training).json()['data']
-    assert trained['status']=='succeeded',trained
-    result=trained['result']
-    mapping=post(client,'joint-mappings',dict(name='Portfolio source mapping')).json()['data']
-    model=post(client,'model-configs',dict(name='Portfolio offline config')).json()['data']
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
-    admission,_=joint_submit(client,dict(prediction_id=result['prediction_id'],mapping_version_id=mapping['id'],model_config_version_id=model['id'],as_of=result['as_of'],candidate_limit=5))
+def test_actual_research_draft_mapping_cutoff_and_source_integrity(client,monkeypatch,real_training):
+    from datetime import date,timedelta
+    import real_bars
+    from test_joint_screens import setup as joint_setup,submit as joint_submit,complete as joint_complete
+    space,_,_,joint_body=joint_setup(client,monkeypatch,real_training)
+    admission,_=joint_submit(client,joint_body)
     report=joint_complete(client,admission['task_id'])['result']
+    assert report['synthetic'] is False
     draft=post(client,'joint-screens/'+admission['task_id']+'/drafts',dict(instruments=report['joint_order'])).json()['data']
-    body=dict(weights={s:'.1' for s in draft['instruments'] if s in portfolios.SYMBOLS},source_draft_id=draft['id'],excluded_instruments=['SYNTH_4'])
+    unsupported=draft['instruments'][-1]
+    # Paper accounts replay at most 47 sessions, so the account window starts a few weeks before the draft cutoff.
+    with engine.begin() as db:
+        pit_id,_=real_bars.pit_dataset(db,space,[s for s in real_bars.load()['instruments'] if s!=unsupported],
+                                       start=date.fromisoformat(draft['as_of'])-timedelta(days=30))
+    rule=post(client,'paper-rules',dict(name='Portfolio rules',minimum_fee='1')).json()['data']
+    a=post(client,'paper-accounts',dict(name='Portfolio PIT account',rule_id=rule['id'],initial_cash='2000000',pit_dataset_id=pit_id)).json()['data']
+    p=post(client,'portfolios',dict(name='Research allocation',account_id=a['id'])).json()['data']
+    body=dict(weights={s:'.1' for s in draft['instruments'] if s!=unsupported},source_draft_id=draft['id'],excluded_instruments=[unsupported])
     path='portfolios/'+p['id']+'/targets'
     assert post(client,path,body).status_code==422
     assert post(client,path,dict(body,acknowledge_cross_dataset=True,excluded_instruments=[])).status_code==422
@@ -253,7 +255,7 @@ def test_actual_research_draft_mapping_cutoff_and_source_integrity(client):
     assert 'PORTFOLIO_SOURCE_IN_FUTURE' in early['report']['violations'] and confirm(client,early).status_code==409
     while account_read(client,a)['as_of']<draft['as_of']: advance(client,a)
     ready=plan(client,p,a,v)
-    assert ready['can_confirm'] and ready['report']['source']['cross_dataset'] is True
+    assert ready['can_confirm'] and ready['report']['source']['cross_dataset'] is True,ready['status']
     assert confirm(client,ready).status_code==201
     assert client.get('/api/v1/joint-drafts/'+draft['id']).json()['data']['executable'] is False
     with engine.begin() as db: db.execute(text("UPDATE joint_drafts SET payload=payload-'mapping' WHERE id=:id"),dict(id=draft['id']))

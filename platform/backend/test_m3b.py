@@ -245,15 +245,15 @@ def test_real_prediction_versions_comparable_reports_and_evidence_failure(client
 
 def test_comparison_rejects_missing_physical_source_and_restores(client,monkeypatch,tmp_path):
     import snapshots
-    from test_snapshots import execute
+    from test_snapshots import online_snapshot
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
     space,_=sign_in(client)
-    synced=execute(client,space)['result']
+    synced=online_snapshot(client,monkeypatch,space)['result']
     snapshot=client.get('/api/v1/snapshots/'+synced['snapshot_id']).json()['data']
     model=post(client,'model-configs',dict(name='Source integrity model')).json()['data']
-    assert client.put('/api/v1/budgets',json=dict(monthly_limit='0',concurrency=1,expected_version=0)).status_code==200
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
     inputs=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=synced['snapshot_id'],
-                model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'],workflow_version_id='offline-evidence-v1')
+                model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
     token=post(client,'analyses/precheck',inputs).json()['data']['precheck_token']
     analysis=post(client,'analyses',dict(inputs,precheck_token=token)).json()['data']['task_id']
     worker.execute.run(analysis,1)

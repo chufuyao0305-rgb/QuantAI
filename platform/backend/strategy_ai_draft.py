@@ -8,6 +8,7 @@ Safety guarantees:
 - Backtest diagnosis always anchors on deterministic, unmodified `observed_metrics` from
   persisted backtest task results.
 """
+from contextlib import contextmanager
 from decimal import Decimal
 import json
 import os
@@ -18,6 +19,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 import live_model_budget
 import strategy_dsl
@@ -42,11 +44,13 @@ def _unwrap_metric(val) -> float | None:
 class DraftRequest(BaseModel, extra='forbid'):
     prompt: str = Field(min_length=2, max_length=1000)
     name: str | None = Field(default=None, max_length=80)
-    mode: Literal['offline', 'live'] = 'offline'
+    # `rules` is a keyword template, not model output; it is labelled as such.
+    mode: Literal['rules', 'live'] = 'live'
 
 
 class DiagnoseRequest(BaseModel, extra='forbid'):
-    mode: Literal['offline', 'live'] = 'offline'
+    # `rules` diagnoses the persisted metrics deterministically; `live` adds DeepSeek commentary on top.
+    mode: Literal['rules', 'live'] = 'rules'
     goal: str | None = Field(default=None, max_length=300)
 
 
@@ -85,7 +89,7 @@ def _extract_int(prompt: str, patterns: tuple[str, ...], low: int, high: int) ->
     return None
 
 
-def _offline_draft(prompt: str, name: str | None) -> dict:
+def _rules_draft(prompt: str, name: str | None) -> dict:
     text_low = prompt.lower()
     entry_rules: list[dict] = []
     exit_rules: list[dict] = []
@@ -190,22 +194,56 @@ def _offline_draft(prompt: str, name: str | None) -> dict:
         rationale=rationale or ['采用默认安全动量与 RSI 过滤规则。'],
         warnings=warnings,
         requires_confirmation=True,
-        engine_mode='offline',
+        engine_mode='rules',
         prompt=prompt,
     )
 
 
-def _call_deepseek_json(system_prompt: str, user_payload: dict, db=None) -> tuple[dict, dict | None, str | None]:
+@contextmanager
+def _ledger(db):
+    """Short independent transaction so ledger rows survive the caller's rollback and no lock spans the HTTP call."""
+    try:
+        with db.engine.begin() as tx:
+            tx.execute(text("SET LOCAL lock_timeout = '5s'"))
+            yield tx
+    except OperationalError:
+        raise ValueError('LIVE_MODEL_LEDGER_BUSY') from None
+
+
+def _call_deepseek_json(system_prompt: str, user_payload: dict, db=None, *, space=None, user=None,
+                        source: str = 'strategy_ai') -> tuple[dict, dict | None, str | None]:
+    """Call DeepSeek in JSON mode under the shared ledger.
+
+    With `space` and `user` the call is also bounded by the workspace research budget;
+    with `space` only it is attributed to the workspace and bounded by the global cap.
+    """
     token = os.environ.get('DEEPSEEK_API_KEY')
     if os.environ.get('QUANTAI_LIVE_MODELS_ENABLED') != '1' or not token:
         raise ValueError('DEEPSEEK_DISABLED')
-    call_id = uuid4() if db is not None else None
-    if db is not None and call_id is not None:
-        live_model_budget.reserve(db, call_id, DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT)
+    import model_catalog
+    import research_budgets
+    url = model_catalog.base_url() + '/chat/completions'
+    call_id = uuid4()
+    reservation_id = None
+    if db is not None:
+        with _ledger(db) as tx:
+            if space is not None and user is not None:
+                reservation_id = research_budgets.reserve_live_call(
+                    tx, space, user, call_id, DIAGNOSE_OUTPUT_LIMIT, f'{source}:{call_id}',
+                    input_limit=DIAGNOSE_INPUT_LIMIT, source=source)
+            else:
+                live_model_budget.reserve(tx, call_id, DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT,
+                                          space=space, source=source)
+
+    def release():
+        if db is not None:
+            with _ledger(db) as tx:
+                research_budgets.release_live_call(tx, space, reservation_id, call_id)
+
     try:
         with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as client:
             response = client.post(
-                'https://api.deepseek.com/chat/completions',
+                url,
                 headers={'Authorization': f'Bearer {token}'},
                 json=dict(
                     model=MODEL,
@@ -219,44 +257,43 @@ def _call_deepseek_json(system_prompt: str, user_payload: dict, db=None) -> tupl
                 ),
             )
             response.raise_for_status()
-            payload = response.json()
-            content = payload['choices'][0]['message']['content']
-            parsed = json.loads(content)
-            raw_usage = payload.get('usage') if isinstance(payload, dict) else None
-            usage = None
-            actual_cost = None
-            if isinstance(raw_usage, dict):
-                in_tok = raw_usage.get('prompt_tokens')
-                out_tok = raw_usage.get('completion_tokens')
-                if isinstance(in_tok, int) and isinstance(out_tok, int) and in_tok > 0 and out_tok > 0:
-                    usage = dict(inputTokens=in_tok, outputTokens=out_tok)
-            if db is not None and call_id is not None:
-                if usage is not None:
-                    actual_cost = live_model_budget.settle(db, call_id, usage, DIAGNOSE_OUTPUT_LIMIT)
-                else:
-                    actual_cost = str(live_model_budget.maximum_cost(DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT))
-            elif usage is not None:
-                actual_cost = str(live_model_budget.peak_cost(usage['inputTokens'], usage['outputTokens']))
-            return parsed, usage, actual_cost
     except httpx.HTTPStatusError as exc:
-        if db is not None and call_id is not None:
-            live_model_budget.release(db, call_id)
+        release()
         code = {
             401: 'DEEPSEEK_KEY_REJECTED',
             402: 'DEEPSEEK_BALANCE_REQUIRED',
             429: 'DEEPSEEK_RATE_LIMITED',
         }.get(exc.response.status_code, 'DEEPSEEK_FAILED')
         raise ValueError(code) from None
-    except ValueError as exc:
-        if db is not None and call_id is not None:
-            live_model_budget.release(db, call_id)
-        if str(exc) in ('LIVE_MODEL_BUDGET_EXCEEDED', 'LIVE_MODEL_INVALID_USAGE'):
-            raise
+    except httpx.HTTPError:
+        release()
         raise ValueError('AI_DRAFT_INVALID') from None
-    except (httpx.HTTPError, KeyError, IndexError, TypeError):
-        if db is not None and call_id is not None:
-            live_model_budget.release(db, call_id)
+
+    # The provider accepted the request: from here on the call is charged, never released.
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    raw_usage = payload.get('usage') if isinstance(payload, dict) else None
+    usage = None
+    if isinstance(raw_usage, dict):
+        in_tok = raw_usage.get('prompt_tokens')
+        out_tok = raw_usage.get('completion_tokens')
+        if isinstance(in_tok, int) and isinstance(out_tok, int) and in_tok > 0 and out_tok > 0:
+            usage = dict(inputTokens=in_tok, outputTokens=out_tok)
+    if db is not None:
+        with _ledger(db) as tx:
+            actual_cost = research_budgets.settle_live_call(
+                tx, space, reservation_id, call_id, usage or {}, DIAGNOSE_OUTPUT_LIMIT)
+    elif usage is not None:
+        actual_cost = str(live_model_budget.peak_cost(usage['inputTokens'], usage['outputTokens']))
+    else:
+        actual_cost = str(live_model_budget.maximum_cost(DIAGNOSE_OUTPUT_LIMIT, input_limit=DIAGNOSE_INPUT_LIMIT))
+    try:
+        parsed = json.loads(payload['choices'][0]['message']['content'])
+    except (ValueError, KeyError, IndexError, TypeError):
         raise ValueError('AI_DRAFT_INVALID') from None
+    return parsed, usage, actual_cost
 
 
 def _sanitize_dsl_params(raw: dict) -> dict:
@@ -278,9 +315,9 @@ def _sanitize_dsl_params(raw: dict) -> dict:
     return cleaned
 
 
-def generate_draft(body: DraftRequest, db=None) -> dict:
-    if body.mode == 'offline':
-        return _offline_draft(body.prompt, body.name)
+def generate_draft(body: DraftRequest, db=None, *, space=None, user=None) -> dict:
+    if body.mode == 'rules':
+        return _rules_draft(body.prompt, body.name)
     sys_msg = (
         '你是量化策略 DSL 生成器。严格输出 JSON 对象，顶层仅包含 name(字符串), params(对象), rationale(字符串数组), warnings(字符串数组)。'
         'params 必须严格符合以下结构：'
@@ -291,7 +328,8 @@ def generate_draft(body: DraftRequest, db=None) -> dict:
         f'仅允许指标 {list(strategy_dsl.INDICATORS)}，排序指标 {list(strategy_dsl.RANK_INDICATORS)}，'
         f'操作符 {list(strategy_dsl.OPS)}。禁止输出任何代码或额外字段。'
     )
-    raw, usage, actual_amount = _call_deepseek_json(sys_msg, dict(prompt=body.prompt, preferred_name=body.name), db=db)
+    raw, usage, actual_amount = _call_deepseek_json(sys_msg, dict(prompt=body.prompt, preferred_name=body.name), db=db,
+                                                    space=space, user=user, source='strategy_draft')
     if not isinstance(raw, dict) or not isinstance(raw.get('params'), dict):
         raise ValueError('AI_DRAFT_INVALID')
     try:
@@ -522,7 +560,7 @@ def diagnose_backtest(db, space, user, task_id, body: DiagnoseRequest) -> dict:
         raw, usage, actual_amount = _call_deepseek_json(
             sys_msg,
             dict(observed_metrics=observed, current_dsl=base, rule_tuned_dsl=tuned, goal=body.goal),
-            db=db,
+            db=db, space=space, user=user, source='backtest_diagnosis',
         )
         if isinstance(raw, dict) and isinstance(raw.get('params'), dict):
             try:
@@ -732,7 +770,7 @@ def diagnose_lake_research(db, space, user, task_id, body: DiagnoseRequest) -> d
         raw, usage, actual_amount = _call_deepseek_json(
             sys_msg,
             dict(observed_metrics=observed, current_config=current_config, goal=body.goal),
-            db=db,
+            db=db, space=space, user=user, source='lake_research_diagnosis',
         )
         if isinstance(raw, dict):
             sc = raw.get('suggested_config')
