@@ -118,6 +118,7 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
         facts.extend(extra_facts)
         valid_dates=[str(b.get('date') or b.get('trade_date'))[:10] for b in evidence['bars']]
         valid_dates+=[str(d.get(k))[:10] for d in evidence['fundamental_disclosures'] for k in ('disclosed_at','report_period') if d.get(k)]
+        valid_dates.append(str(evidence['as_of'])[:10])
         out['citation_audit']=research_evidence.audit_citations(
             engine_result.get('answer',''),valid_dates,row.inputs['as_of'])
     return out
