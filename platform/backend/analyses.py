@@ -69,8 +69,13 @@ def replayed(db,task):
 
 def report(db,task,engine_result=None,workflow_execution=None,recording=None):
     row=db.execute(text('SELECT t.workspace_id,t.owner_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).one()
-    body=checks.Input(**{k:row.inputs[k] for k in checks.Input.model_fields})
+    body=checks.Input(**{k:row.inputs[k] for k in checks.Input.model_fields if k in row.inputs})
     values,fingerprint=checks.frozen(db,row.workspace_id,body)
+    if 'execution_mode' not in row.inputs:
+        values.pop('execution_mode', None)
+    if 'max_calls' not in row.inputs:
+        values.pop('max_calls', None)
+    fingerprint=sha256(json.dumps(values,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     expected=sha256(json.dumps(row.inputs,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     if fingerprint!=expected:
         raise checks.AdmissionError('ANALYSIS_PRECHECK_MISMATCH')
@@ -81,9 +86,10 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
         engine_result=recording['result'].get('engine_result')
         workflow_execution=recording['result'].get('workflow_execution')
     workflow=row.inputs.get('workflow')
+    expected_engine_mode = 'deepseek_multi' if body.execution_mode == 'multi_agent' else live_budget.LIVE_MODE
     if body.workflow_version_id=='offline-evidence-v2':
         if (not engine_result or engine_result.get('commit')!=row.inputs['engine_commit']
-                or engine_result.get('mode')!=live_budget.LIVE_MODE):
+                or engine_result.get('mode')!=expected_engine_mode):
             raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
     elif not workflow or workflow_execution is None:
         raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
@@ -93,12 +99,57 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
                             model=row.inputs['provider_model'],source_task=task,user=row.owner_id)
     snap_ref=str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake'
     facts=[dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
+    import bars as bars_mod
+    import research_evidence
+    history=bars_mod.history(db,row.workspace_id,True,str(body.instrument_id),
+                             str(body.dataset_version_id) if body.dataset_version_id else None,
+                             'raw',None,body.as_of)
+    evidence = {'bars': [], 'fundamental_disclosures': []}
+    if history and history.get('items'):
+        evidence, extra_facts = research_evidence.enrich_single_stock_evidence(
+            db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
+        facts.extend(extra_facts)
+    guard = None
+    if engine_result:
+        import ai_hallucination_guard
+        guard = ai_hallucination_guard.verify_market_report(
+            engine_result.get('answer') or '', evidence.get('bars') or [],
+            symbol=evidence.get('instrument'), as_of=row.inputs['as_of'],
+            financial_disclosures=evidence.get('fundamental_disclosures') or [],
+        )
+    uncertainties = [
+        'HISTORICAL_AVAILABILITY_UNVERIFIED',
+        'MODEL_CONCLUSIONS_REMAIN_UNVERIFIED_INFERENCES',
+    ]
+    if guard and guard.get('unverifiable_citations'):
+        uncertainties.append('UNVERIFIED_CITATIONS_REQUIRE_REVIEW')
+    if guard and not guard.get('passed'):
+        uncertainties.append('CITATION_GUARD_REQUIRES_REVIEW')
     out=dict(kind='live_research_report',schema_version=1,synthetic=False,
              engine='TradingAgents' if engine_result else 'model-workflow',
-             engine_result=engine_result,external_calls=0 if replay else len(model_call_ids(task,row.inputs)),currency='CNY',
-             input_hash=expected,inputs=row.inputs,facts=facts,risks=[],
-             uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],recommendation=None,
-             inferences=[engine_result['answer']] if engine_result else [])
+             engine_result=engine_result,
+             external_calls=0 if replay else (engine_result.get('external_calls', 0) if engine_result else 0),
+             currency='CNY', input_hash=expected,inputs=row.inputs,facts=facts,risks=[],
+             uncertainties=uncertainties,recommendation=None,
+             inferences=[engine_result['answer']] if engine_result else [],
+             citations=guard.get('citations', []) if guard else [],
+             citation_audit=guard,
+             as_of=row.inputs['as_of'], data_hash=row.inputs['dataset_sha256'],
+             model_version=dict(provider=row.inputs.get('provider'), model=row.inputs.get('provider_model'),
+                                config_id=row.inputs.get('model_config_version_id')),
+             capabilities=engine_result.get('capabilities') if engine_result else None,
+             engine_version=dict(name='TradingAgents' if engine_result else 'model-workflow',
+                                 commit=row.inputs.get('engine_commit'),
+                                 workflow_id=body.workflow_version_id),
+             report_status='guard_passed' if guard and guard.get('passed') else 'review_required',
+             reproducibility=dict(input_hash=expected, dataset_version_id=row.inputs.get('dataset_version_id'),
+                                  dataset_sha256=row.inputs['dataset_sha256'],
+                                  model_config_version_id=row.inputs.get('model_config_version_id'),
+                                  engine_commit=row.inputs.get('engine_commit'),
+                                  workflow_version_id=body.workflow_version_id,
+                                  execution_mode=body.execution_mode, max_calls=body.max_calls))
+    if guard:
+        out['risks'] = guard['risks']
     if replay:
         out.update(actual_amount='0',estimated_peak_amount='0',replay=model_replay.provenance(recording),
                    original_amount=(engine_result or {}).get('estimated_peak_amount'))
@@ -107,18 +158,4 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
     if workflow:
         out['workflow_execution']=workflow_execution
         return out
-    import bars as bars_mod
-    import research_evidence
-    history=bars_mod.history(db,row.workspace_id,True,str(body.instrument_id),
-                             str(body.dataset_version_id) if body.dataset_version_id else None,
-                             'raw',None,body.as_of)
-    if history and history.get('items'):
-        evidence,extra_facts=research_evidence.enrich_single_stock_evidence(
-            db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
-        facts.extend(extra_facts)
-        valid_dates=[str(b.get('date') or b.get('trade_date'))[:10] for b in evidence['bars']]
-        valid_dates+=[str(d.get(k))[:10] for d in evidence['fundamental_disclosures'] for k in ('disclosed_at','report_period') if d.get(k)]
-        valid_dates.append(str(evidence['as_of'])[:10])
-        out['citation_audit']=research_evidence.audit_citations(
-            engine_result.get('answer',''),valid_dates,row.inputs['as_of'])
     return out

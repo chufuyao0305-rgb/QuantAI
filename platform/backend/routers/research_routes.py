@@ -143,8 +143,11 @@ def run_multi_agent_research(req: Request, body: MultiAgentResearchRequest):
         }.get(code, 502)
         return reply(req, status=status, code=code)
     result["hallucination_guard"] = ai_hallucination_guard.verify_market_report(
-        result.get("answer") or "", evidence.get("bars") or [], symbol=evidence.get("instrument")
+        result.get("answer") or "", evidence.get("bars") or [], symbol=evidence.get("instrument"),
+        as_of=evidence.get("as_of"),
+        financial_disclosures=evidence.get("fundamental_disclosures") or [],
     )
+    result["citations"] = result["hallucination_guard"].get("citations", [])
     with engine.begin() as db:
         model_replay.record(db, space, "multi_agent", replay_key, result, model="deepseek-chat", user=user)
         audit(db, req, "multi_agent_research_completed", user, space)

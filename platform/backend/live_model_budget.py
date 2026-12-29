@@ -75,10 +75,10 @@ def reserve(db, task, output_limit, input_limit=CONTEXT_TOKENS, *, space=None, s
         raise ValueError('LIVE_MODEL_CALL_ALREADY_RESERVED')
 
 
-def settle(db, task, usage, output_limit):
+def settle(db, task, usage, output_limit, input_limit=CONTEXT_TOKENS):
     input_tokens = usage.get('inputTokens')
     output_tokens = usage.get('outputTokens')
-    if (type(input_tokens) is not int or not 0 < input_tokens <= CONTEXT_TOKENS
+    if (type(input_tokens) is not int or not 0 < input_tokens <= input_limit
             or type(output_tokens) is not int or not 0 < output_tokens <= output_limit):
         raise ValueError('LIVE_MODEL_INVALID_USAGE')
     amount = peak_cost(input_tokens, output_tokens)
@@ -93,14 +93,14 @@ def settle(db, task, usage, output_limit):
     return str(amount)
 
 
-def settle_billed(db, task, usage, output_limit):
+def settle_billed(db, task, usage, output_limit, input_limit=CONTEXT_TOKENS):
     """Settle a call the provider already accepted; never release it.
 
     Unusable usage keeps the reserved peak as the charge so a malformed reply cannot
     bypass the monthly hard cap.
     """
     try:
-        return settle(db, task, usage if isinstance(usage, dict) else {}, output_limit)
+        return settle(db, task, usage if isinstance(usage, dict) else {}, output_limit, input_limit)
     except ValueError as error:
         if str(error) != 'LIVE_MODEL_INVALID_USAGE':
             raise

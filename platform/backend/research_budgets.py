@@ -188,10 +188,12 @@ def reserve_live_call(db, space, owner, call_id, output_limit, fingerprint: str,
     return reservation_id
 
 
-def settle_live_call(db, space, reservation_id, call_id, usage_dict, output_limit):
+def settle_live_call(db, space, reservation_id, call_id, usage_dict, output_limit, *, input_limit=None):
     """Settle both ledgers once the provider accepted the call; unusable usage keeps the peak charge."""
     import live_model_budget as live_budget
-    amount = live_budget.settle_billed(db, call_id, usage_dict, output_limit)
+    amount = live_budget.settle_billed(
+        db, call_id, usage_dict, output_limit,
+        input_limit=input_limit if input_limit is not None else live_budget.CONTEXT_TOKENS)
     if reservation_id is not None:
         actual = Decimal(amount).quantize(Decimal('0.000001'), rounding=ROUND_UP)
         finish(db, space, reservation_id, actual=actual)

@@ -34,9 +34,11 @@ def test_tradingagents_multi_agent_tools_and_delegation():
     assert res["engine"] == "TradingAgents"
     assert res["mode"] == "deepseek_multi"
     assert res["external_calls"] == res["transport_calls"]
-    # All 4 built-in specialist agents + 16 skills must be activated
-    assert set(res["active_agents"]) >= {"equity", "macro", "quant", "risk"}
-    assert res["active_skills_count"] >= 16
+    # Report only experts and skills that actually started in this run.
+    started_agents = {item["agent"] for item in res["delegation_trace"]
+                      if item["type"] == "agent.started" and item.get("agent")}
+    assert set(res["active_agents"]) == started_agents
+    assert res["active_skills_count"] == len(res["active_skills"])
     # Multi-turn transport (> 1 call) with real local PIT tool invocations
     assert res["transport_calls"] >= 3
     called_caps = {c["capability"] for c in res["tool_calls"]}

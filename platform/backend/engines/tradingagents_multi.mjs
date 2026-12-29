@@ -361,14 +361,38 @@ try {
   const delegated = events
     .filter(e => e.event.type === 'agent.started' || e.event.type === 'tool.started')
     .map(e => ({ seq: e.seq, type: e.event.type, agent: e.event.agent, tool: e.event.tool || e.event.name }));
+  const activeAgents = [...new Set(events
+    .filter(e => e.event.type === 'agent.started' && e.event.agent)
+    .map(e => String(e.event.agent)))];
+  const activeSkills = [...new Set(events
+    .filter(e => e.event.type === 'skill.started' && e.event.skill)
+    .map(e => String(e.event.skill)))];
+  const availableCapabilities = ['quotes', 'priceHistory', 'technicals'];
+  if (disclosures.length) availableCapabilities.push('statements');
+  if (newsItems.length) availableCapabilities.push('news');
+  const supportedButUnavailable = ['statements', 'news'].filter(name => !availableCapabilities.includes(name));
+  const unsupportedCapabilities = [
+    'profiles', 'filings', 'ownership', 'corporateActions', 'syntheses',
+    'crossSections', 'macroSeries', 'markets',
+  ];
 
   process.stdout.write(JSON.stringify({
     engine: 'TradingAgents',
     commit: COMMIT,
     mode,
     node_version: process.versions.node,
-    active_agents: catalog.agents.map(a => a.name),
-    active_skills_count: catalog.skills.length,
+    active_agents: activeAgents,
+    active_skills: activeSkills,
+    active_skills_count: activeSkills.length,
+    capabilities: {
+      available: availableCapabilities,
+      unsupported: [...unsupportedCapabilities, ...supportedButUnavailable],
+      data_domains: [
+        'point_in_time_price_history',
+        ...(disclosures.length ? ['point_in_time_financials'] : []),
+        ...(newsItems.length ? ['news'] : []),
+      ],
+    },
     tool_calls: toolAudit,
     delegation_trace: delegated,
     answer: outcome.answer,

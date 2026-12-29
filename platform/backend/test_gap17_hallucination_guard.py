@@ -100,3 +100,36 @@ def test_hallucination_guard_extracts_english_ohlc_prose():
     assert v['passed'] is True
     assert set(v['checked_prices']) >= {10.5, 10.65, 10.95, 11.1}
     assert v['out_of_range_prices'] == []
+
+
+def test_hallucination_guard_structures_citations_and_rejects_unverifiable_claims():
+    disclosures = [{
+        'report_period': '2024-03-31',
+        'disclosed_at': '2024-04-25',
+        'source_dataset_id': 'pit-fundamentals',
+        'summary': {'net_profit': 123.0},
+    }]
+    valid = ai_hallucination_guard.verify_market_report(
+        'On 2024-06-04 the close was 10.95; the 2024-03-31 report net profit was 123.',
+        SAMPLE_ROWS,
+        '000001.SZ',
+        as_of='2024-06-04',
+        financial_disclosures=disclosures,
+    )
+    assert valid['passed'] is True
+    financial = next(item for item in valid['citations'] if item['type'] == 'financial')
+    assert financial['verified'] is True
+    assert financial['field'] == 'net_profit'
+    assert financial['report_period'] == '2024-03-31'
+
+    invalid = ai_hallucination_guard.verify_market_report(
+        'On 2024-06-04 the close was 10.95; observed on 2099-01-01; net profit is 999.',
+        SAMPLE_ROWS,
+        '000001.SZ',
+        as_of='2024-06-04',
+        financial_disclosures=disclosures,
+    )
+    assert invalid['passed'] is False
+    assert 'FUTURE_DATE_IN_AI_REPORT' in invalid['risks']
+    assert 'UNVERIFIED_FINANCIAL_CITATION' in invalid['risks']
+    assert any(item['type'] == 'financial' and not item['verified'] for item in invalid['citations'])

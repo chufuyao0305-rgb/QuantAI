@@ -69,6 +69,8 @@ def verify_market_report(
     evidence_rows: list[dict],
     symbol: str | None = None,
     *,
+    as_of: str | None = None,
+    financial_disclosures: list[dict] | None = None,
     require_citations: bool = True,
 ) -> dict:
     text = analysis_text or ''
@@ -76,11 +78,13 @@ def verify_market_report(
     lows: list[float] = []
     highs: list[float] = []
 
+    ohlc_rows: list[tuple[str, dict[str, float]]] = []
     for row in evidence_rows or []:
         dt = str(row.get('trade_date') or row.get('date') or '')[:10]
         if dt:
             known_dates.add(dt)
-        for key in ('open', 'high', 'low', 'close', 'previous_close'):
+        row_ohlc: dict[str, float] = {}
+        for key in ('open', 'high', 'low', 'close'):
             val = row.get(key)
             if val is not None:
                 try:
@@ -90,6 +94,14 @@ def verify_market_report(
                 if fv > 0:
                     lows.append(fv)
                     highs.append(fv)
+                    row_ohlc[key] = fv
+        if dt and row_ohlc:
+            ohlc_rows.append((dt, row_ohlc))
+    for disclosure in financial_disclosures or []:
+        for field in ('disclosed_at', 'report_period'):
+            value = str(disclosure.get(field) or '')[:10]
+            if DATE_RE.fullmatch(value):
+                known_dates.add(value)
 
     min_p = min(lows) if lows else None
     max_p = max(highs) if highs else None
@@ -109,7 +121,9 @@ def verify_market_report(
         (calendar_refs if CALENDAR_CTX_RE.search(around) else unverified_dates).append(d)
     # Look-ahead is judged on observations only: a calendar note may name any date.
     observed = [d for d in cited_dates if d not in calendar_refs]
-    future_dates = [d for d in observed if max_known_date and d > max_known_date]
+    cutoff = min(value for value in (str(as_of)[:10] if as_of else None, max_known_date) if value) \
+        if as_of or max_known_date else None
+    future_dates = [d for d in observed if cutoff and d > cutoff]
 
     cited_prices: list[float] = []
     cited_prices.extend(_prices_from(text, PRICE_CONTEXT_RE))
@@ -119,11 +133,107 @@ def verify_market_report(
 
     out_of_range_prices: list[float] = []
     if min_p is not None and max_p is not None:
-        lo_bound = min_p * 0.99
-        hi_bound = max_p * 1.01
+        lo_bound = min_p
+        hi_bound = max_p
         for p in cited_prices:
             if p < lo_bound or p > hi_bound:
                 out_of_range_prices.append(p)
+
+    citations: list[dict] = []
+    for cited in cited_dates:
+        date_evidence = [
+            dict(source='price_history', date=dt)
+            for dt, _ in ohlc_rows if cited == dt
+        ]
+        date_evidence.extend(
+            dict(source='financial_disclosure',
+                 field='report_period' if cited == str(d.get('report_period') or '')[:10] else 'disclosed_at',
+                 report_period=str(d.get('report_period') or ''),
+                 date=cited)
+            for d in (financial_disclosures or [])
+            if cited in {str(d.get('disclosed_at') or '')[:10], str(d.get('report_period') or '')[:10]}
+        )
+        citations.append(dict(
+            type='date', value=cited, verified=bool(date_evidence) and cited not in future_dates,
+            evidence=date_evidence,
+        ))
+    for price in cited_prices:
+        matches = [
+            dict(source='price_history', date=dt, fields=[
+                field for field, value in values.items() if value == price
+            ], ohlc_range=[values.get('low'), values.get('high')])
+            for dt, values in ohlc_rows
+            if values.get('low') is not None and values.get('high') is not None
+            and values['low'] <= price <= values['high']
+        ]
+        citations.append(dict(type='price', value=price, verified=bool(matches), evidence=matches))
+
+    financial_aliases = {
+        'net_profit_yoy': ('净利润同比', '净利润增长', 'net profit growth'),
+        'revenue_yoy': ('营收同比', '收入增长', 'revenue growth'),
+        'net_profit': ('净利润', '归母净利润', 'net profit', 'net income'),
+        'revenue': ('营收', '营业收入', 'revenue', 'sales'),
+        'eps_ttm': ('每股收益', 'eps'),
+        'roe': ('净资产收益率', 'roe'),
+        'np_margin': ('净利率', 'net margin'),
+        'gp_margin': ('毛利率', 'gross margin'),
+        'debt_to_assets': ('资产负债率', 'debt to assets'),
+        'current_ratio': ('流动比率', 'current ratio'),
+        'cfo_to_np': ('经营现金流', '经营活动现金流'),
+    }
+    financial_citations: list[dict] = []
+    for field, aliases in financial_aliases.items():
+        for alias in aliases:
+            pattern = re.escape(alias)
+            if alias.isascii() and alias.isalpha():
+                pattern = r'\b' + pattern + r'\b'
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                cited_periods = DATE_RE.findall(text[max(0, match.start() - 48):match.end()])
+                tail = text[match.end():match.end() + 40]
+                numeric = re.match(
+                    r'\s*(?:is|was|at|为|是|达|约|同比增长|增长|同比|下降|提升|:|=)?\s*'
+                    r'([+-]?\d+(?:\.\d+)?)\s*(%)?', tail)
+                cited_value = float(numeric.group(1)) if numeric else None
+                is_percent = bool(numeric and numeric.group(2))
+                matched = None
+                field_value = None
+                for disclosure in financial_disclosures or []:
+                    summary = disclosure.get('summary') or {}
+                    if field not in summary:
+                        continue
+                    try:
+                        expected_value = float(summary[field])
+                    except (TypeError, ValueError):
+                        continue
+                    if cited_value is not None and (
+                        abs(cited_value - expected_value) <= max(0.0001, abs(expected_value) * 0.0001)
+                        or (is_percent and abs(cited_value / 100 - expected_value)
+                            <= max(0.0001, abs(expected_value) * 0.0001))
+                    ):
+                        matched, field_value = disclosure, expected_value
+                        break
+                financial_citations.append(dict(
+                    type='financial', field=field,
+                    report_period=(matched or {}).get('report_period'),
+                    disclosed_at=(matched or {}).get('disclosed_at'),
+                    value=cited_value,
+                    verified=bool(matched and numeric and matched.get('disclosed_at')
+                                  and str(matched['disclosed_at'])[:10] <= (str(as_of)[:10] if as_of else '9999-12-31')
+                                  and (not cited_periods or any(
+                                      cited_date in {
+                                          str(matched.get('report_period') or '')[:10],
+                                          str(matched.get('disclosed_at') or '')[:10],
+                                      } for cited_date in cited_periods))),
+                    cited_periods=cited_periods,
+                    evidence=[dict(source=matched.get('source_dataset_id'), field=field, value=field_value,
+                                   report_period=matched.get('report_period'), disclosed_at=matched.get('disclosed_at'))]
+                             if matched else [],
+                ))
+                break
+            if any(c.get('field') == field for c in financial_citations):
+                break
+    citations.extend(financial_citations)
+    unverifiable_financial = [c for c in financial_citations if not c['verified']]
 
     risks: list[str] = []
     if has_tool_markup:
@@ -134,10 +244,14 @@ def verify_market_report(
         risks.append('UNVERIFIED_DATE_IN_AI_REPORT')
     if out_of_range_prices:
         risks.append('OUT_OF_RANGE_PRICE_IN_AI_REPORT')
+    if unverifiable_financial:
+        risks.append('UNVERIFIED_FINANCIAL_CITATION')
     if require_citations and sorted_dates and not cited_dates:
         risks.append('NO_DATE_CITED_IN_AI_REPORT')
     if require_citations and min_p is not None and not cited_prices:
         risks.append('NO_PRICE_CITED_IN_AI_REPORT')
+    if cited_prices and (min_p is None or max_p is None):
+        risks.append('PRICE_EVIDENCE_MISSING')
 
     return dict(
         passed=(len(risks) == 0),
@@ -151,5 +265,7 @@ def verify_market_report(
         checked_prices=cited_prices,
         out_of_range_prices=out_of_range_prices,
         has_tool_markup=has_tool_markup,
+        citations=citations,
+        unverifiable_citations=[c for c in citations if not c['verified']],
         risks=risks,
     )

@@ -5,10 +5,9 @@ import { useLoad, Panel, Loadable } from '../../kit'
 import { useState, useRef, useEffect } from 'react'
 import i18n from '../../i18n'
 import { FormalPage, Guard } from '../../components'
-import { Button, Select, Alert, Input } from 'antd'
+import { Button, Select, Alert, Input, Space, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { errorLabel, Instrument } from '../shared'
-import { MultiAgentResearchPanel } from './multi-agent-panel'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -28,6 +27,7 @@ type ResearchInput = {
 }
 
 type ModelOption = { id: string; name: string; enabled?: boolean }
+type CapabilityScope = { available: string[]; data_domains: string[]; unsupported: string[] }
 
 export function AiNewPage() {
   const { api, onExpired, can } = useFormal()
@@ -37,7 +37,7 @@ export function AiNewPage() {
   const defaultSnapshot = search.get('snapshot') ?? ''
   const workflows = useLoad<{ active: string; items?: { id: string; modes?: string[] }[] }>('analysis-workflows')
   const requestedWorkflow = search.get('workflow') ?? workflows.data?.active
-  const workflow = requestedWorkflow || 'offline-evidence-v2'
+  const [workflow, setWorkflow] = useState(requestedWorkflow || 'offline-evidence-v2')
   const workflowMeta = (workflows.data?.items ?? []).find((w) => w.id === workflow)
   const runnable = workflow === 'offline-evidence-v2' || Boolean(workflowMeta?.modes?.includes('deepseek_live'))
   const inputs = useLoad<{ items: ResearchInput[] }>('research-inputs')
@@ -57,15 +57,24 @@ export function AiNewPage() {
   const [token, setToken] = useState('')
   const [submitted, setSubmitted] = useState(false)
   const [mode, setMode] = useState('deepseek_live')
+  const [executionMode, setExecutionMode] = useState<'single_agent' | 'multi_agent'>('single_agent')
+  const [capabilities, setCapabilities] = useState<CapabilityScope | null>(null)
+  const [submittedTaskId, setSubmittedTaskId] = useState('')
   const [estimatedAmount, setEstimatedAmount] = useState('')
   const submitKey = useRef(crypto.randomUUID())
+
+  useEffect(() => {
+    if (requestedWorkflow) setWorkflow(requestedWorkflow)
+  }, [requestedWorkflow])
 
   useEffect(() => {
     setHash('')
     setToken('')
     setSubmitted(false)
+    setSubmittedTaskId('')
+    setCapabilities(null)
     setActionError('')
-  }, [sourceKind, instrumentId, asOf, snapshot, model, mode, workflow])
+  }, [sourceKind, instrumentId, asOf, snapshot, model, mode, executionMode, workflow])
 
   const modelItems = (models.data?.items ?? []).filter((m) => m.enabled !== false)
 
@@ -137,13 +146,19 @@ export function AiNewPage() {
         workflow_version_id: workflow,
       }
       if (sourceKind === 'snapshot' && snapshot) payload.dataset_version_id = snapshot
-      const result = await api<{ input_hash: string; precheck_token: string; estimated_amount: string }>(
+      const result = await api<{
+        input_hash: string
+        precheck_token: string
+        estimated_amount: string
+        capabilities: CapabilityScope
+      }>(
         'analyses/precheck',
-        payload,
+        { ...payload, execution_mode: executionMode },
       )
       setHash(result.input_hash)
       setEstimatedAmount(result.estimated_amount)
       setToken(result.precheck_token)
+      setCapabilities(result.capabilities)
       submitKey.current = crypto.randomUUID()
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -168,7 +183,8 @@ export function AiNewPage() {
         precheck_token: token,
       }
       if (sourceKind === 'snapshot' && snapshot) payload.dataset_version_id = snapshot
-      await api('analyses', payload, submitKey.current)
+      const result = await api<{ task_id: string }>('analyses', { ...payload, execution_mode: executionMode }, submitKey.current)
+      setSubmittedTaskId(result.task_id)
       setSubmitted(true)
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -190,7 +206,6 @@ export function AiNewPage() {
       }
     >
       <Guard perm="analyses.submit">
-        <MultiAgentResearchPanel defaultInstrument={defaultInstrument || null} />
         <Panel title={t('admissionTitle')} testId="ai-new-panel">
           <p className="qa-dim formal-note">
             {mode === 'deepseek_live'
@@ -202,6 +217,17 @@ export function AiNewPage() {
           {!workflows.loading && !runnable && <Alert type="warning" showIcon message={t('ANALYSIS_WORKFLOW_RETIRED')} />}
           <div className="formal-toolbar" style={{ marginBottom: 8 }}>
             <Select
+              style={{ width: 220 }}
+              aria-label={language === 'zh' ? '研究工作流' : 'Research workflow'}
+              value={workflow}
+              onChange={setWorkflow}
+              disabled={busy}
+              options={(workflows.data?.items ?? [{ id: 'offline-evidence-v2' }]).map((item) => ({
+                value: item.id,
+                label: item.id,
+              }))}
+            />
+            <Select
               style={{ width: 170 }}
               aria-label="Model transport"
               value={mode}
@@ -210,6 +236,17 @@ export function AiNewPage() {
               options={[
                 { value: 'deepseek_live', label: 'DeepSeek Flash' },
                 { value: 'replay', label: language === 'zh' ? '回放实网录制（0 费用）' : 'Replay recording (0 cost)' },
+              ]}
+            />
+            <Select
+              style={{ width: 210 }}
+              aria-label={language === 'zh' ? '智能体执行模式' : 'Agent execution mode'}
+              value={executionMode}
+              onChange={setExecutionMode}
+              disabled={busy || workflow !== 'offline-evidence-v2'}
+              options={[
+                { value: 'single_agent', label: language === 'zh' ? '单智能体' : 'Single agent' },
+                { value: 'multi_agent', label: language === 'zh' ? '多智能体协作' : 'Multi-agent collaboration' },
               ]}
             />
             <Select
@@ -309,15 +346,27 @@ export function AiNewPage() {
               }
             />
           )}
+          {capabilities && (
+            <div className="formal-row-actions" aria-label={language === 'zh' ? '当前数据能力' : 'Current data capabilities'}>
+              <Space wrap size={[6, 6]}>
+                {capabilities.available.map((capability) => <Tag color="blue" key={capability}>{capability}</Tag>)}
+                {capabilities.data_domains.map((domain) => <Tag color="cyan" key={domain}>{domain}</Tag>)}
+                {capabilities.unsupported.map((item) => <Tag key={item}>{language === 'zh' ? `未支持/无可用数据：${item}` : `Unsupported/unavailable: ${item}`}</Tag>)}
+              </Space>
+            </div>
+          )}
           {submitted && (
             <Alert
               type="success"
               showIcon
               message={t('analysisSubmitted')}
               action={
-                <Link to="/ai-research/runs" className="qa-link">
-                  {tn('nav.aiRuns')}
-                </Link>
+                <Space>
+                  <Link to={'/ai-research/runs/' + submittedTaskId} className="qa-link">
+                    {language === 'zh' ? '查看任务' : 'Open task'}
+                  </Link>
+                  <Link to="/ai-research/runs" className="qa-link">{tn('nav.aiRuns')}</Link>
+                </Space>
               }
             />
           )}

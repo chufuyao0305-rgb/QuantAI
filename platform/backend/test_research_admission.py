@@ -256,3 +256,87 @@ def test_researcher_analysis_permissions(client,monkeypatch,tmp_path):
         db.execute(text("UPDATE memberships SET role='viewer' WHERE workspace_id=:space"),dict(space=space))
     for path in ('research-inputs','analyses','reports'):
         assert client.get('/api/v1/'+path).status_code==403
+
+
+def test_multi_agent_uses_analysis_tasks_and_persists_structured_report(client,monkeypatch,tmp_path):
+    import bars
+    import worker
+    from engines import tradingagents
+
+    monkeypatch.setattr(snapshots,'ROOT',tmp_path)
+    space,_=sign_in(client)
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
+    snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
+    model=client.post('/api/v1/model-configs',json=dict(name='Multi-agent task model')).json()['data']
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=4,expected_version=0)).status_code==200
+    with engine.connect() as db:
+        history=bars.history(db,space,True,snapshot['instrument_id'],sid,'raw',None,
+                             date.fromisoformat(snapshot['manifest']['end_date']))
+    bar=history['items'][-1]
+    answer=f"{str(bar.get('date') or bar.get('trade_date'))[:10]} 收盘价 {bar['close']} 元。"
+    should_fail=False
+
+    def fake_multi(check_live,evidence,*,output_limit,max_calls,timeout_seconds):
+        if should_fail:
+            raise ValueError('ENGINE_CONTRACT_FAILED')
+        return {
+            'engine':'TradingAgents','commit':tradingagents.COMMIT,'mode':'deepseek_multi',
+            'active_agents':['equity','risk'],'active_skills':['price_history'],
+            'active_skills_count':1,'transport_calls':3,'external_calls':3,'tool_calls':[],
+            'delegation_trace':[],'answer':answer,
+            'usage':{'inputTokens':1200,'outputTokens':180},
+            'events':[{'seq':1,'type':'turn.completed'}],
+            'capabilities':{
+                'available':['priceHistory','technicals'],
+                'unsupported':['macroSeries','news'],
+                'data_domains':['point_in_time_price_history'],
+            },
+        }
+
+    monkeypatch.setattr(tradingagents,'run_multi_agent',fake_multi)
+    body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=sid,
+              model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'],
+              execution_mode='multi_agent',max_calls=3)
+
+    def submit():
+        precheck=client.post('/api/v1/analyses/precheck',json=body)
+        assert precheck.status_code==200,precheck.text
+        assert 'point_in_time_price_history' in precheck.json()['data']['capabilities']['data_domains']
+        token=precheck.json()['data']['precheck_token']
+        key=str(uuid4())
+        payload={**body,'precheck_token':token}
+        response=client.post('/api/v1/analyses',
+            json=payload,headers={'Idempotency-Key':key})
+        assert response.status_code==202,response.text
+        return response.json()['data']['task_id'],key,payload
+
+    task,key,payload=submit()
+    duplicate=client.post('/api/v1/analyses',json=payload,headers={'Idempotency-Key':key})
+    assert duplicate.status_code==202
+    assert duplicate.json()['data']=={'task_id':task,'created':False}
+    worker.execute.run(task,1)
+    detail=client.get('/api/v1/tasks/'+task).json()['data']
+    assert detail['status']=='succeeded',detail
+    report=detail['result']
+    assert report['kind']=='live_research_report'
+    assert report['report_status']=='guard_passed'
+    assert report['as_of']==body['as_of']
+    assert report['data_hash']==report['inputs']['dataset_sha256']
+    assert report['engine_version']['commit']==tradingagents.COMMIT
+    assert report['model_version']['model']=='deepseek-flash'
+    assert report['reproducibility']['execution_mode']=='multi_agent'
+    assert report['citations'] and all(citation['verified'] for citation in report['citations'])
+    assert report['capabilities']['available']==['priceHistory','technicals']
+    assert client.get('/api/v1/reports/'+task).json()['data']['report']==report
+
+    cancelled,_,_=submit()
+    assert client.post('/api/v1/analyses/'+cancelled+'/cancel',
+                       json=dict(reason='user_request')).status_code==200
+    assert client.get('/api/v1/tasks/'+cancelled).json()['data']['status']=='cancelled'
+
+    should_fail=True
+    failed,_,_=submit()
+    worker.execute.run(failed,1)
+    failed_detail=client.get('/api/v1/tasks/'+failed).json()['data']
+    assert failed_detail['status']=='failed'
+    assert failed_detail['error_code']

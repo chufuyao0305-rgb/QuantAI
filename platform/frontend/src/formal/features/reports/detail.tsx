@@ -4,7 +4,7 @@ import { useFormal } from '../../context'
 import { useState } from 'react'
 import { useLoad, Loadable, Panel } from '../../kit'
 import { FormalPage, Guard } from '../../components'
-import { Button, Alert, Descriptions, Table } from 'antd'
+import { Button, Alert, Descriptions, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { EvidenceDetails } from '@/identity/DailyHistory'
 import { BackLink, fmtCnTime, fmtTimeText, reportBanner, short, term } from '../shared'
@@ -29,15 +29,24 @@ type ReportDetail = {
     workflow_execution?: { steps: { id?: string; node: string; output: Record<string, unknown> }[] }
     engine_result?: {
       commit: string
+      active_agents?: string[]
       model?: string
       usage: { inputTokens: number; outputTokens: number }
       events: { seq: number; type: string }[]
     } | null
-    inputs: { dataset_version_id: string; model_config_version_id: string; as_of: string }
+    inputs: { dataset_version_id: string | null; model_config_version_id: string; as_of: string }
     facts: { code: string; snapshot_id: string; sha256: string }[]
     inferences: string[]
     risks: string[]
     uncertainties: string[]
+    citations?: { type: string; value?: string | number; verified: boolean; field?: string; report_period?: string; disclosed_at?: string }[]
+    as_of?: string
+    data_hash?: string
+    model_version?: { provider?: string; model?: string; config_id?: string }
+    engine_version?: { name?: string; commit?: string; workflow_id?: string }
+    report_status?: string
+    reproducibility?: Record<string, unknown>
+    capabilities?: { available?: string[]; unsupported?: string[]; data_domains?: string[] }
   }
 }
 
@@ -111,10 +120,26 @@ export function ReportDetailPage() {
               <Alert showIcon {...reportBanner(t, report as unknown as Record<string, unknown>)} />
               <Panel title={tf('ui.reportInputs')} testId="report-inputs">
                 <Descriptions column={2} size="small" bordered>
-                  <Descriptions.Item label={t('reportSnapshot')}>{report.inputs.dataset_version_id}</Descriptions.Item>
+                  <Descriptions.Item label={t('reportSnapshot')}>{report.inputs.dataset_version_id ?? 'PIT lake'}</Descriptions.Item>
                   <Descriptions.Item label={t('reportModel')}>{report.inputs.model_config_version_id}</Descriptions.Item>
-                  <Descriptions.Item label={t('reportAsOf')}>{report.inputs.as_of}</Descriptions.Item>
+                  <Descriptions.Item label={t('reportAsOf')}>{report.as_of ?? report.inputs.as_of}</Descriptions.Item>
                   <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(detail.data.created_at)}</Descriptions.Item>
+                  <Descriptions.Item label={t('ui.reportStatus')}>
+                    <Tag color={report.report_status === 'guard_passed' ? 'success' : 'warning'}>
+                      {report.report_status === 'guard_passed' ? t('ui.guardPassed') : report.report_status ?? 'legacy'}
+                    </Tag>
+                  </Descriptions.Item>
+                  <Descriptions.Item label={t('ui.reportEngineVersion')}>
+                    {report.engine_version?.name ?? report.engine ?? '—'} · {report.engine_version?.workflow_id ?? '—'}
+                  </Descriptions.Item>
+                  <Descriptions.Item label={t('ui.reportModelVersion')}>
+                    {report.model_version?.provider ?? '—'} · {report.model_version?.model ?? '—'}
+                  </Descriptions.Item>
+                  <Descriptions.Item label={t('ui.dataHash')} span={2}>
+                    <span className="qa-mono qa-small" style={{ overflowWrap: 'anywhere' }}>
+                      {report.data_hash ?? '—'}
+                    </span>
+                  </Descriptions.Item>
                   <Descriptions.Item label={t('reportHash')} span={2}>
                     <span className="qa-mono qa-small" style={{ overflowWrap: 'anywhere' }}>
                       {detail.data.sha256}
@@ -123,7 +148,7 @@ export function ReportDetailPage() {
                 </Descriptions>
               </Panel>
               {report.inputs.dataset_version_id && <div className="formal-row-actions">
-                <Button size="small" onClick={() => setEvidence(report.inputs.dataset_version_id)}>
+                <Button size="small" onClick={() => setEvidence(report.inputs.dataset_version_id ?? undefined)}>
                   {t('historyTitle')}
                 </Button>
               </div>}
@@ -155,6 +180,41 @@ export function ReportDetailPage() {
                       </li>
                     ))}
                   </ol>
+                </Panel>
+              )}
+              {report.capabilities && (
+                <Panel title={t('ui.executionCapabilities')} testId="report-capabilities">
+                  <Descriptions column={1} size="small" bordered>
+                    <Descriptions.Item label={t('ui.activeExperts')}>
+                      {report.engine_result?.active_agents?.join(', ') || '—'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t('ui.accessibleDataDomains')}>
+                      {(report.capabilities.data_domains ?? []).join(', ') || '—'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t('ui.availableCapabilities')}>
+                      {(report.capabilities.available ?? []).join(', ') || '—'}
+                    </Descriptions.Item>
+                    <Descriptions.Item label={t('ui.unsupportedCapabilities')}>
+                      {(report.capabilities.unsupported ?? []).join(', ') || '—'}
+                    </Descriptions.Item>
+                  </Descriptions>
+                </Panel>
+              )}
+              {report.citations && report.citations.length > 0 && (
+                <Panel title={t('ui.structuredCitations')} testId="report-citations">
+                  <Table
+                    className="qa-table"
+                    rowKey={(_, index) => String(index)}
+                    size="small"
+                    pagination={false}
+                    dataSource={report.citations}
+                    columns={[
+                      { title: t('ui.citationType'), dataIndex: 'type' },
+                      { title: t('ui.citationValue'), dataIndex: 'value', render: (value: string | number | undefined) => value ?? '—' },
+                      { title: t('ui.citationFieldPeriod'), render: (_value, row) => [row.field, row.report_period, row.disclosed_at].filter(Boolean).join(' · ') || '—' },
+                      { title: t('ui.evidenceCheck'), dataIndex: 'verified', render: (verified: boolean) => <Tag color={verified ? 'success' : 'warning'}>{verified ? t('ui.verified') : t('ui.unverified')}</Tag> },
+                    ]}
+                  />
                 </Panel>
               )}
               <Panel title={t('reportFacts')} flush testId="report-facts">

@@ -24,7 +24,9 @@ WORKFLOWS = (
 RETIRED_WORKFLOWS = ("offline-evidence-v1",)
 ADMISSION_MODES = (live_budget.LIVE_MODE, live_budget.REPLAY_MODE)
 REPLAY_KEY_FIELDS = ('instrument_id', 'dataset_version_id', 'as_of', 'language', 'workflow_version_id',
-                     'dataset_sha256', 'workflow', 'engine_commit', 'output_token_limit', 'provider', 'provider_model')
+                     'dataset_sha256', 'workflow', 'engine_commit', 'output_token_limit', 'provider',
+                     'provider_model', 'execution_mode', 'max_calls')
+LEGACY_REPLAY_KEY_FIELDS = REPLAY_KEY_FIELDS[:-2]
 
 
 class Input(BaseModel, extra='forbid'):
@@ -36,6 +38,8 @@ class Input(BaseModel, extra='forbid'):
     workflow_version_id: str = Field(default='offline-evidence-v2', max_length=36)
     # offline_contract is accepted only so runs queued before its retirement fail with a clear code.
     mode: Literal['offline_contract','deepseek_live','replay'] = 'deepseek_live'
+    execution_mode: Literal['single_agent', 'multi_agent'] = 'single_agent'
+    max_calls: int = Field(default=6, ge=2, le=8)
 
 
 class AdmissionError(ValueError):
@@ -97,12 +101,21 @@ def frozen(db,space,body):
         values.update(workflow=workflow, engine_commit=COMMIT, output_token_limit=model.max_output_tokens)
     if body.workflow_version_id=='offline-evidence-v2':
         values.update(engine_commit='1441337941cfca71085719daa1997cb3a4335694',output_token_limit=model.max_output_tokens)
+    if body.execution_mode == 'multi_agent' and body.workflow_version_id != 'offline-evidence-v2':
+        raise AdmissionError('ANALYSIS_EXECUTION_MODE_UNSUPPORTED')
     if body.mode==live_budget.LIVE_MODE:
         model_nodes = len([n for n in workflow['graph'] if n.get('kind') == 'model']) if workflow else 1
-        values.update(estimated_amount=str(live_budget.maximum_cost(model.max_output_tokens) * model_nodes),
+        call_count = body.max_calls if body.execution_mode == 'multi_agent' else 1
+        values.update(estimated_amount=str(
+            live_budget.maximum_cost(model.max_output_tokens * call_count,
+                                     input_limit=live_budget.CONTEXT_TOKENS * call_count) * model_nodes),
                       price_version=live_budget.PRICE_VERSION)
     else:
         recording = model_replay.find(db, space, 'analysis', replay_key(values))
+        if recording is None and body.execution_mode == 'single_agent':
+            legacy_key = model_replay.request_key(
+                'analysis', {k: values.get(k) for k in LEGACY_REPLAY_KEY_FIELDS})
+            recording = model_replay.find(db, space, 'analysis', legacy_key)
         if recording is None:
             raise AdmissionError('ANALYSIS_REPLAY_MISSING')
         values.update(estimated_amount='0', price_version='replay-zero-v1', replay_recording_id=recording['id'])
@@ -117,7 +130,10 @@ def precheck(db,space,user,body):
     if body.mode==live_budget.LIVE_MODE:
         try:
             live_budget.require_enabled()
-            live_budget.check_available(db,values['output_token_limit'])
+            call_count = body.max_calls if body.execution_mode == 'multi_agent' else 1
+            live_budget.check_available(
+                db, values['output_token_limit'] * call_count,
+                input_limit=live_budget.CONTEXT_TOKENS * call_count)
         except ValueError as error:
             raise AdmissionError(str(error)) from error
     policy=budgets.lock(db,space)
@@ -135,8 +151,27 @@ def precheck(db,space,user,body):
         dict(token=sha256(token.encode()).hexdigest(),space=space,user=user,fingerprint=fingerprint,
              inputs=json.dumps(values),version=policy.version))
     replay = body.mode == live_budget.REPLAY_MODE
+    capabilities = dict(
+        available=['price_history', 'ohlc', 'technical_summary'],
+        data_domains=['point_in_time_price_history'],
+        unsupported=['news', 'macro_series', 'ownership', 'filings'],
+    )
+    import bars as bars_mod
+    if body.dataset_version_id is None:
+        history = bars_mod.history(db, space, True, body.instrument_id, None, 'raw', None, body.as_of)
+    else:
+        history = bars_mod.history(db, space, True, body.instrument_id, body.dataset_version_id, 'raw', None, body.as_of)
+    if history and history.get('items'):
+        import research_evidence
+        evidence, _ = research_evidence.enrich_single_stock_evidence(
+            db, space, body.instrument_id, history, body.as_of.isoformat())
+        if evidence.get('fundamental_disclosures'):
+            capabilities['available'].append('financial_disclosures')
+            capabilities['data_domains'].append('point_in_time_financials')
+            capabilities['unsupported'].remove('filings')
     return dict(precheck_token=token,input_hash=fingerprint,inputs=values,expires_in_seconds=600,
                 estimated_amount=values['estimated_amount'],currency='CNY',external_calls_enabled=not replay,
+                capabilities=capabilities,
                 limitations=['no_historical_availability_proof','no_investment_analysis']+(['replayed_recording'] if replay else []))
 
 

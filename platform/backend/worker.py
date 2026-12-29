@@ -68,6 +68,32 @@ def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budge
         raise
 
 
+def run_multi_agent(task, check_live, output_limit, evidence, *, max_calls, attempt=1):
+    """Run the multi-turn specialist workflow under the same bounded task budget."""
+    from engines import tradingagents
+
+    input_limit = live_budget.CONTEXT_TOKENS * max_calls
+    total_output_limit = output_limit * max_calls
+    call = live_budget.attempt_call(task, attempt)
+    with engine.begin() as db:
+        space = db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'), dict(id=task))
+        live_budget.reserve(db, call, total_output_limit, input_limit=input_limit,
+                            space=space, source='task:analysis')
+    try:
+        result = tradingagents.run_multi_agent(
+            check_live, evidence, output_limit=output_limit, max_calls=max_calls,
+            timeout_seconds=55,
+        )
+        with engine.begin() as db:
+            result['estimated_peak_amount'] = live_budget.settle_billed(
+                db, call, result.get('usage') or {}, total_output_limit, input_limit=input_limit)
+        return result
+    except Exception:
+        with engine.begin() as db:
+            live_budget.release(db, call)
+        raise
+
+
 _watchdog_stop = None
 
 @worker_ready.connect
@@ -279,6 +305,28 @@ def execute(self, task_id, attempt):
                 progress('step.completed', {'node_id': 'replay', 'kind': 'replay'})
             elif inputs.get('mode')!=live_budget.LIVE_MODE:
                 raise ValueError('ANALYSIS_MODE_RETIRED')
+            elif inputs.get('execution_mode') == 'multi_agent':
+                import bars
+                import research_evidence
+                from datetime import date
+                import analysis_prechecks as checks_mod
+                output_limit=inputs.get('output_token_limit',512)
+                max_calls=inputs.get('max_calls',6)
+                with engine.connect() as db:
+                    space=db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'),dict(id=task))
+                    snap_id = inputs.get('dataset_version_id')
+                    history=bars.history(db,space,True,inputs['instrument_id'],snap_id,
+                                         'raw',None,date.fromisoformat(inputs['as_of']))
+                    actual_sha = (history.get('artifact_sha256') or checks_mod.lake_bars_sha256(history['items'])) if history and history.get('items') else None
+                    if not history or not history['items'] or actual_sha != inputs['dataset_sha256']:
+                        raise ValueError('ANALYSIS_SOURCE_CHANGED')
+                    evidence, _ = research_evidence.enrich_single_stock_evidence(
+                        db, space, inputs['instrument_id'], history, inputs['as_of'])
+                evidence['language'] = inputs['language']
+                progress('step.started', {'node_id': 'multi-agent-engine', 'kind': 'model'})
+                engine_result=run_multi_agent(task,check_live,output_limit,evidence,
+                                              max_calls=max_calls,attempt=attempt)
+                progress('step.completed', {'node_id': 'multi-agent-engine', 'kind': 'model'})
             elif inputs.get("workflow", {}).get("graph"):
                 from workflow_versions import execute_graph
                 def run_graph_model(check_fn, limit, *, evidence, node_id):
