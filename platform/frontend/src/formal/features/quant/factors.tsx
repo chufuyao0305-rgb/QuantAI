@@ -3,6 +3,7 @@ import { useLoad, Loadable, Panel } from '../../kit'
 import { FormalPage, Guard } from '../../components'
 import { Button, Table } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
+import { FactorTest } from './factor-test'
 import { FactorDecayPanel } from './factor-decay-panel'
 
 function useLabels() {
@@ -18,6 +19,7 @@ function useLabels() {
 type Dataset = {
   id: string
   name: string
+  kind: string
   factor_version: string
   factor_spec: { expressions: Record<string, string>; window_sessions: number; available_at: string; source: string }
   created_at: string
@@ -40,6 +42,7 @@ export function QuantFactorsPage() {
       }
     >
       <Guard perm="datasets.read">
+        <FactorTest datasets={data?.items ?? []}/>
         <FactorDecayPanel />
         <Loadable loading={loading} error={error} reload={reload}>
           <Panel title={tf('ui.factorList')} flush testId="quant-factors-panel">

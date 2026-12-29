@@ -178,6 +178,13 @@ export function LakeResearchPanel() {
 
   const manifest = refLoad.data?.manifest ?? null
   const items = runsLoad.data?.items ?? []
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const selectedRuns = items.flatMap(r => selectedIds.includes(r.task_id) && r.result
+    ? [{id: r.task_id, ...r.result}] : [])
+  const scopes = new Set(selectedRuns.map(r => JSON.stringify([
+    r.dataset.version, r.dataset.universe.size, r.label.expression,
+    r.backtest.start, r.backtest.end, r.backtest.sessions,
+  ])))
   const active = items.some((r) => ['queued', 'running', 'cancel_requested'].includes(r.status))
   useAutoReload(runsLoad.reload, active, 5000)
 
@@ -684,13 +691,39 @@ export function LakeResearchPanel() {
         </Panel>
       )}
 
-      <Panel title={isZh ? '全市场 PIT 湖滚动研究运行记录' : 'Lake Research Run History'} flush>
+      {selectedRuns.length >= 2 && (
+        <Panel title={isZh ? '全市场实验对比' : 'Market-wide comparison'}
+          extra={<Button onClick={() => setSelectedIds([])}>{isZh ? '清空' : 'Clear'}</Button>}>
+          {scopes.size > 1 && <Alert type="warning" showIcon message={isZh
+            ? '数据版本、股票池规模、标签或回测区间存在差异，请勿直接排名。'
+            : 'Dataset, universe size, label or test dates differ. Avoid ranking.'}/>}
+          <Table rowKey="id" size="small" pagination={false} scroll={{x:1050}} dataSource={selectedRuns}
+            columns={[
+              {title:tf('ui.id'),render:(_,r) => r.id.slice(0,8)},
+              {title:isZh?'测试区间':'Test dates',render:(_,r) => r.backtest.start+' – '+r.backtest.end},
+              {title:'Rank IC',render:(_,r) => fmtNum(r.oos.rank_ic_mean)},
+              {title:'Rank ICIR',render:(_,r) => fmtNum(r.oos.rank_icir)},
+              {title:isZh?'年化超额':'Ann. excess',render:(_,r) => fmtPct(r.backtest.excess.annualized_return)},
+              {title:isZh?'最大回撤':'Drawdown',render:(_,r) => fmtPct(r.backtest.net.max_drawdown)},
+              {title:isZh?'日均换手':'Turnover',render:(_,r) => fmtPct(r.backtest.turnover_mean)},
+              {title:isZh?'累计费率':'Cost',render:(_,r) => fmtPct(r.backtest.cost_total_ratio)},
+              {title:isZh?'对账':'Reconciliation',render:(_,r) => <Tag color={r.reconciliation.passed?'green':'red'}>{r.reconciliation.passed?'PASS':'FAIL'}</Tag>},
+            ]}/>
+        </Panel>
+      )}
+      <Panel extra={isZh?'勾选至少两项已完成研究进行对比':'Select at least two completed runs'}
+        title={isZh ? '全市场 PIT 湖滚动研究运行记录' : 'Lake Research Run History'} flush>
         <Loadable loading={runsLoad.loading} error={runsLoad.error} reload={runsLoad.reload}>
           <Table<LakeResearchTask>
             className="qa-table"
             rowKey="task_id"
             size="small"
             dataSource={items}
+            rowSelection={{
+              selectedRowKeys:selectedIds,
+              onChange:keys => setSelectedIds(keys.map(String)),
+              getCheckboxProps:r => ({disabled:r.status !== 'succeeded' || !r.result}),
+            }}
             pagination={{ pageSize: 10, hideOnSinglePage: true }}
             locale={{ emptyText: isZh ? '暂无全市场 PIT 湖滚动研究任务' : 'No lake research runs yet' }}
             columns={[

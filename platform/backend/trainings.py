@@ -140,7 +140,9 @@ def result(db, task, engine_result):
         FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"""), dict(id=task)).one()
     space = row.workspace_id
     dataset = datasets.get(db, space, row.dataset_id)
-    lineage = dict(dataset_version_id=str(row.dataset_id), snapshot_version=engine_result['snapshot_version'],
+    lineage = dict(model_type=engine_result.get('model_type'), feature_set=engine_result.get('feature_set'),
+                   dataset_name=dataset['name'], synthetic=engine_result.get('synthetic', True),
+                   dataset_version_id=str(row.dataset_id), snapshot_version=engine_result['snapshot_version'],
                    input_snapshot_sha256=sha256(json.dumps(engine_result['input_snapshot'], sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                    factor_version=row.config.get('factor_version'), factor_spec=row.config.get('factor_spec'),
                    feature_version=engine_result['feature_version'], features=engine_result['features'],
@@ -158,7 +160,7 @@ def result(db, task, engine_result):
         as_of = max(r_['datetime'] for r_ in artifacts['predictions'])
         artifacts['model_text'] = stored_model
         artifacts['predictions'] = stored_preds
-        window_lineage = dict(lineage, window_index=w['index'], segments=w['segments'],
+        window_lineage = dict(lineage, oos_metrics=w.get('oos_metrics'), window_index=w['index'], segments=w['segments'],
                               preprocessing_sha256=sha256(json.dumps(artifacts['preprocessing'], sort_keys=True,
                                                                      separators=(',', ':')).encode()).hexdigest())
         model = db.execute(text("""INSERT INTO models(workspace_id,training_task_id,artifact_sha256,lineage)
@@ -190,7 +192,7 @@ def result(db, task, engine_result):
                 model_id=first['model_id'], model_sha256=first['model_sha256'],
                 prediction_id=first['prediction_id'], prediction_sha256=first['prediction_sha256'],
                 as_of=first['as_of'], replay_runs=engine_result['replay_runs'],
-                metrics=first['metrics'], windows=windows,
+                metrics=first['metrics'], windows=windows, combined_oos=engine_result.get('combined_oos'),
                 score_semantics=engine_result['score_semantics'],
                 artifacts=engine_result['windows'][0]['artifacts'],
                 risks=engine_result['risks'], uncertainties=engine_result['uncertainties'])
@@ -227,6 +229,23 @@ def list_models(db, space):
                           artifact_sha256=r.artifact_sha256, lineage=r.lineage,
                           created_at=r.created_at.isoformat()))
     return items
+
+
+def prediction_scores(db, space, prediction_id):
+    import artifact_store
+    row = db.execute(text("""
+        SELECT p.artifact_sha256, m.lineage, r.payload
+        FROM predictions p JOIN models m ON m.id=p.model_id AND m.workspace_id=p.workspace_id
+        JOIN task_results r ON r.task_id=m.training_task_id
+        WHERE p.workspace_id=:space AND p.id=:prediction_id
+    """), dict(space=space, prediction_id=prediction_id)).first()
+    if not row:
+        raise ValueError('PREDICTION_MISSING')
+    artifacts = _window_artifacts(row.payload, row.lineage)
+    scores = artifact_store.load_json(artifacts.get('predictions'), row.artifact_sha256)
+    return dict(prediction_id=str(prediction_id), synthetic=row.payload.get('synthetic'),
+                items=[dict(date=s['datetime'], instrument=s['instrument'], score=s['score'],
+                            available_at=s.get('available_at')) for s in scores])
 
 
 def list_predictions(db, space):

@@ -31,6 +31,8 @@ export function useBacktestCompareController() {
   const [versions, setVersions] = useState<StrategyVersion[]>([])
   const [version, setVersion] = useState('')
   const [predictions, setPredictions] = useState<{ id: string }[]>([])
+  const [search] = useSearchParams()
+  const incoming = useRef(search.get('prediction'))
   const [prediction, setPrediction] = useState('')
   const [kind, setKind] = useState('close_momentum')
   const [name, setName] = useState('')
@@ -39,7 +41,6 @@ export function useBacktestCompareController() {
   const [drop, setDrop] = useState(1)
   const [engine, setEngine] = useState('qlib')
   const [runs, setRuns] = useState<CompareRun[]>()
-  const [search] = useSearchParams()
   const [selected, setSelected] = useState<string[]>([])
   const initialSelection = useRef(search.get('ids'))
   const [reports, setReports] = useState<ReportIndex[]>([])
@@ -76,6 +77,12 @@ export function useBacktestCompareController() {
         if (!active) return
         setFamilies(f.items)
         setPredictions(p.items)
+        const id = incoming.current
+        if (id && p.items.some(item => item.id === id)) {
+          setKind('prediction_topk_dropout')
+          setPrediction(id)
+          incoming.current = null
+        }
         setRuns([
           ...b.items.map((x) => ({ ...x, kind: 'backtest' as const })),
           ...r.items.map((x) => ({ ...x, kind: 'prediction_backtest' as const })),

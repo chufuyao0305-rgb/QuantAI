@@ -93,7 +93,7 @@ export function QuantDatasetsTablePage() {
 
   return (
     <FormalPage
-      title={`${tn('nav.quant')} · ${tn('nav.quantDatasets')}`}
+      title={`${tn('nav.quant')} · ${tn('nav.quantData')}`}
       desc={tf('desc.quantDatasets')}
       status="live"
       actions={
@@ -144,7 +144,7 @@ export function QuantDatasetsTablePage() {
                 {
                   title: t('factorTitle'),
                   render: (_v, row) => (
-                    <Link to="/quant/factors" className="qa-link qa-mono qa-small">
+                    <Link to={'/quant/factors?dataset='+row.id} className="qa-link qa-mono qa-small">
                       {row.factor_version}
                     </Link>
                   ),

@@ -1,6 +1,6 @@
 import { ReloadOutlined } from '@ant-design/icons'
 import { Alert, Button, Collapse } from 'antd'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
 import { KpiCard, KpiRow } from '../../kit'
 import { term } from '../shared'
@@ -14,6 +14,7 @@ import { PortfolioAllocatePanel } from './portfolio-allocate-panel'
 export function BacktestComparePage() {
   const { tn, tf, t } = useCompareLabels()
   const c = useBacktestCompareController()
+  const [query] = useSearchParams()
 
   return (
     <FormalPage
@@ -50,7 +51,7 @@ export function BacktestComparePage() {
           onReproduceRun={(row) => void c.reproduceRun(row)}
           onCancelRun={c.cancelRun}
         />
-        <Collapse items={[
+        <Collapse defaultActiveKey={query.has('prediction') ? ['versions'] : []} items={[
           { key: 'versions', label: tf('bt.settings'), children: <>
             <p>{tf('bt.settingsHint')} <Link to="/strategies">{tn('nav.strategies')}</Link></p>
             <CompareStrategyPanels

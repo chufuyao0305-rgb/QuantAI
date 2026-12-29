@@ -321,9 +321,17 @@ def submit_training(req: Request, body: trainings.Training, idempotency_key: UUI
     return authenticated(req, 'training_submit', task_handler=submit, permission='trainings.submit')
 
 @router.get('/api/v1/trainings')
-def list_trainings(req: Request):
+def list_trainings(req: Request, compact: bool = False):
     def lookup(db, space, user):
-        return reply(req, dict(items=tasks.read(db, space, user, operation='train')))
+        items = tasks.read(db, space, user, operation='train')
+        if compact:
+            for item in items:
+                result = item.get('result') or {}
+                result.pop('artifacts', None)
+                result.pop('input_snapshot', None)
+                for window in result.get('windows', []):
+                    window.pop('artifacts', None)
+        return reply(req, dict(items=items))
     return authenticated(req, 'training_list', task_handler=lookup, permission='trainings.submit')
 
 @router.post('/api/v1/trainings/{task_id}/cancel')
@@ -371,9 +379,14 @@ def submit_lake_research(req: Request, body: lake_research.LakeResearch, idempot
     return authenticated(req, 'lake_research_submit', task_handler=submit, permission='trainings.submit')
 
 @router.get('/api/v1/lake-research')
-def list_lake_research(req: Request):
+def list_lake_research(req: Request, compact: bool = False):
     def lookup(db, space, user):
-        return reply(req, dict(items=tasks.read(db, space, user, operation='lake_research')))
+        items = tasks.read(db, space, user, operation='lake_research')
+        if compact:
+            for item in items:
+                if item.get('result'):
+                    item['result'] = dict(oos=item['result'].get('oos'))
+        return reply(req, dict(items=items))
     return authenticated(req, 'lake_research_list', task_handler=lookup, permission='trainings.submit')
 
 @router.post('/api/v1/lake-research/{task_id}/cancel')
@@ -425,6 +438,16 @@ def list_predictions(req: Request):
         except ValueError as error:
             return reply(req, status=409, code=str(error))
     return authenticated(req, 'prediction_list', task_handler=lookup, permission='ml_predictions.read')
+
+@router.get('/api/v1/predictions/{prediction_id}/scores')
+def prediction_scores(req: Request, prediction_id: UUID):
+    def lookup(db, space, user):
+        try:
+            return reply(req, trainings.prediction_scores(db, space, prediction_id))
+        except ValueError as error:
+            return reply(req, status=404 if str(error) == 'PREDICTION_MISSING' else 409, code=str(error))
+    return authenticated(req, 'prediction_scores', task_handler=lookup, permission='ml_predictions.read')
+
 
 @router.post('/api/v1/prediction-backtests')
 def submit_prediction_backtest(req: Request, body: PredictionBacktestSubmit, idempotency_key: UUID = Header()):

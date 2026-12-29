@@ -91,7 +91,7 @@ export function DashboardPage() {
     { to: '/market/watchlists', label: tn('nav.marketWatchlists'), anyOf: ['market.read', 'snapshots.manage'] },
     { to: '/screening/rules', label: tn('nav.screeningRules'), anyOf: ['screens.submit'] },
     { to: '/ai-research/new', label: tn('nav.aiNew'), anyOf: ['analyses.submit'] },
-    { to: '/quant/datasets', label: tn('nav.quantDatasets'), anyOf: ['datasets.read', 'datasets.manage'] },
+    { to: '/quant/home', label: tn('nav.quantHome'), anyOf: ['datasets.read', 'datasets.manage', 'trainings.submit', 'ml_models.read','ml_predictions.read'] },
     { to: '/backtests', label: tn('nav.backtests'), anyOf: ['backtests.submit'] },
     { to: '/tasks', label: tn('nav.tasks'), anyOf: ['audit.summary'] },
     { to: '/settings/preferences', label: tn('nav.settingsPreferences') },

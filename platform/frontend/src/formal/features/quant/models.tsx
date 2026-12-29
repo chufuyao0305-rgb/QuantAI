@@ -3,9 +3,9 @@ import { useFormal } from '../../context'
 import { useLoad, Panel, Loadable, KpiRow, KpiCard } from '../../kit'
 import { useState, useRef } from 'react'
 import { FormalPage, Guard } from '../../components'
-import { Button, Table, Alert, Tag, Space, Descriptions } from 'antd'
+import { Select, Button, Table, Alert, Tag, Space, Descriptions } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { errorLabel, fmtCnTime, short, term, useAutoReload } from '../shared'
 
 function useLabels() {
@@ -34,11 +34,14 @@ function downloadJson(name: string, payload: unknown) {
 /* ------------------------------------------------------------------ */
 /* 量化研究：模型登记与预测登记                                         */
 /* ------------------------------------------------------------------ */
-type RegisteredModel = { id: string; training_task_id: string; artifact_sha256: string; created_at: string }
+type Lineage = {dataset_name?:string; synthetic?:boolean; model_type?:string; feature_set?:string; oos_metrics?:{rank_ic_mean:number|null}}
+type Score = {date:string; instrument:string; score:number; available_at:string}
+type RegisteredModel = { lineage?:Lineage; id: string; training_task_id: string; artifact_sha256: string; created_at: string }
 
-type RegisteredPrediction = { id: string; model_id: string; artifact_sha256: string; as_of: string; created_at: string }
+type RegisteredPrediction = { lineage?:Lineage; id: string; model_id: string; artifact_sha256: string; as_of: string; created_at: string }
 
 type PredictionReport = {
+  synthetic?: boolean
   prediction_id: string
   prediction_sha256: string
   model_sha256: string
@@ -53,12 +56,23 @@ type PredictionReport = {
 
 type PredictionTask = { task_id: string; status: string; result?: PredictionReport; can_cancel: boolean }
 
-export function QuantModelsPage() {
+export function QuantModelsPage({signals=false}:{signals?:boolean}) {
+  const zh = useTranslation().i18n.language !== 'en'
+  const [query,setQuery] = useSearchParams()
+  const id = signals ? query.get('prediction') : null
+  const [day,setDay] = useState('')
+  const scores = useLoad<{prediction_id:string;items:Score[];synthetic?:boolean}>(
+    id ? 'predictions/'+encodeURIComponent(id)+'/scores' : null,'ml_predictions.read')
+  const rows = scores.data?.prediction_id === id ? scores.data.items : []
+  const dates = [...new Set(rows.map(row=>row.date))].sort().reverse()
+  const date = dates.includes(day) ? day : dates[0]
+  const source = (v?:boolean) => v === true ? (zh?'合成测试':'Synthetic') : v === false ? 'PIT' : '—'
+  const warning = zh?'分数仅用于历史截面排序。合成样本仅供测试。':'Scores rank historical observations. Synthetic samples are for testing only.'
   const { api, onExpired, can } = useFormal()
   const { tn, tf, t } = useLabels()
-  const models = useLoad<{ items: RegisteredModel[] }>('models')
-  const predictions = useLoad<{ items: RegisteredPrediction[] }>('predictions')
-  const canSubmit = can('prediction_backtests.submit')
+  const models = useLoad<{ items: RegisteredModel[] }>(signals ? null : 'models','ml_models.read')
+  const predictions = useLoad<{ items: RegisteredPrediction[] }>(signals ? 'predictions' : null,'ml_predictions.read')
+  const canSubmit = signals && can('prediction_backtests.submit')
   const runs = useLoad<{ items: PredictionTask[] }>(canSubmit ? 'prediction-backtests' : null)
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
@@ -104,12 +118,13 @@ export function QuantModelsPage() {
     models.reload()
     predictions.reload()
     runs.reload()
+    scores.reload()
   }
 
   return (
     <FormalPage
-      title={`${tn('nav.quant')} · ${tn('nav.quantModels')}`}
-      desc={tf('desc.quantModels')}
+      title={`${tn('nav.quant')} · ${tn(signals?'nav.quantSignals':'nav.quantRegistry')}`}
+      desc={signals ? t('trainingScoreHint') : zh?'查看模型来源、特征集及对应窗口的样本外表现。':'Model lineage and per-window performance.'}
       status="live"
       actions={
         <Button size="small" icon={<ReloadOutlined />} onClick={reloadAll}>
@@ -117,17 +132,21 @@ export function QuantModelsPage() {
         </Button>
       }
     >
-      <Guard perm="ml_models.read">
+      {!signals && <Guard perm="ml_models.read">
         <Panel title={t('modelsRegTitle')} flush testId="quant-models-panel">
           <Loadable loading={models.loading} error={models.error} reload={models.reload}>
             <Table<RegisteredModel>
               className="qa-table"
+              scroll={{x:1080}}
               rowKey="id"
               size="small"
               dataSource={models.data?.items ?? []}
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
               locale={{ emptyText: t('modelsRegEmpty') }}
               columns={[
+                {title:tn('nav.quantData'),render:(_,r)=><>{r.lineage?.dataset_name} <Tag>{source(r.lineage?.synthetic)}</Tag></>},
+                {title:zh?'模型 / 特征':'Model / features',render:(_,r)=>[r.lineage?.model_type,r.lineage?.feature_set].filter(Boolean).join(' / ') || '—'},
+                {title:'Rank IC',render:(_,r)=>r.lineage?.oos_metrics?.rank_ic_mean ?? '—'},
                 {
                   title: tf('ui.id'),
                   dataIndex: 'id',
@@ -156,21 +175,42 @@ export function QuantModelsPage() {
             />
           </Loadable>
         </Panel>
-      </Guard>
-      <Guard perm="ml_predictions.read">
-        <Alert type="warning" showIcon message={t('predictionMode')} />
+      </Guard>}
+      {signals && <Guard perm="ml_predictions.read">
+        <Alert type="warning" showIcon message={warning} />
+        {id && <Panel title={(zh?'截面排名 · ':'Ranking · ')+short(id)}
+          extra={<Button onClick={()=>setQuery({})}>{zh?'关闭':'Close'}</Button>}>
+          <Loadable loading={scores.loading} error={scores.error} reload={scores.reload}>
+            <Space wrap>
+              <Tag>{source(scores.data?.prediction_id===id ? scores.data.synthetic : undefined)}</Tag>
+              <Select style={{width:160}} value={date} options={dates.map(value=>({value,label:value}))} onChange={setDay}/>
+              {can('strategies.manage') && can('comparisons.manage') && rows.length>0 &&
+                <Link to={'/backtests/compare?prediction='+encodeURIComponent(id)}>{zh?'用该版本配置排名策略':'Configure ranking strategy'}</Link>}
+            </Space>
+            <Table<Score> rowKey="instrument" size="small" dataSource={rows.filter(r=>r.date===date).sort((a,b)=>b.score-a.score)}
+              pagination={{pageSize:10,hideOnSinglePage:true}} columns={[
+                {title:zh?'证券':'Instrument',dataIndex:'instrument'},
+                {title:zh?'预测分数 ↓':'Score ↓',dataIndex:'score',render:(v:number)=>v.toFixed(6)},
+                {title:zh?'可用时间':'Available at',dataIndex:'available_at'},
+              ]}/>
+          </Loadable>
+        </Panel>}
         <Panel title={t('predsRegTitle')} flush testId="quant-predictions-panel">
           <p className="qa-dim formal-note formal-inner-note">{t('predictionStrategyHint')}</p>
           {actionError && <Alert type="error" showIcon message={actionError} className="formal-inner-alert" />}
           <Loadable loading={predictions.loading} error={predictions.error} reload={predictions.reload}>
             <Table<RegisteredPrediction>
               className="qa-table"
+              scroll={{x:1080}}
               rowKey="id"
               size="small"
               dataSource={predictions.data?.items ?? []}
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
               locale={{ emptyText: t('predsRegEmpty') }}
               columns={[
+                {title:tn('nav.quantData'),render:(_,r)=><>{r.lineage?.dataset_name} <Tag>{source(r.lineage?.synthetic)}</Tag></>},
+                {title:zh?'模型 / 特征':'Model / features',render:(_,r)=>[r.lineage?.model_type,r.lineage?.feature_set].filter(Boolean).join(' / ') || '—'},
+                {title:'Rank IC',render:(_,r)=>r.lineage?.oos_metrics?.rank_ic_mean ?? '—'},
                 {
                   title: tf('ui.id'),
                   dataIndex: 'id',
@@ -189,15 +229,14 @@ export function QuantModelsPage() {
                 },
                 {
                   title: tf('ui.actions'),
-                  width: 170,
-                  render: (_v, row) =>
-                    canSubmit ? (
+                  width: 240,
+                  render: (_v, row) => <Space>
+                    <Button size="small" onClick={()=>{setDay('');setQuery({prediction:row.id})}}>{zh?'查看排名':'Ranking'}</Button>
+                    {canSubmit && (
                       <Button size="small" disabled={busy} onClick={() => void runPrediction(row.id)}>
                         {t('predictionRun')}
                       </Button>
-                    ) : (
-                      '—'
-                    ),
+                    )}</Space>,
                 },
               ]}
             />
@@ -267,7 +306,7 @@ export function QuantModelsPage() {
             }
             testId="prediction-report-panel"
           >
-            <Alert type="warning" showIcon message={t('predictionMode')} className="formal-note" />
+            <Alert type="warning" showIcon message={source(view.synthetic)+' · '+warning} className="formal-note"  />
             <KpiRow>
               <KpiCard label={t('backtestOrders')} value={view.metrics.orders} />
               <KpiCard label={t('backtestSessions')} value={view.metrics.sessions} />
@@ -323,7 +362,7 @@ export function QuantModelsPage() {
             />
           </Panel>
         )}
-      </Guard>
+      </Guard>}
     </FormalPage>
   )
 }

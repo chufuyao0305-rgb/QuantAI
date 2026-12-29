@@ -79,6 +79,19 @@ def _oos_ic_metrics(scores: pd.Series, targets: pd.Series) -> dict:
     )
 
 
+def _combined_oos(windows):
+    # Ordered rolling splits: retain the latest fitted window for each whole session.
+    frames = []
+    seen = set()
+    for window in reversed(windows):
+        frame = window['_evaluation']
+        dates = frame.index.get_level_values('datetime')
+        frames.append(frame[~dates.isin(seen)])
+        seen.update(dates)
+    joined = pd.concat(frames).sort_index()
+    return _oos_ic_metrics(joined['score'], joined['realized_return'])
+
+
 def fit_predict(features, targets, selected, run_dir, params, model_type='lightgbm'):
     """Train requested model family (`lightgbm`, `ridge`, `mlp`) with strict determinism."""
     from sklearn.preprocessing import StandardScaler
@@ -250,6 +263,7 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
                              actual_boost_rounds=actual_rounds))
         if attempt == 1:
             oos_metrics = _oos_ic_metrics(scores, targets)
+            frozen_eval = evaluation
             top_importance = importance
             flat = predicted.reset_index()
             flat['instrument'] = flat['instrument'].map(from_qlib_symbol)
@@ -277,7 +291,7 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
             raise ValueError('ARTIFACT_REPLAY_MISMATCH')
     return dict(index=window_index, segments=segment_idx, selected=selected, purged=purged,
                 attempts=attempts, artifacts=artifacts, oos_metrics=oos_metrics,
-                feature_importance=top_importance)
+                feature_importance=top_importance, _evaluation=frozen_eval)
 
 
 def run(output, config):
@@ -327,7 +341,7 @@ def run(output, config):
     input_snapshot = dict(manifest=manifest, bars=json.loads(frozen_bars.to_json(orient='records', double_precision=15)))
     import importlib.metadata
     import platform
-    summary = dict(engine='Qlib',
+    summary = dict(combined_oos=_combined_oos(windows), engine='Qlib',
                    mode='point_in_time' if is_pit_real else 'exploratory',
                    synthetic=not is_pit_real,
                    external_calls=0,

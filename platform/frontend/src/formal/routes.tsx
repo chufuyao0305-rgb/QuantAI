@@ -22,6 +22,7 @@ import { AiRunsPage } from './features/ai-research/runs'
 import { BacktestsPage } from './features/backtests/list'
 import { DataSourcesPage } from './features/data/sources'
 import { QuantExperimentsPage } from './features/quant/experiments'
+import { ResearchHome } from './features/quant/home'
 import { QuantModelsPage } from './features/quant/models'
 import { ScreeningRulesPage } from './features/screening/rules'
 import { SettingsAuditPage } from './features/settings/audit'
@@ -79,7 +80,9 @@ export const formalRoutes: FormalRoute[] = [
   { path: '/ai-research/runs/:analysisId', element: <AiRunDetailPage /> },
   { path: '/ai-research/workflows', element: <WorkflowsPage /> },
   // 5 量化研究中心
-  redirect('/quant', '/quant/datasets'),
+  redirect('/quant', '/quant/home'),
+  { path: '/quant/home', element: <ResearchHome /> },
+  { path: '/quant/signals', element: <QuantModelsPage signals /> },
   { path: '/quant/datasets', element: <QuantDatasetsTablePage /> },
   { path: '/quant/factors', element: <QuantFactorsPage /> },
   { path: '/quant/experiments', element: <QuantExperimentsPage /> },
