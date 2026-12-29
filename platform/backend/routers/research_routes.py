@@ -274,3 +274,27 @@ def research_evidence(req: Request,snapshot_id: UUID):
             return reply(req,status=409,code='ARTIFACT_INVALID')
         return reply(req,data) if data else reply(req,status=404,code='missing')
     return authenticated(req,'research_evidence',task_handler=lookup,permission='analyses.submit')
+
+@router.get('/api/v1/research-archive')
+def research_archive(req: Request):
+    def lookup(db, space, user):
+        rows = db.execute(text("""
+            SELECT t.id AS task_id, t.status, t.created_at,
+                   a.inputs->>'instrument_id' AS instrument_id, i.local_symbol, i.name,
+                   a.inputs->>'as_of' AS as_of, a.inputs->>'focus' AS focus,
+                   a.inputs->>'mode' AS mode, a.inputs->>'execution_mode' AS execution_mode,
+                   CASE WHEN EXISTS (SELECT 1 FROM memberships m JOIN role_permissions p ON m.role=p.role
+                       WHERE m.workspace_id=:space AND m.user_id=:owner AND p.permission='models.read')
+                   THEN left(r.payload #>> '{inferences,0}', 320) END AS excerpt,
+                   r.payload->>'report_status' AS review
+            FROM tasks t JOIN analysis_runs a ON a.task_id=t.id
+            LEFT JOIN instruments i ON i.workspace_id=t.workspace_id
+                AND i.id=CAST(a.inputs->>'instrument_id' AS uuid)
+            LEFT JOIN task_results r ON r.task_id=t.id
+            WHERE t.workspace_id=:space AND t.owner_id=:owner AND t.operation='analysis'
+            ORDER BY t.created_at DESC, t.id
+        """), dict(space=space, owner=user)).mappings()
+        return reply(req, dict(scope=f'{space}:{user}', items=[
+            dict(row, task_id=str(row.task_id), created_at=row.created_at.isoformat()) for row in rows
+        ]))
+    return authenticated(req, 'analysis_tasks', task_handler=lookup, permission='analyses.submit')

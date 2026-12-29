@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { useFormal } from '../../context'
 import { useState } from 'react'
 import { useLoad, Loadable, Panel } from '../../kit'
@@ -34,7 +34,7 @@ type ReportDetail = {
       usage: { inputTokens: number; outputTokens: number }
       events: { seq: number; type: string }[]
     } | null
-    inputs: { dataset_version_id: string | null; model_config_version_id: string; as_of: string }
+    inputs: { instrument_id?: string; dataset_version_id: string | null; model_config_version_id: string; as_of: string }
     facts: { code: string; snapshot_id: string; sha256: string }[]
     inferences: string[]
     risks: string[]
@@ -118,6 +118,37 @@ export function ReportDetailPage() {
           {report && detail.data && (
             <>
               <Alert showIcon {...reportBanner(t, report as unknown as Record<string, unknown>)} />
+              {report.inputs.instrument_id && <div className="formal-row-actions">
+                <Link to={'/ai-research/archive?instrument=' + report.inputs.instrument_id}>{tn('nav.aiArchive')}</Link>
+                <Link to={'/ai-research/new?instrument=' + report.inputs.instrument_id}>{tn('nav.aiNew')}</Link>
+                <Tag>{report.as_of ?? report.inputs.as_of}</Tag>
+                <Tag color={report.report_status === 'guard_passed' ? 'success' : 'warning'}>
+                  {report.report_status === 'guard_passed' ? tf('ui.guardPassed') : report.report_status ?? 'legacy'}
+                </Tag>
+              </div>}
+              <div style={{ display: "grid", gap: 12 }}>
+                {(
+                  [
+                    [t('reportInferences'), report.inferences],
+                    [t('reportRisks'), report.risks],
+                    [t('reportUncertainties'), report.uncertainties],
+                  ] as [string, string[]][]
+                ).map(([title, list]) => (
+                  <Panel key={title} title={title}>
+                    {list.length === 0 ? (
+                      <p className="qa-dim formal-note">{t('reportNone')}</p>
+                    ) : (
+                      <ul className="formal-bullet-list">
+                        {list.map((item, i) => (
+                          <li key={i} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{term(t, item)}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </Panel>
+                ))}
+              </div>
+              <details>
+                <summary style={{ cursor: 'pointer' }}>{tf('ui.reportInputs')} · {t('reportEngine')}</summary>
               <Panel title={tf('ui.reportInputs')} testId="report-inputs">
                 <Descriptions column={2} size="small" bordered>
                   <Descriptions.Item label={t('reportSnapshot')}>{report.inputs.dataset_version_id ?? 'PIT lake'}</Descriptions.Item>
@@ -126,7 +157,7 @@ export function ReportDetailPage() {
                   <Descriptions.Item label={tf('ui.createdAt')}>{fmtCnTime(detail.data.created_at)}</Descriptions.Item>
                   <Descriptions.Item label={t('ui.reportStatus')}>
                     <Tag color={report.report_status === 'guard_passed' ? 'success' : 'warning'}>
-                      {report.report_status === 'guard_passed' ? t('ui.guardPassed') : report.report_status ?? 'legacy'}
+                      {report.report_status === 'guard_passed' ? tf('ui.guardPassed') : report.report_status ?? 'legacy'}
                     </Tag>
                   </Descriptions.Item>
                   <Descriptions.Item label={t('ui.reportEngineVersion')}>
@@ -182,6 +213,7 @@ export function ReportDetailPage() {
                   </ol>
                 </Panel>
               )}
+              </details>
               {report.capabilities && (
                 <Panel title={t('ui.executionCapabilities')} testId="report-capabilities">
                   <Descriptions column={1} size="small" bordered>
@@ -240,27 +272,6 @@ export function ReportDetailPage() {
                   ]}
                 />
               </Panel>
-              <div className="formal-grid-3">
-                {(
-                  [
-                    [t('reportInferences'), report.inferences],
-                    [t('reportRisks'), report.risks],
-                    [t('reportUncertainties'), report.uncertainties],
-                  ] as [string, string[]][]
-                ).map(([title, list]) => (
-                  <Panel key={title} title={title}>
-                    {list.length === 0 ? (
-                      <p className="qa-dim formal-note">{t('reportNone')}</p>
-                    ) : (
-                      <ul className="formal-bullet-list">
-                        {list.map((item, i) => (
-                          <li key={i}>{term(t, item)}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </Panel>
-                ))}
-              </div>
             </>
           )}
         </Loadable>

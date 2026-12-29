@@ -39,6 +39,7 @@ class Input(BaseModel, extra='forbid'):
     # offline_contract is accepted only so runs queued before its retirement fail with a clear code.
     mode: Literal['offline_contract','deepseek_live','replay'] = 'deepseek_live'
     execution_mode: Literal['single_agent', 'multi_agent'] = 'single_agent'
+    focus: Literal['general','earnings','risk','trend'] = 'general'
     max_calls: int = Field(default=6, ge=2, le=8)
 
 
@@ -51,7 +52,10 @@ def lake_bars_sha256(items: list[dict]) -> str:
 
 
 def replay_key(values):
-    return model_replay.request_key('analysis', {k: values.get(k) for k in REPLAY_KEY_FIELDS})
+    key = {k: values.get(k) for k in REPLAY_KEY_FIELDS}
+    if values.get('focus', 'general') != 'general':
+        key['focus'] = values['focus']
+    return model_replay.request_key('analysis', key)
 
 
 def frozen(db,space,body):
@@ -93,6 +97,10 @@ def frozen(db,space,body):
             raise AdmissionError('ANALYSIS_DATA_SYNTHETIC')
         dataset_sha256 = history.get('artifact_sha256') or lake_bars_sha256(history['items'])
     values=body.model_dump(mode='json')
+    if body.focus == 'general':
+        values.pop('focus')
+    elif workflow:
+        raise AdmissionError('ANALYSIS_WORKFLOW_INVALID')
     values.update(dataset_sha256=dataset_sha256,model_input_hash=model.input_hash,
                   provider=model.provider,provider_model=model.model,currency='CNY',
                   synthetic=False,available_at_verified=False)
@@ -112,7 +120,7 @@ def frozen(db,space,body):
                       price_version=live_budget.PRICE_VERSION)
     else:
         recording = model_replay.find(db, space, 'analysis', replay_key(values))
-        if recording is None and body.execution_mode == 'single_agent':
+        if recording is None and body.focus == 'general' and body.execution_mode == 'single_agent':
             legacy_key = model_replay.request_key(
                 'analysis', {k: values.get(k) for k in LEGACY_REPLAY_KEY_FIELDS})
             recording = model_replay.find(db, space, 'analysis', legacy_key)

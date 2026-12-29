@@ -151,6 +151,11 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     assert result['result']['kind']=='live_research_report' and not result['result']['synthetic']
     assert result['result']['external_calls']==1 and result['result']['engine_result']['mode']=='deepseek_live'
     assert result['result']['engine']=='TradingAgents'
+    archive = client.get('/api/v1/research-archive').json()['data']['items']
+    assert len(archive) == 1 and archive[0]['task_id'] == task
+    assert archive[0]['instrument_id'] == body['instrument_id']
+    assert archive[0]['excerpt'] == result['result']['inferences'][0][:320]
+    assert a.replay_key(body) != a.replay_key({**body, 'focus': 'risk'})
     with engine.connect() as db:
         assert db.scalar(text("SELECT settlement FROM live_model_calls WHERE task_id=:id"),dict(id=task))=='usage'
     spent=Decimal(client.get('/api/v1/budgets').json()['data']['usage']['actual'])

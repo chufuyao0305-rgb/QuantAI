@@ -43,6 +43,7 @@ export function AiNewPage() {
   const inputs = useLoad<{ items: ResearchInput[] }>('research-inputs')
   const models = useLoad<{ items: ModelOption[] }>('model-configs')
 
+  const [focus, setFocus] = useState('general')
   const [sourceKind, setSourceKind] = useState<'pit_lake' | 'snapshot'>(defaultSnapshot ? 'snapshot' : 'pit_lake')
   const [instQuery, setInstQuery] = useState('')
   const [instOptions, setInstOptions] = useState<Instrument[]>([])
@@ -64,7 +65,11 @@ export function AiNewPage() {
   const submitKey = useRef(crypto.randomUUID())
 
   useEffect(() => {
-    if (requestedWorkflow) setWorkflow(requestedWorkflow)
+    if (requestedWorkflow) {
+      setWorkflow(requestedWorkflow)
+      setExecutionMode('single_agent')
+      setFocus('general')
+    }
   }, [requestedWorkflow])
 
   useEffect(() => {
@@ -74,7 +79,7 @@ export function AiNewPage() {
     setSubmittedTaskId('')
     setCapabilities(null)
     setActionError('')
-  }, [sourceKind, instrumentId, asOf, snapshot, model, mode, executionMode, workflow])
+  }, [sourceKind, instrumentId, asOf, snapshot, model, mode, executionMode, workflow, focus])
 
   const modelItems = (models.data?.items ?? []).filter((m) => m.enabled !== false)
 
@@ -158,7 +163,7 @@ export function AiNewPage() {
         capabilities: CapabilityScope
       }>(
         'analyses/precheck',
-        { ...payload, execution_mode: executionMode },
+        { ...payload, focus, execution_mode: executionMode },
       )
       setHash(result.input_hash)
       setEstimatedAmount(result.estimated_amount)
@@ -188,7 +193,7 @@ export function AiNewPage() {
         precheck_token: token,
       }
       if (sourceKind === 'snapshot' && snapshot) payload.dataset_version_id = snapshot
-      const result = await api<{ task_id: string }>('analyses', { ...payload, execution_mode: executionMode }, submitKey.current)
+      const result = await api<{ task_id: string }>('analyses', { ...payload, focus, execution_mode: executionMode }, submitKey.current)
       setSubmittedTaskId(result.task_id)
       setSubmitted(true)
     } catch (reason) {
@@ -220,12 +225,23 @@ export function AiNewPage() {
               : t('admissionHint')}
           </p>
           {!workflows.loading && !runnable && <Alert type="warning" showIcon message={t('ANALYSIS_WORKFLOW_RETIRED')} />}
+          <div className="formal-toolbar" style={{ marginBottom: 12 }}>
+            <strong>{language === 'zh' ? '研究重点' : 'Research focus'}</strong>
+            <Select style={{ width: 210 }} value={focus} disabled={busy || workflow !== 'offline-evidence-v2'}
+              onChange={setFocus} options={['general','earnings','risk','trend'].map((value,i) => ({
+                value, label: (language === 'zh' ? ['综合研判','盈利质量','风险排查','价格趋势'] : ['Overview','Earnings quality','Risk review','Price trend'])[i]
+              }))} />
+            <Tag>{mode === 'replay' ? (language === 'zh' ? '历史回放' : 'Replay') : 'DeepSeek'}</Tag>
+            <Tag>{executionMode === 'multi_agent' ? (language === 'zh' ? '多智能体' : 'Multi-agent') : (language === 'zh' ? '单智能体' : 'Single agent')}</Tag>
+          </div>
+          <details style={{ marginBottom: 16 }}>
+            <summary style={{ cursor: 'pointer', marginBottom: 8 }}>{language === 'zh' ? '高级配置 · 工作流、模型、智能体与数据来源' : 'Advanced · Workflow, model, agents and data'}</summary>
           <div className="formal-toolbar" style={{ marginBottom: 8 }}>
             <Select
               style={{ width: 220 }}
               aria-label={language === 'zh' ? '研究工作流' : 'Research workflow'}
               value={workflow}
-              onChange={setWorkflow}
+              onChange={v => { setWorkflow(v); setExecutionMode('single_agent'); setFocus('general') }}
               disabled={busy}
               options={(workflows.data?.items ?? [{ id: 'offline-evidence-v2' }]).map((item) => ({
                 value: item.id,
@@ -264,7 +280,17 @@ export function AiNewPage() {
                 { value: 'snapshot', label: language === 'zh' ? '已导入历史快照（旧管道）' : 'Imported snapshot (legacy)' },
               ]}
             />
+                  <Select
+                    style={{ minWidth: 260 }}
+                    aria-label={t('admissionModel')}
+                    placeholder={t('admissionSelect')}
+                    value={model || undefined}
+                    onChange={setModel}
+                    disabled={busy}
+                    options={modelItems.map((m) => ({ value: m.id, label: `${m.name} · ${m.id}` }))}
+                  />
           </div>
+          </details>
           <Loadable loading={inputs.loading || models.loading} error={inputs.error || models.error} reload={reloadAll}>
             {modelItems.length === 0 ? (
               <Alert type="info" showIcon message={t('admissionEmpty')} />
@@ -313,15 +339,6 @@ export function AiNewPage() {
                       }))}
                     />
                   )}
-                  <Select
-                    style={{ minWidth: 260 }}
-                    aria-label={t('admissionModel')}
-                    placeholder={t('admissionSelect')}
-                    value={model || undefined}
-                    onChange={setModel}
-                    disabled={busy}
-                    options={modelItems.map((m) => ({ value: m.id, label: `${m.name} · ${m.id}` }))}
-                  />
                   <Button type="primary" disabled={!canPrecheck} onClick={() => void precheck()}>
                     {t('admissionRun')}
                   </Button>

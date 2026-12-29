@@ -29,6 +29,8 @@ assert.equal(mode, 'deepseek_multi', 'Unsupported multi-agent mode');
 assert.ok(evidencePath, 'Evidence file is required');
 
 const evidence = JSON.parse(await readFile(evidencePath, 'utf8'));
+const disclosures = Array.isArray(evidence.fundamental_disclosures) ? evidence.fundamental_disclosures : [];
+const newsItems = Array.isArray(evidence.news) ? evidence.news : [];
 const version = JSON.parse(await readFile(join(upstream, 'package.json'), 'utf8')).version;
 const endpoint = deepseekBaseURL();
 const nativeFetch = globalThis.fetch;
@@ -86,8 +88,6 @@ function buildLocalPitProvider(ev) {
   };
   const notServed = (instr) => `no data for ${instr} in the local PIT source (it holds ${engineKey(symbol)} only)`;
   const qsum = ev.quantitative_summary || {};
-  const disclosures = Array.isArray(ev.fundamental_disclosures) ? ev.fundamental_disclosures : [];
-  const newsItems = Array.isArray(ev.news) ? ev.news : [];
   const quantCtx = ev.quant_context || {};
 
   const upperSym = String(symbol).toUpperCase();
@@ -278,8 +278,8 @@ function deepseekMultiTransport() {
     calls,
     async fetch(input, init) {
       assert.equal(String(input), endpoint + '/chat/completions');
-      // Allow enough headroom for parallel specialist sub-agents to finish cleanly once finalCall closes tool use.
-      assert.ok(calls.count < maxCalls * 2 + 4, 'Multi-agent live request limit reached');
+      // All delegates share the reserved call limit.
+      assert.ok(calls.count < maxCalls, 'Multi-agent live request limit reached');
       assert.ok(process.env.DEEPSEEK_API_KEY, 'DEEPSEEK_API_KEY missing');
       const request = JSON.parse(init.body);
       calls.count++;
@@ -339,6 +339,7 @@ const engine = createEngine({
 });
 
 const question =
+  `Focus: ${evidence.focus || 'general'}. Reply in ${evidence.language === 'zh' ? 'Chinese' : 'English'}. Include counterevidence, invalidation conditions and follow-up indicators. ` +
   `Conduct a multi-agent investment research analysis for ${engineKey(evidence.instrument) || 'the target security'} ` +
   `as of ${evidence.as_of || 'latest available date'}. Use the local PIT data tools (quote, price_history, statements, technicals, news). ` +
   `Pass this instrument to the price tools exactly as written (${engineKey(evidence.instrument) || 'the key above'}); if unsure of a key, call find_instrument first. ` +

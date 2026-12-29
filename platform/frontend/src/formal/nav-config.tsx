@@ -61,7 +61,10 @@ export function useMenus(): MenuProps['items'] {
         icon: <RobotOutlined />,
         label: t('nav.aiResearch'),
         children: [
+          { key: '/ai-research/desk', label: t('nav.aiDesk'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/new', label: t('nav.aiNew'), anyOf: ['analyses.submit'] },
+          { key: '/ai-research/archive', label: t('nav.aiArchive'), anyOf: ['analyses.submit'] },
+          { key: '/ai-research/tracking', label: t('nav.aiTracking'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/runs', label: t('nav.aiRuns'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/workflows', label: t('nav.aiWorkflows'), anyOf: ['models.read', 'models.manage'] },
         ],

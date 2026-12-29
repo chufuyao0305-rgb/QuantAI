@@ -324,6 +324,7 @@ def execute(self, task_id, attempt):
                     evidence, _ = research_evidence.enrich_single_stock_evidence(
                         db, space, inputs['instrument_id'], history, inputs['as_of'])
                 evidence['language'] = inputs['language']
+                evidence['focus'] = inputs.get('focus', 'general')
                 progress('step.started', {'node_id': 'multi-agent-engine', 'kind': 'model'})
                 engine_result=run_multi_agent(task,check_live,output_limit,evidence,
                                               max_calls=max_calls,attempt=attempt)
@@ -351,6 +352,7 @@ def execute(self, task_id, attempt):
                     evidence, _ = research_evidence.enrich_single_stock_evidence(
                         db, space, inputs['instrument_id'], history, inputs['as_of'])
                 evidence['language'] = inputs['language']
+                evidence['focus'] = inputs.get('focus', 'general')
                 progress('step.started', {'node_id': 'engine', 'kind': 'model'})
                 engine_result=run_live(task,check_live,output_limit,evidence,attempt=attempt)
                 progress('step.completed', {'node_id': 'engine', 'kind': 'model'})

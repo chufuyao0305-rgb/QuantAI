@@ -33,7 +33,7 @@ def test_tradingagents_multi_agent_tools_and_delegation():
     res = tradingagents.run_multi_agent(lambda: True, evidence, max_calls=6)
     assert res["engine"] == "TradingAgents"
     assert res["mode"] == "deepseek_multi"
-    assert res["external_calls"] == res["transport_calls"]
+    assert res["external_calls"] == res["transport_calls"] <= 6
     # Report only experts and skills that actually started in this run.
     started_agents = {item["agent"] for item in res["delegation_trace"]
                       if item["type"] == "agent.started" and item.get("agent")}

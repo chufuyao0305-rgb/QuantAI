@@ -101,6 +101,20 @@ function TaskDetailView({ id }: { id: string }) {
             <KpiCard label={tf('ui.attemptLabel')} value={t('attempt', { n: data.attempt })} />
             <KpiCard label={tf('ui.createdAt')} value={<span className="formal-kpi-small">{fmtCnTime(data.created_at)}</span>} />
           </KpiRow>
+          {data.operation === 'analysis' && <Panel title={tf('progress.title')} testId="analysis-progress">
+            <Table rowKey="key" size="small" pagination={false} dataSource={steps}
+              locale={{ emptyText: tf('progress.empty') }} columns={[
+                { title: tf('progress.title'), dataIndex: 'node' },
+                { title: tf('ui.status'), dataIndex: 'status', render: (value: string) => term(t, value) },
+                { title: tf('progress.started'), dataIndex: 'started', render: (value?: string) => fmtCnTime(value) },
+                { title: tf('progress.ended'), dataIndex: 'ended', render: (value?: string) => fmtCnTime(value) },
+              ]} />
+          </Panel>}
+          <div className="formal-grid-2">
+            <Panel title={t('taskResult')} testId="task-result">
+              <TaskResult data={data} />
+            </Panel>
+            <div>
           <Panel title={t('taskDetails')}>
             <Descriptions column={1} size="small" bordered>
               <Descriptions.Item label={t('taskIdentifier')}>
@@ -118,19 +132,6 @@ function TaskDetailView({ id }: { id: string }) {
             </Descriptions>
             {data.error_code && <Alert type="error" showIcon message={term(t, data.error_code)} className="formal-inner-alert" />}
           </Panel>
-          {data.operation === 'analysis' && <Panel title={tf('progress.title')} testId="analysis-progress">
-            <Table rowKey="key" size="small" pagination={false} dataSource={steps}
-              locale={{ emptyText: tf('progress.empty') }} columns={[
-                { title: tf('progress.title'), dataIndex: 'node' },
-                { title: tf('ui.status'), dataIndex: 'status', render: (value: string) => term(t, value) },
-                { title: tf('progress.started'), dataIndex: 'started', render: (value?: string) => fmtCnTime(value) },
-                { title: tf('progress.ended'), dataIndex: 'ended', render: (value?: string) => fmtCnTime(value) },
-              ]} />
-          </Panel>}
-          <div className="formal-grid-2">
-            <Panel title={t('taskResult')} testId="task-result">
-              <TaskResult data={data} />
-            </Panel>
             <Panel title={t('taskEvents')} testId="task-events">
               {data.events.length === 0 ? (
                 <p className="qa-dim formal-note">{t('taskNoEvents')}</p>
@@ -147,6 +148,7 @@ function TaskDetailView({ id }: { id: string }) {
                 </ol>
               )}
             </Panel>
+            </div>
           </div>
         </>
       )}
