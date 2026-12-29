@@ -1,7 +1,8 @@
-"""Personal groups. Prices are derived from the authorized current snapshot on read."""
+"""Personal groups. Prices come from the PIT lake, falling back to the authorized snapshot."""
 from sqlalchemy import text
 
 import bars
+import market_reference
 
 
 def create(db, space, owner, name):
@@ -41,27 +42,48 @@ def groups(db, space, owner, authorized):
                               AND owner_id=:owner ORDER BY created_at,id"""), params)
     result = {g.id: dict(id=str(g.id), name=g.name, items=[]) for g in rows}
     members = db.execute(text("""
-        SELECT m.watchlist_id,m.instrument_id,m.note,m.etag,i.local_symbol,i.exchange
+        SELECT m.watchlist_id,m.instrument_id,m.note,m.etag,m.added_at,i.local_symbol,i.exchange,
+               i.name,i.industry,i.currency
         FROM watchlist_items m JOIN watchlists w ON w.id=m.watchlist_id
         JOIN instruments i ON i.id=m.instrument_id
         WHERE w.workspace_id=:space AND w.owner_id=:owner AND EXISTS (
             SELECT 1 FROM instrument_aliases a WHERE a.instrument_id=m.instrument_id
-            AND (a.provider='fixture' OR :authorized))
+            AND (a.provider IN ('fixture','catalog','tencent','lake') OR :authorized))
         ORDER BY m.added_at,m.instrument_id
     """), params)
     quotes = {}
     for row in members:
+        lake_id = market_reference.lake_instrument_id(row.exchange, row.local_symbol)
         if row.instrument_id not in quotes:
-            try:
-                data = bars.history(db, space, authorized, row.instrument_id, None, "raw", None, None)
-                quotes[row.instrument_id] = dict(snapshot_id=data["snapshot_id"], source_id=data["source_id"],
-                    currency=data["currency"], price_basis="raw", **data["items"][-1]) if data and data["items"] else None
-            except (OSError, ValueError, KeyError):
-                quotes[row.instrument_id] = None
+            quotes[row.instrument_id] = _member_quote(db, space, authorized, row.instrument_id, lake_id, row.currency)
         result[row.watchlist_id]["items"].append(dict(instrument_id=str(row.instrument_id),
             local_symbol=row.local_symbol, market=row.exchange, note=row.note,
+            name=row.name or "", industry=row.industry or "", lake_id=lake_id,
+            added_at=row.added_at.isoformat() if row.added_at else None,
             etag=str(row.etag), quote=quotes[row.instrument_id]))
     return list(result.values())
+
+
+def _member_quote(db, space, authorized, instrument, lake_id, currency):
+    """Latest close for a member: the PIT lake session when present, otherwise the verified snapshot."""
+    quote = None
+    try:
+        if bars.has_snapshot(db, space, authorized, instrument):
+            data = bars.history(db, space, authorized, instrument, None, "raw", None, None, allow_fetch=False)
+            if data and data["items"]:
+                quote = dict(snapshot_id=data["snapshot_id"], source_id=data["source_id"],
+                             currency=data["currency"], price_basis="raw", **data["items"][-1])
+    except (OSError, ValueError, KeyError):
+        quote = None
+    if lake_id:
+        try:
+            item = bars.latest_lake_item(lake_id)
+        except (OSError, ValueError, KeyError):
+            item = None
+        if item and (quote is None or item["trade_date"] > quote["trade_date"]):
+            quote = dict(snapshot_id=None, source_id="pit_lake", currency=currency or "CNY",
+                         price_basis="raw", **item)
+    return quote
 
 
 def change(db, space, owner, authorized, group, instrument, note, expected):
@@ -70,7 +92,7 @@ def change(db, space, owner, authorized, group, instrument, note, expected):
     if not db.scalar(text("""
         SELECT id FROM watchlists WHERE id=:group AND workspace_id=:space AND owner_id=:owner
         AND EXISTS (SELECT 1 FROM instrument_aliases WHERE workspace_id=:space
-           AND instrument_id=:instrument AND (provider='fixture' OR :authorized)) FOR UPDATE
+           AND instrument_id=:instrument AND (provider IN ('fixture','catalog','tencent','lake') OR :authorized)) FOR UPDATE
     """), params):
         return "missing", None
     member = db.execute(text("""SELECT note,etag FROM watchlist_items

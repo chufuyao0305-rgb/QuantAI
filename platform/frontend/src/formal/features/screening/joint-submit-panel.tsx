@@ -1,15 +1,19 @@
-import { Alert, Button, Input, Select, Space, Table, Tag } from 'antd'
+import { Alert, Button, Input, Select, Space, Switch, Table, Tag, Tooltip } from 'antd'
 import { Panel } from '../../kit'
 import { useJointLabels } from './joint-controller'
-import type { JointCandidate, JointModel, JointQuote, LakeSource, MapVersion, Prediction } from './joint-types'
+import type { JointCandidate, JointModel, JointQuote, LakeSource, MapVersion, Prediction, ScreenSource } from './joint-types'
 
 type JointSubmitPanelProps = {
-  sourceKind: 'lake_research' | 'prediction'
-  setSourceKind: (v: 'lake_research' | 'prediction') => void
+  sourceKind: 'lake_research' | 'screen_cross_section' | 'prediction'
+  setSourceKind: (v: 'lake_research' | 'screen_cross_section' | 'prediction') => void
   lakeSources: LakeSource[]
   lakeTaskId: string
   setLakeTaskId: (v: string) => void
   selectedLakeSource: LakeSource | undefined
+  screenSources: ScreenSource[]
+  screenTaskId: string
+  setScreenTaskId: (v: string) => void
+  selectedScreenSource: ScreenSource | undefined
   predictions: Prediction[]
   maps: MapVersion[]
   models: JointModel[]
@@ -23,6 +27,10 @@ type JointSubmitPanelProps = {
   setLimit: (v: number) => void
   language: string
   setLanguage: (v: string) => void
+  evidenceProfile: 'pit_rich_v2' | 'bars_v1'
+  setEvidenceProfile: (v: 'pit_rich_v2' | 'bars_v1') => void
+  blindEval: boolean
+  setBlindEval: (v: boolean) => void
   mode: string
   asOf: string
   busy: boolean
@@ -34,7 +42,8 @@ type JointSubmitPanelProps = {
 }
 
 export function JointSubmitPanel(props: JointSubmitPanelProps) {
-  const { t } = useJointLabels()
+  const { t, instance } = useJointLabels()
+  const isZh = (instance.language || 'zh').startsWith('zh')
   const {
     sourceKind,
     setSourceKind,
@@ -42,6 +51,10 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
     lakeTaskId,
     setLakeTaskId,
     selectedLakeSource,
+    screenSources,
+    screenTaskId,
+    setScreenTaskId,
+    selectedScreenSource,
     predictions,
     maps,
     models,
@@ -55,6 +68,10 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
     setLimit,
     language,
     setLanguage,
+    evidenceProfile,
+    setEvidenceProfile,
+    blindEval,
+    setBlindEval,
     mode,
     asOf,
     busy,
@@ -69,14 +86,15 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
     <Panel title={t('jointTitle')} testId="joint-submit-panel">
       <div className="formal-toolbar">
         <Select
-          style={{ width: 210 }}
+          style={{ width: 225 }}
           aria-label="Quant source kind"
           disabled={busy}
           value={sourceKind}
           onChange={setSourceKind}
           options={[
-            { value: 'lake_research', label: '5年 PIT 湖滚动研究 (全市场)' },
-            { value: 'prediction', label: '注册预测快照' },
+            { value: 'lake_research', label: isZh ? '5年 PIT 湖滚动研究 (全市场)' : '5Y PIT Lake Research' },
+            { value: 'screen_cross_section', label: isZh ? '多因子条件选股结果池' : 'Cross-Section Screen Pool' },
+            { value: 'prediction', label: isZh ? '注册预测快照' : 'Registered Prediction' },
           ]}
         />
         {sourceKind === 'lake_research' ? (
@@ -91,6 +109,19 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
               value: s.task_id,
               disabled: !s.available,
               label: `${s.task_id.slice(0, 8)} · ${s.as_of} · IC=${s.evidence.oos_rank_ic_mean?.toFixed(4) ?? '—'} · ${s.evidence.reconciliation_passed ? '对账PASS' : '未对账'}`,
+            }))}
+          />
+        ) : sourceKind === 'screen_cross_section' ? (
+          <Select
+            style={{ minWidth: 300 }}
+            aria-label="Cross-section screen source"
+            placeholder={isZh ? '选择已完成的多因子条件选股结果' : 'Select completed screen run'}
+            disabled={busy}
+            value={screenTaskId || undefined}
+            onChange={setScreenTaskId}
+            options={screenSources.map((s) => ({
+              value: s.task_id,
+              label: `${s.task_id.slice(0, 8)} · ${s.as_of} · Top ${s.total}${s.matched_count != null ? `/${s.matched_count}` : ''}`,
             }))}
           />
         ) : (
@@ -147,6 +178,29 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
             { value: 'en', label: t('jointEn') },
           ]}
         />
+        <Select
+          style={{ width: 215 }}
+          aria-label="Evidence profile"
+          disabled={busy}
+          value={evidenceProfile}
+          onChange={setEvidenceProfile}
+          options={[
+            { value: 'pit_rich_v2', label: isZh ? 'PIT 多维证据包 (v2)' : 'PIT Rich Bundle (v2)' },
+            { value: 'bars_v1', label: isZh ? '经典 4 日 K 线 (v1)' : 'Classic 4-Bar (v1)' },
+          ]}
+        />
+        <Tooltip
+          title={
+            isZh
+              ? '开启后将从发给 AI 的证据中移除量化排名、分数与立场，实现独立双盲打分，避免锚定偏差。'
+              : 'Strips quant rank, score and stance from the LLM prompt to prevent anchoring bias.'
+          }
+        >
+          <Space size={6}>
+            <Switch size="small" checked={blindEval} onChange={setBlindEval} disabled={busy} />
+            <span className="qa-small">{isZh ? '双盲去锚定' : 'Blind Eval'}</span>
+          </Space>
+        </Tooltip>
         <Button type="primary" disabled={!canSubmit} loading={busy} onClick={() => void onPrecheck()}>
           {t('jointPrecheck')}
         </Button>
@@ -164,6 +218,17 @@ export function JointSubmitPanel(props: JointSubmitPanelProps) {
           </Tag>
           {selectedLakeSource.evidence.top_features.slice(0, 3).map((f) => (
             <Tag key={f.feature}>特征 {f.feature}</Tag>
+          ))}
+        </Space>
+      )}
+      {sourceKind === 'screen_cross_section' && selectedScreenSource && (
+        <Space wrap size={[6, 6]} style={{ marginBottom: 10 }}>
+          <Tag color="blue">{isZh ? `选股候选池 ${selectedScreenSource.total} 只` : `Pool ${selectedScreenSource.total}`}</Tag>
+          {selectedScreenSource.matched_count != null && (
+            <Tag color="cyan">{isZh ? `命中 ${selectedScreenSource.matched_count} 只` : `Matched ${selectedScreenSource.matched_count}`}</Tag>
+          )}
+          {Object.entries(selectedScreenSource.factor_weights || {}).slice(0, 4).map(([f, w]) => (
+            <Tag key={f}>{f}: {w}</Tag>
           ))}
         </Space>
       )}

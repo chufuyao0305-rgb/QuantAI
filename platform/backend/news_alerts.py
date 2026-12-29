@@ -394,6 +394,27 @@ def known_link(db,space,user,source):
     return (row.id,row.sha256,row.content) if row else None
 
 
+def extend_summary(db,space,user,existing,content):
+    """Complete an item whose stored summary was cut short by an earlier import, when the source repeats the full text.
+
+    Only unreferenced items are rewritten; the item hash and every source payload that cites it move together.
+    """
+    identifier,fingerprint,stored=existing
+    old=(stored.get('summary') or {}).get('zh') or '';new=(content.get('summary') or {}).get('zh') or ''
+    if stored.get('origin')!=PUBLIC_ORIGIN or not old or len(new)<=len(old) or not new.startswith(old): return existing
+    if str(identifier) in referenced_items(db): return existing
+    fresh=dict(stored,summary=dict(stored['summary'],zh=new,en=new if stored['summary'].get('en')==old else stored['summary'].get('en')))
+    fresh['instruments']=list(dict.fromkeys([*(stored.get('instruments') or []),*(content.get('instruments') or [])]))
+    annotation=annotate(fresh);digest_new=digest(fresh)
+    if db.scalar(text('SELECT 1 FROM news_items WHERE workspace_id=:s AND owner_id=:u AND sha256=:h'),dict(s=space,u=user,h=digest_new)): return existing
+    db.execute(text('UPDATE news_items SET content=CAST(:c AS jsonb),sha256=:h,annotation=CAST(:a AS jsonb),annotation_sha256=:ah WHERE id=:id'),
+               dict(c=encoded(fresh),h=digest_new,a=encoded(annotation),ah=digest(annotation),id=identifier))
+    for r in db.execute(text('SELECT id,payload FROM news_sources WHERE item_id=:id'),dict(id=identifier)).all():
+        payload=dict(r.payload,item_sha256=digest_new)
+        db.execute(text('UPDATE news_sources SET payload=CAST(:p AS jsonb),sha256=:h WHERE id=:id'),dict(p=encoded(payload),h=digest(payload),id=r.id))
+    return identifier,digest_new,fresh
+
+
 def near_duplicate(db,space,user,content,source):
     """The same event wired by another public source within the dedup window; announcements are never merged."""
     import news_dedup
@@ -448,6 +469,7 @@ def import_news(db,task,fetch=None,fetched=None):
         source=entry['source'];existing=None;is_new=False
         if public:
             existing=known_link(db,r.workspace_id,r.owner_id,source)
+            if existing: existing=extend_summary(db,r.workspace_id,r.owner_id,existing,content)
             if existing is None:
                 existing=near_duplicate(db,r.workspace_id,r.owner_id,content,source)
                 if existing: merged+=1

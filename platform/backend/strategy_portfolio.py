@@ -450,8 +450,14 @@ def execute_combo_rebalance_on_paper(
     import paper
 
     acct = paper.read(db, space, user, account_id)
-    slip = float(price_slippage_pct) / 100.0
     as_of = str(plan.get("as_of") or "latest")
+    if acct.get("synthetic") is False or acct.get("mode"):
+        paper.assert_live_signal_account(
+            acct,
+            as_of,
+            [str(o.get("instrument_id") or "") for o in raw_orders if isinstance(o, dict)],
+        )
+    slip = float(price_slippage_pct) / 100.0
     scheme = str(plan.get("scheme_label") or "combo")
     raw_orders = [o for o in (plan.get("orders") or []) if isinstance(o, dict)]
     ordered = sorted(

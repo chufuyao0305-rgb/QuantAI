@@ -76,16 +76,13 @@ def test_gap12_ai_strategy_draft_diagnose_optimize_loop(client, monkeypatch):
     assert opt['validation']['safe_no_exec'] is True
     assert opt['source_backtest_id'] == bt1_task
 
-    # 5. Human confirms optimized V2 and runs second round PIT backtest
-    save_v2 = client.post('/api/v1/strategies', json=dict(
-        name=opt['name'],
-        kind=opt['kind'],
-        params=opt['params'],
-    ))
+    # 5. Human confirms optimized V2 as a new version on the same family
+    save_v2 = _post(client, f'strategies/{v1_id}/versions', dict(params=opt['params']))
     assert save_v2.status_code == 201, save_v2.text
-    v2_id = save_v2.json()['data']['id']
+    v2 = save_v2.json()['data']
+    assert v2['family_id'] == v1_id and v2['ordinal'] == 2
 
-    bt2 = _post(client, 'backtests', dict(strategy_id=v2_id, engine='pit', pit_dataset_id=pit_id))
+    bt2 = _post(client, 'backtests', dict(strategy_version_id=v2['id'], engine='pit', pit_dataset_id=pit_id))
     assert bt2.status_code == 202, bt2.text
     bt2_task = bt2.json()['data']['task_id']
     worker.execute.run(bt2_task, 1)

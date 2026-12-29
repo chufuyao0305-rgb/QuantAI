@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
+import { useSearchParams } from 'react-router-dom'
 import { errorKey } from '../shared'
 import {
   compareRunRoute,
@@ -38,7 +39,9 @@ export function useBacktestCompareController() {
   const [drop, setDrop] = useState(1)
   const [engine, setEngine] = useState('qlib')
   const [runs, setRuns] = useState<CompareRun[]>()
+  const [search] = useSearchParams()
   const [selected, setSelected] = useState<string[]>([])
+  const initialSelection = useRef(search.get('ids'))
   const [reports, setReports] = useState<ReportIndex[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [report, setReport] = useState<CompareReport>()
@@ -77,6 +80,11 @@ export function useBacktestCompareController() {
           ...b.items.map((x) => ({ ...x, kind: 'backtest' as const })),
           ...r.items.map((x) => ({ ...x, kind: 'prediction_backtest' as const })),
         ])
+        if (initialSelection.current != null) {
+          const ids = new Set(initialSelection.current.split(','))
+          setSelected(b.items.filter(r => ids.has(r.task_id) && r.status === 'succeeded').slice(0, 8).map(r => r.task_id))
+          initialSelection.current = null
+        }
         setReports(c.items)
         setCursor(c.next_cursor)
       })

@@ -172,3 +172,50 @@ def test_fundamental_anomalies_strict_pit_and_compare_offline_fallback():
     assert cmp_res["ai_summary"]["mode"] == "offline_fallback"
     assert cmp_res["ai_summary"]["leader_code"] == "CN:SH:600519"
     assert len(cmp_res["ai_summary"]["risk_alerts"]) >= 1
+
+
+def test_fundamental_anomalies_historical_as_of_reads_matching_quarters(tmp_path, monkeypatch):
+    """磁盘存在超过 8 个季报分区时，查询历史 as_of 仍须读取不晚于该日期的季度文件。"""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pit_fundamentals_lake
+
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path / "lake"))
+    fdir = pit_fundamentals_lake.fundamentals_dir()
+    fdir.mkdir(parents=True, exist_ok=True)
+    quarters = [
+        (2022, 1, "2022-03-31", "2022-04-28"),
+        (2022, 2, "2022-06-30", "2022-08-28"),
+        (2022, 3, "2022-09-30", "2022-10-28"),
+        (2022, 4, "2022-12-31", "2023-03-28"),
+        (2023, 1, "2023-03-31", "2023-04-28"),
+        (2023, 2, "2023-06-30", "2023-08-28"),
+        (2023, 3, "2023-09-30", "2023-10-28"),
+        (2023, 4, "2023-12-31", "2024-03-28"),
+        (2024, 1, "2024-03-31", "2024-04-28"),
+        (2024, 2, "2024-06-30", "2024-08-28"),
+        (2024, 3, "2024-09-30", "2024-10-28"),
+        (2024, 4, "2024-12-31", "2025-03-28"),
+    ]
+    for y, q, rp, disc in quarters:
+        pq.write_table(
+            pa.Table.from_pylist([
+                dict(
+                    instrument_id="CN:SH:600519",
+                    report_period=rp,
+                    disclosed_at=disc,
+                    roe=0.20 if y >= 2023 else -0.05,
+                    net_profit=100.0,
+                    net_profit_yoy=-0.40 if (y == 2022 and q == 2) else 0.15,
+                    debt_to_assets=0.20,
+                    cfo_to_np=1.0,
+                )
+            ]),
+            pit_fundamentals_lake.quarter_path(y, q),
+        )
+
+    res = fundamental_anomalies.scan_lake_anomalies(as_of="2022-09-15", instruments=["CN:SH:600519"])
+    assert res["scanned_instruments"] == 1
+    assert res["summary"]["high"] == 1
+    assert res["items"][0]["report_period"] == "2022-06-30"
+

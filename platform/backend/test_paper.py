@@ -46,11 +46,11 @@ def test_real_transaction_cash_fee_t1_fifo_and_export(client):
     assert a['cash']=='100000.000000' and a['session']==0 and all(b['date']==a['as_of'] for b in a['bars'])
     response=order(client,a);assert response.status_code==201,response.text
     admitted=response.json()['data']['account']
-    assert D(admitted['reserved_cash'])==D('2002') and D(admitted['available_cash'])==D('97998')
+    assert D(admitted['reserved_cash'])==D('2005') and D(admitted['available_cash'])==D('97995')
     assert admitted['orders'][0]['filled']==0
     current,task=advance(client,a);f=task['result']['fills'][0]
     assert f['session']==1 and f['date']>a['as_of'] and f['quantity']==100
-    price=D(f['price']);fee=max(D('1'),price*100*D('.001'))
+    price=D(f['price']);fee=max(D('5'),price*100*D('.0003'))
     assert D(f['fee'])==fee and D(current['cash'])==D('100000')-price*100-fee
     assert current['positions'][0]['quantity']==100 and current['positions'][0]['sellable']==0
     assert order(client,a,side='sell',limit_price='1').status_code==422
@@ -237,7 +237,7 @@ def test_concurrent_account_lock_prevents_double_cash_reservation(client):
     with ThreadPoolExecutor(2) as pool: results=list(pool.map(reserve,range(2)))
     assert sorted(results)==['PAPER_INSUFFICIENT_CASH','accepted']
     current=read(client,a)
-    assert current['reserved_cash']=='501.000000' and current['available_cash']=='499.000000'
+    assert current['reserved_cash']=='505.000000' and current['available_cash']=='495.000000'
 
 
 def test_late_publish_lease_expiry_rolls_back_fills(client,monkeypatch):
@@ -390,7 +390,7 @@ def test_pit_real_ashare_paper_account_limit_up_stamp_duty_and_portfolio_rebalan
     res = post(client, 'paper-accounts', dict(name='Real A-Share Paper', rule_id=rule_id, initial_cash='200000', pit_dataset_id=pit_id))
     assert res.status_code == 201
     acct = res.json()['data']
-    assert acct['synthetic'] is False and acct['pit_dataset_id'] == pit_id and acct['price_basis'] == 'hfq'
+    assert acct['synthetic'] is False and acct['pit_dataset_id'] == pit_id and acct['price_basis'] == 'raw'
     assert {p['instrument'] for p in acct['positions']} == {'CN:SH:600519', 'CN:SZ:000001'}
     # Synthetic symbol must be rejected on a PIT account
     assert order(client, acct, instrument='SYNTH_0', limit_price='10').status_code == 422
@@ -420,18 +420,19 @@ def test_pit_real_ashare_paper_account_limit_up_stamp_duty_and_portfolio_rebalan
     assert order(client, acct, instrument='CN:SZ:000001', side='sell', quantity=100, limit_price='9').status_code == 422
 
     # Submit buy on CN:SZ:000001 for session 2 (2024-01-04, +10% limit-up at open -> MUST be blocked!)
-    assert order(client, acct, instrument='CN:SZ:000001', side='buy', quantity=100, limit_price='12', tif='DAY').status_code == 201
+    assert order(client, acct, instrument='CN:SZ:000001', side='buy', quantity=100, limit_price='12', tif='DAY').status_code == 422
+    assert order(client, acct, instrument='CN:SZ:000001', side='buy', quantity=100, limit_price='11', tif='DAY').status_code == 201
     current, step2 = advance(client, acct)
     bar_001 = next(b for b in current['bars'] if b['instrument_id'] == 'CN:SZ:000001')
     assert bar_001['buy_blocked'] is True and not step2['result']['fills']
 
     # Session 2 -> 3 (2024-01-05): T+1 now satisfied -> sell CN:SH:600519
-    # Window-rebased hfq starts at nominal 50.0 (factor=2.0 constant in window -> session 3 open=51.5)
+    # Raw session-3 open is 51.5; sell-side 5 bps slippage stays above the 50 limit.
     assert order(client, acct, instrument='CN:SH:600519', side='sell', quantity=400, limit_price='50', tif='DAY').status_code == 201
     current, step3 = advance(client, acct)
     sell_fill = step3['result']['fills'][0]
     assert sell_fill['instrument'] == 'CN:SH:600519' and sell_fill['side'] == 'sell'
-    assert D(sell_fill['price']) == D('51.500000')
+    assert D(sell_fill['price']) == D('51.474250')
     expected_notional = D(sell_fill['price']) * sell_fill['quantity']
     expected_fee = (max(D('5'), expected_notional * D('0.0003')) + expected_notional * D('0.0005')).quantize(D('.000001'))
     assert D(sell_fill['fee']) == expected_fee
@@ -463,41 +464,79 @@ def test_pit_paper_account_advances_past_48_sessions_to_end_of_data(client):
     assert response.status_code == 422 and response.json()['error']['code'] == 'PAPER_END_OF_DATA'
 
 
-def test_pit_paper_rebases_hfq_to_first_session_nominal_and_preserves_ex_div_continuity(client):
-    """High cumulative historical hfq factors (e.g., 10x) must rebase to nominal CNY on session 0
-    while keeping in-window ex-dividend/split transitions smooth and lookahead-free."""
+def test_pit_paper_executes_raw_prices_and_applies_split_corporate_action(client):
+    """New PIT books fill at unadjusted prices; a later 2-for-1 split doubles lots and keeps value continuous."""
     from datetime import date
     import pit_data
 
     space, _ = sign_in(client)
-    rule = post(client, 'paper-rules', dict(name='CN Rebase Rule', fee_rate='0.0003', minimum_fee='5', participation='0.25')).json()['data']
+    rule = post(client, 'paper-rules', dict(name='CN Raw Rule', fee_rate='0.0003', minimum_fee='5', participation='0.25')).json()['data']
 
-    # Day 1: raw=40.0, hfq factor=10.0 (unrebased hfq=400 -> 40k/lot; rebased=40.0 -> 4k/lot)
-    # Day 2: 2-for-1 split + 2% real gain -> raw=20.4, hfq factor=20.0 -> rebased=40.8 (+2.0%, no false -49% crash)
     bars = [
         dict(instrument='CN:SH:600036', date='2024-01-02', open=40.0, high=40.5, low=39.5, close=40.0, volume_shares=50000, amount_cny=2000000.0, available_at='2024-01-02T15:00:00+08:00'),
-        dict(instrument='CN:SH:600036', date='2024-01-03', open=20.4, high=20.6, low=20.2, close=20.4, volume_shares=100000, amount_cny=2040000.0, available_at='2024-01-03T15:00:00+08:00'),
+        dict(instrument='CN:SH:600036', date='2024-01-03', open=40.8, high=41.0, low=40.2, close=40.8, volume_shares=50000, amount_cny=2040000.0, available_at='2024-01-03T15:00:00+08:00'),
+        dict(instrument='CN:SH:600036', date='2024-01-04', open=20.4, high=20.6, low=20.2, close=20.4, volume_shares=100000, amount_cny=2040000.0, available_at='2024-01-04T15:00:00+08:00'),
     ]
     factors = {
-        'CN:SH:600036': dict(hfq=[dict(date='2024-01-03', factor=20.0), dict(date='2024-01-02', factor=10.0)], qfq=[]),
+        'CN:SH:600036': dict(hfq=[dict(date='2024-01-04', factor=20.0), dict(date='2024-01-02', factor=10.0)], qfq=[]),
     }
     prepared = pit_data.build(
         bars, [], [dict(instrument_id='CN:SH:600036', listing_date=date(2002, 4, 9))],
-        date(2024, 1, 2), date(2024, 1, 3), factors, requests_used=1,
+        date(2024, 1, 2), date(2024, 1, 4), factors, requests_used=1,
     )
     with engine.begin() as db:
         pit_id = pit_data.store(db, space, prepared)
 
-    res = post(client, 'paper-accounts', dict(name='Rebased HFQ Paper', rule_id=rule['id'], initial_cash='20000', pit_dataset_id=pit_id))
+    res = post(client, 'paper-accounts', dict(name='Raw CA Paper', rule_id=rule['id'], initial_cash='20000', pit_dataset_id=pit_id))
     assert res.status_code == 201
     acct = res.json()['data']
-    assert acct['price_basis'] == 'hfq'
-    # Session 0 trades at nominal 40.0 -> 20,000 CNY can afford 400 shares (4 lots), impossible under unrebased 400/sh!
+    assert acct['price_basis'] == 'raw' and acct['mode'] == 'replay'
     bar0 = acct['bars'][0]
     assert bar0['close'] == 40.0
     assert order(client, acct, instrument='CN:SH:600036', side='buy', quantity=400, limit_price='42', tif='DAY').status_code == 201
     current, step1 = advance(client, acct)
     assert len(step1['result']['fills']) == 1
-    assert D(step1['result']['fills'][0]['price']) == D('40.800000')
+    fill_px = D(step1['result']['fills'][0]['price'])
+    assert fill_px > D('40.8') and fill_px <= D('41.0')
     pos = next(p for p in current['positions'] if p['instrument'] == 'CN:SH:600036')
-    assert pos['quantity'] == 400 and D(pos['market_value']) == D('16320.000000')
+    assert pos['quantity'] == 400
+    current, step2 = advance(client, acct)
+    pos = next(p for p in current['positions'] if p['instrument'] == 'CN:SH:600036')
+    assert pos['quantity'] == 800 and D(pos['market_value']) == D('16320.000000')
+    assert client.get('/api/v1/paper-accounts/' + acct['id']).status_code == 200
+
+
+def test_forward_account_starts_at_last_session_and_rejects_replay_signals(client):
+    from datetime import date
+    import pit_data
+
+    space, _ = sign_in(client)
+    rule = post(client, 'paper-rules', dict(name='Forward Rule', fee_rate='0.0003', minimum_fee='5')).json()['data']
+    bars = [
+        dict(instrument='CN:SZ:000001', date='2024-01-02', open=10.0, high=10.2, low=9.8, close=10.0, volume_shares=50000, amount_cny=500000.0, available_at='2024-01-02T15:00:00+08:00'),
+        dict(instrument='CN:SZ:000001', date='2024-01-03', open=10.1, high=10.3, low=9.9, close=10.2, volume_shares=50000, amount_cny=510000.0, available_at='2024-01-03T15:00:00+08:00'),
+        dict(instrument='CN:SZ:000001', date='2024-01-04', open=10.2, high=10.4, low=10.0, close=10.3, volume_shares=50000, amount_cny=515000.0, available_at='2024-01-04T15:00:00+08:00'),
+    ]
+    prepared = pit_data.build(
+        bars, [], [dict(instrument_id='CN:SZ:000001', listing_date=date(1991, 4, 3))],
+        date(2024, 1, 2), date(2024, 1, 4),
+        {'CN:SZ:000001': dict(hfq=[dict(date='2024-01-02', factor=1.0)], qfq=[])}, requests_used=1,
+    )
+    with engine.begin() as db:
+        pit_id = pit_data.store(db, space, prepared)
+    replay = post(client, 'paper-accounts', dict(name='Replay PIT', rule_id=rule['id'], pit_dataset_id=pit_id, max_sessions=2)).json()['data']
+    assert replay['session'] == 0 and replay['mode'] == 'replay'
+    fwd = post(client, 'paper-accounts', dict(name='Forward PIT', rule_id=rule['id'], pit_dataset_id=pit_id, mode='forward', max_sessions=2)).json()['data']
+    assert fwd['session'] == 1 and fwd['as_of'] == '2024-01-04' and fwd['mode'] == 'forward' and fwd['price_basis'] == 'raw'
+    synced = client.post('/api/v1/paper-accounts/' + fwd['id'] + '/sync')
+    assert synced.status_code == 200, synced.text
+    perf = client.get('/api/v1/paper-accounts/' + fwd['id'] + '/performance')
+    assert perf.status_code == 200 and 'drawdown' in perf.json()['data']['risk']
+    with engine.begin() as db:
+        user = client.get('/api/v1/auth/me').json()['data']['user']['id']
+        acct = paper.read(db, space, user, replay['id'])
+        try:
+            paper.assert_live_signal_account(acct, acct['as_of'])
+            raise AssertionError('replay book must be rejected')
+        except ValueError as error:
+            assert str(error) == 'PAPER_MODE_NOT_FORWARD'

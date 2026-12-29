@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import type { ColorConvention, ThemeMode } from '@/theme/tokens'
 
-export type Api = <T>(path: string, body?: object, key?: string, method?: 'POST' | 'PUT' | 'DELETE', tag?: string) => Promise<T>
+export type Api = <T>(path: string, body?: object, key?: string, method?: 'POST' | 'PUT' | 'PATCH' | 'DELETE', tag?: string) => Promise<T>
 export type Person = { id: string; login: string; role: string }
 export type Session = {
   user: Person

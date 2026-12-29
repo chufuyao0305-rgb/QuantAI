@@ -184,7 +184,11 @@ def read(db,space,user,task,kind=None):
                 import prediction_backtests
                 prediction_backtests.load(db,task)
     else: compatible=False
-    return dict(run_id=str(row.id),kind='backtest' if row.operation=='backtest' else 'prediction_backtest',
+    context = {}
+    if row.operation == 'backtest':
+        import backtests
+        context = backtests.input_context(db, space, user, [str(row.id)]).get(str(row.id), {})
+    return dict(**context,run_id=str(row.id),kind='backtest' if row.operation=='backtest' else 'prediction_backtest',
                 status=row.status,result=row.payload,result_sha256=row.sha256,
                 reproducible=bool(row.payload and row.payload.get('manifest') and compatible),
                 reason=None if row.payload and row.payload.get('manifest') and compatible else ('REPRODUCTION_ENVIRONMENT_UNAVAILABLE' if row.payload and row.payload.get('manifest') else 'LEGACY_MANIFEST_UNAVAILABLE'))

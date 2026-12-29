@@ -5,7 +5,6 @@ import math
 import official_constituents as oc
 import official_market_data as omd
 import paper
-import pit_backtest
 import portfolio_attribution as pa
 import portfolios
 import portfolio_optimize as po
@@ -34,24 +33,26 @@ def _cov(xs: list[float], ys: list[float]) -> float:
     return sum((xs[i] - mx) * (ys[i] - my) for i in range(n)) / (n - 1)
 
 
-def _load_price_history(db, space, account: dict) -> tuple[dict[str, dict[str, float]], str]:
-    """Load daily close price series by symbol for the portfolio's bound paper account."""
-    prices: dict[str, dict[str, float]] = defaultdict(dict)
-    pit_id = account.get("pit_dataset_id")
-    if pit_id:
-        dataset = pit_backtest.load(db, space, pit_id)
-        rows, price_basis = pit_backtest.prepare_bars(dataset)
-        for r in rows:
-            if float(r.get("close", 0.0)) > 0:
-                prices[r["instrument_id"]][str(r["date"])[:10]] = float(r["close"])
-        return dict(prices), price_basis
+ANNUALIZE_MIN_RETURNS = 20
 
-    # Synthetic paper account: reconstruct full deterministic synthetic bar history.
-    snap = paper.snapshot()
-    for b in snap["bars"]:
-        if float(b.get("close", 0.0)) > 0:
-            prices[b["instrument_id"]][str(b["date"])[:10]] = float(b["close"])
-    return dict(prices), "synthetic"
+
+def _load_price_history(db, space, user, account: dict) -> tuple[dict[str, dict[str, float]], str]:
+    """Load bound paper snapshot closes up to the account as_of, using the account price basis."""
+    row = paper.get(db, space, user, account["id"])
+    snap = row.snapshot
+    as_of = str(account.get("as_of") or "")[:10]
+    prices: dict[str, dict[str, float]] = defaultdict(dict)
+    for bar in snap.get("bars") or []:
+        day = str(bar.get("date") or "")[:10]
+        if not day or (as_of and day > as_of):
+            continue
+        close = float(bar.get("close") or 0.0)
+        if close > 0:
+            prices[bar["instrument_id"]][day] = close
+    basis = account.get("price_basis") or snap.get("price_basis") or (
+        "synthetic" if account.get("synthetic", True) else "raw"
+    )
+    return dict(prices), basis
 
 
 def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, float]) -> dict:
@@ -60,6 +61,10 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
     if not active_syms:
         return dict(
             sessions=0,
+            returns=0,
+            window_start=None,
+            window_end=None,
+            annualization_status="NO_WEIGHTS",
             symbols=[],
             metrics=dict(
                 annual_return=None, annual_volatility=None, sharpe=None, max_drawdown=None,
@@ -105,6 +110,7 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
     ]
 
     ann_ret = ann_vol = sharpe = max_dd = var95 = cvar95 = var99 = div_ratio = None
+    annualization_status = "NO_RETURNS"
     if n_ret >= 2:
         mean_r = sum(port_rets) / n_ret
         var_r = sum((r - mean_r) ** 2 for r in port_rets) / (n_ret - 1)
@@ -123,8 +129,12 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
             if dd < dd_min:
                 dd_min = dd
         max_dd = dd_min
-        ann_ret = (eq ** (252.0 / n_ret) - 1.0) if eq > 0 else -1.0
-        sharpe = (mean_r / daily_vol * math.sqrt(252.0)) if daily_vol > 1e-12 else None
+        if n_ret >= ANNUALIZE_MIN_RETURNS:
+            annualization_status = "OK"
+            ann_ret = (eq ** (252.0 / n_ret) - 1.0) if eq > 0 else -1.0
+            sharpe = (mean_r / daily_vol * math.sqrt(252.0)) if daily_vol > 1e-12 else None
+        else:
+            annualization_status = "INSUFFICIENT_SAMPLE"
 
         sorted_rets = sorted(port_rets)
         idx95 = max(0, min(n_ret - 1, int(math.floor(0.05 * n_ret))))
@@ -170,6 +180,10 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
 
     return dict(
         sessions=len(valid_dates),
+        returns=n_ret,
+        window_start=valid_dates[0] if valid_dates else None,
+        window_end=valid_dates[-1] if valid_dates else None,
+        annualization_status=annualization_status,
         symbols=active_syms,
         metrics=dict(
             annual_return=round(ann_ret, 6) if ann_ret is not None else None,
@@ -190,49 +204,127 @@ def analyze_weights(prices: dict[str, dict[str, float]], weights: dict[str, floa
     )
 
 
+def _holding_weights(account: dict) -> dict[str, float]:
+    equity = float(account.get("equity") or 0.0)
+    if equity <= 0:
+        return {}
+    return {
+        p["instrument"]: float(p["market_value"]) / equity
+        for p in account.get("holdings") or account.get("positions") or []
+        if float(p.get("market_value") or 0.0) > 0
+    }
+
+
+def _target_weights(db, space, user, info) -> dict[str, float]:
+    if not info.get("latest_target_id"):
+        return {}
+    latest_target = portfolios.target(db, space, user, info["latest_target_id"])
+    return {k: float(v) for k, v in latest_target["config"]["weights"].items() if float(v) > 0}
+
+
+def _book_view(account: dict) -> dict:
+    equity = float(account.get("equity") or 0.0)
+    cash = float(account.get("cash") or 0.0)
+    holdings = []
+    for row in account.get("holdings") or []:
+        mv = float(row.get("market_value") or 0.0)
+        holdings.append(dict(
+            instrument=row["instrument"],
+            quantity=row.get("quantity"),
+            market_value=row.get("market_value"),
+            weight=round(mv / equity, 6) if equity > 0 else 0.0,
+        ))
+    return dict(
+        as_of=account.get("as_of"),
+        session=account.get("session"),
+        mode=account.get("mode"),
+        equity=account.get("equity"),
+        cash=account.get("cash"),
+        available_cash=account.get("available_cash"),
+        cash_weight=round(cash / equity, 6) if equity > 0 else 1.0,
+        holdings=holdings,
+    )
+
+
+def _drift(target: dict[str, float], holdings: dict[str, float], cash_weight: float, target_cash: float | None) -> list[dict]:
+    names = sorted(set(target) | set(holdings))
+    rows = [
+        dict(
+            instrument=name,
+            target_weight=round(target.get(name, 0.0), 6),
+            holding_weight=round(holdings.get(name, 0.0), 6),
+            delta=round(holdings.get(name, 0.0) - target.get(name, 0.0), 6),
+        )
+        for name in names
+    ]
+    if target_cash is not None:
+        rows.append(dict(
+            instrument="CASH",
+            target_weight=round(target_cash, 6),
+            holding_weight=round(cash_weight, 6),
+            delta=round(cash_weight - target_cash, 6),
+        ))
+    return rows
+
+
 def _resolve_weights(db, space, user, info, account, prices) -> tuple[str, dict[str, float]]:
-    """Target weights first, then current holdings, then equal weight over priced symbols."""
-    weight_source = "equal"
-    weights: dict[str, float] = {}
-    if info.get("latest_target_id"):
-        latest_target = portfolios.target(db, space, user, info["latest_target_id"])
-        weight_source = "target"
-        weights = {k: float(v) for k, v in latest_target["config"]["weights"].items() if float(v) > 0}
-    else:
-        equity = float(account.get("equity") or 0.0)
-        if equity > 0:
-            held = {
-                p["instrument"]: float(p["market_value"]) / equity
-                for p in account.get("positions", [])
-                if float(p.get("market_value") or 0.0) > 0
-            }
-            if held:
-                weight_source = "holdings"
-                weights = held
-    if not weights and prices:
-        syms = sorted(prices.keys())
-        weights = {s: 1.0 / len(syms) for s in syms}
-    return weight_source, weights
+    """Prefer live holdings; otherwise use the latest target. Do not invent equal weights."""
+    held = _holding_weights(account)
+    if held:
+        return "holdings", held
+    target = _target_weights(db, space, user, info)
+    if target:
+        return "target", target
+    return "none", {}
+
+
+def _research_weights(db, space, user, info, account) -> tuple[str, dict[str, float]]:
+    """Optimization stays on the research target when one exists."""
+    target = _target_weights(db, space, user, info)
+    if target:
+        return "target", target
+    held = _holding_weights(account)
+    if held:
+        return "holdings", held
+    return "none", {}
 
 
 def analyze_portfolio(db, space, user, portfolio_id) -> dict:
-    """Compute risk analytics for a workspace portfolio using its target weights or current holdings."""
+    """Compute risk analytics for a workspace portfolio using holdings, with target analytics alongside."""
     info = portfolios.describe(db, space, user, portfolio_id)
     account = paper.read(db, space, user, info["account_id"])
-    prices, price_basis = _load_price_history(db, space, account)
+    prices, price_basis = _load_price_history(db, space, user, account)
+    book = _book_view(account)
+    holding_w = _holding_weights(account)
+    target_w = _target_weights(db, space, user, info)
     weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
 
     analysis = analyze_weights(prices, weights)
-    as_of = max((d for s in weights if s in prices for d in prices[s]), default=None)
+    as_of = str(account.get("as_of") or "")[:10] or analysis.get("window_end")
     sw_rows = omd.load_sw_history()
+    target_cash = None
+    if info.get("latest_target_id"):
+        latest = portfolios.target(db, space, user, info["latest_target_id"])
+        target_cash = float(latest["config"].get("cash_weight") or 0.0)
+    target_analysis = analyze_weights(prices, target_w) if target_w else None
+    holdings_analysis = analyze_weights(prices, holding_w) if holding_w else None
     return dict(
         portfolio_id=info["id"],
         portfolio_name=info["name"],
         account_id=account["id"],
+        account_name=account.get("name"),
         synthetic=bool(account.get("synthetic", True)),
         price_basis=price_basis,
+        as_of=as_of,
         weight_source=weight_source,
+        book=book,
+        target_weights={k: round(v, 6) for k, v in target_w.items()},
+        holding_weights={k: round(v, 6) for k, v in holding_w.items()},
+        drift=_drift(target_w, holding_w, book["cash_weight"], target_cash),
         industry_exposure=pa.compute_industry_exposure(weights, sw_rows, as_of=as_of),
+        target_industry_exposure=pa.compute_industry_exposure(target_w, sw_rows, as_of=as_of) if target_w else None,
+        holdings_analysis=holdings_analysis,
+        target_analysis=target_analysis,
         **analysis,
     )
 
@@ -273,6 +365,12 @@ def optimize_weights(prices, weights, method, max_weight) -> dict:
     current = [weights[s] / total for s in symbols]
     if method == "risk_parity":
         proposed = po.risk_budget_weights(cov)
+        cap = float(max_weight)
+        if cap < 1 and max(proposed) > cap + 1e-12:
+            try:
+                proposed = po.project_capped_simplex(proposed, cap)
+            except ValueError as error:
+                raise ValueError("PORTFOLIO_WEIGHT_LIMIT") from error
     else:
         try:
             proposed = po.mean_variance_weights(cov, max_weight=max_weight)
@@ -293,23 +391,27 @@ def optimize_weights(prices, weights, method, max_weight) -> dict:
         method=method,
         symbols=symbols,
         sessions=sessions,
-        max_weight_limit=max_weight if method == "min_variance" else None,
+        max_weight_limit=max_weight,
         current=describe(current),
         proposed=describe(proposed),
+        suggested_weights={s: round(x, 6) for s, x in zip(symbols, proposed)},
     )
 
 
 def optimize_portfolio(db, space, user, portfolio_id, method, max_weight) -> dict:
     info = portfolios.describe(db, space, user, portfolio_id)
     account = paper.read(db, space, user, info["account_id"])
-    prices, price_basis = _load_price_history(db, space, account)
-    weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
+    prices, price_basis = _load_price_history(db, space, user, account)
+    weight_source, weights = _research_weights(db, space, user, info, account)
+    if weight_source == "none":
+        raise ValueError("PORTFOLIO_NO_TARGETS")
     result = optimize_weights(prices, weights, method, max_weight)
     return dict(
         portfolio_id=info["id"],
         account_id=account["id"],
         synthetic=bool(account.get("synthetic", True)),
         price_basis=price_basis,
+        as_of=account.get("as_of"),
         weight_source=weight_source,
         **result,
     )
@@ -430,10 +532,10 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
         raise ValueError("PORTFOLIO_BENCHMARK_UNSUPPORTED")
     info = portfolios.describe(db, space, user, portfolio_id)
     account = paper.read(db, space, user, info["account_id"])
-    prices, price_basis = _load_price_history(db, space, account)
+    prices, price_basis = _load_price_history(db, space, user, account)
     weight_source, weights = _resolve_weights(db, space, user, info, account, prices)
     port_daily, cum_by_sym, valid_dates = _portfolio_daily_returns(prices, weights)
-    as_of = valid_dates[-1] if valid_dates else None
+    as_of = str(account.get("as_of") or "")[:10] or (valid_dates[-1] if valid_dates else None)
     sw_rows = omd.load_sw_history()
     exposure = pa.compute_industry_exposure(weights, sw_rows, as_of=as_of)
 
@@ -458,7 +560,10 @@ def attribute_portfolio(db, space, user, portfolio_id, benchmark_code: str = "00
         account_id=account["id"],
         synthetic=bool(account.get("synthetic", True)),
         price_basis=price_basis,
+        as_of=as_of,
         weight_source=weight_source,
+        book=_book_view(account),
+        window={"start": valid_dates[0], "end": valid_dates[-1]} if valid_dates else None,
         benchmark_code=code,
         benchmark_name=omd.SUPPORTED_BENCHMARKS[code],
         benchmark_status="OK" if len(bench_rows) >= 2 else "BENCHMARK_DATA_NOT_SYNCED",

@@ -43,7 +43,7 @@ QUEUE_BY_OPERATION = {
 # Single-process harnesses (tests, capacity probes) consume every class plus the legacy default queue.
 ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
 
-def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS, call_id=None, attempt=1):
+def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS, call_id=None, attempt=1, language=None, blind_eval=False):
     """One DeepSeek call under the shared ledger; `call_id` keys further calls of the same task."""
     from engines.tradingagents import run
 
@@ -58,7 +58,7 @@ def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budge
             space, source = owner.workspace_id, 'task:' + owner.operation
         live_budget.reserve(db, call, output_limit, input_limit=input_limit, space=space, source=source)
     try:
-        result = run(check_live, output_limit, evidence=evidence)
+        result = run(check_live, output_limit, evidence=evidence, language=language, blind_eval=blind_eval)
         with engine.begin() as db:
             result['estimated_peak_amount'] = live_budget.settle(db, call, result['usage'], output_limit)
         return result
@@ -218,7 +218,8 @@ def execute(self, task_id, attempt):
                 mode=parent.inputs['request']['mode']
                 recording_id=joint_screens.candidate_of(parent,child).get('replay_recording_id')
                 if mode==live_budget.LIVE_MODE:
-                    output=run_live(task,check_live,output_limit,child.evidence,input_limit=live_budget.JOINT_INPUT_TOKENS,attempt=attempt)
+                    req_data=parent.inputs.get('request',{})
+                    output=run_live(task,check_live,output_limit,child.evidence,input_limit=live_budget.JOINT_INPUT_TOKENS,attempt=attempt,language=req_data.get('language'),blind_eval=bool(req_data.get('blind_eval')))
                 elif mode==live_budget.REPLAY_MODE:
                     import model_replay
                     if not check_live(): raise ValueError('ANALYSIS_STOPPED')
@@ -388,7 +389,8 @@ def execute(self, task_id, attempt):
                 if config.provenance:
                     with engine.connect() as db:
                         _,_,rows=backtests.source_rows(db,config.workspace_id,config.provenance)
-                result = run(check_live, config.params['window'],rows=rows)
+                frozen_params = config.config.get('strategy_params') or config.params
+                result = run(check_live, frozen_params['window'],rows=rows)
                 if config.provenance:
                     result['input_evidence']={k:config.provenance[k] for k in ('dataset_version_id','dataset_sha256','as_of')}
                 result['strategy']['id'] = str(config.strategy_id)

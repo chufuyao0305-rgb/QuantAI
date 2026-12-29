@@ -21,19 +21,11 @@ class Version(BaseModel,extra='forbid'):
 
     @model_validator(mode='after')
     def valid(self):
-        if not self.params:
-            return self
-        if 'window' in self.params:
-            if set(self.params)!={'window'} or type(self.params['window']) is not int or not 1<=self.params['window']<=30:
-                raise ValueError('invalid window')
-        elif 'field' in self.params or 'top_n' in self.params or 'hold_days' in self.params:
-            from strategies import valuation_params
-            self.params=valuation_params(self.params)
-        else:
-            if set(self.params)-{'topk','n_drop'}: raise ValueError('unsupported strategy parameter')
-            topk,drop=self.params.get('topk',2),self.params.get('n_drop',1)
-            if type(topk) is not int or type(drop) is not int or not 1<=topk<=20 or not 0<=drop<=topk:
-                raise ValueError('invalid topk/n_drop')
+        # Kind-specific checks run in create(); the request body has no kind.
+        if self.params is None:
+            self.params = {}
+        if not isinstance(self.params, dict):
+            raise ValueError('unsupported strategy parameter')
         return self
 
 
@@ -83,18 +75,38 @@ def create(db,space,user,family,key,body):
     parent=get(db,space,body.parent_version_id) if body.parent_version_id else serialize(db.execute(text('SELECT * FROM strategy_versions WHERE family_id=:id ORDER BY ordinal DESC LIMIT 1'),dict(id=family)).one())
     if parent['family_id']!=str(family): raise ValueError('STRATEGY_VERSION_MISSING')
     config=dict(parent['config'])
+    incoming=body.params or dict(config['params'])
     if config['kind']=='close_momentum':
-        if body.prediction_id or set(body.params)-{'window'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
-        config['params']=body.params or dict(config['params'])
+        if body.prediction_id or set(incoming)-{'window'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        window=incoming.get('window', config['params'].get('window', 1))
+        if type(window) is not int or not 1<=window<=30: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        config['params']=dict(window=window)
     elif config['kind']=='valuation_value':
-        if body.prediction_id or set(body.params)-{'field','top_n','hold_days'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        if body.prediction_id or set(incoming)-{'field','top_n','hold_days'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
         from strategies import valuation_params
-        config['params']=valuation_params(body.params or config['params'])
-    else:
-        if 'window' in body.params or 'field' in body.params: raise ValueError('STRATEGY_PARAMETERS_INVALID')
-        config['params']={**config['params'],**body.params}
+        try:
+            config['params']=valuation_params(incoming or config['params'])
+        except ValueError as error:
+            raise ValueError('STRATEGY_PARAMETERS_INVALID') from error
+    elif config['kind']=='dsl_rules':
+        if body.prediction_id: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        import strategy_dsl
+        try:
+            config['params']=strategy_dsl.validate_params({**config['params'], **incoming})
+        except Exception as error:
+            raise ValueError('STRATEGY_PARAMETERS_INVALID') from error
+    elif config['kind']=='prediction_topk_dropout':
+        if 'window' in incoming or 'field' in incoming or 'entry_rules' in incoming:
+            raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        if set(incoming)-{'topk','n_drop'}: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        topk,drop=incoming.get('topk', config['params'].get('topk', 2)), incoming.get('n_drop', config['params'].get('n_drop', 1))
+        if type(topk) is not int or type(drop) is not int or not 1<=topk<=20 or not 0<=drop<=topk:
+            raise ValueError('STRATEGY_PARAMETERS_INVALID')
+        config['params']=dict(topk=topk, n_drop=drop)
         config['provenance']=prediction_source(db,space,body.prediction_id or config['provenance']['prediction_id'])
         if config['params']['topk']>config['provenance']['securities']: raise ValueError('STRATEGY_PARAMETERS_INVALID')
+    else:
+        raise ValueError('STRATEGY_TYPE_MISMATCH')
     fingerprint=digest(config)
     identifier=db.scalar(text('SELECT id FROM strategy_versions WHERE family_id=:id AND sha256=:hash'),dict(id=family,hash=fingerprint))
     created=identifier is None

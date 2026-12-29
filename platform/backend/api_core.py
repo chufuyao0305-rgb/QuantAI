@@ -285,7 +285,7 @@ def change_member(req, group, instrument, note, expected):
         response = reply(req, dict(instrument_id=str(instrument), note=note, etag=tag))
         response.headers["ETag"] = f'"{tag}"'
         return response
-    return authenticated(req, "watchlists", task_handler=change, permission="snapshots.manage")
+    return authenticated(req, "watchlists", task_handler=change, permission="watchlists.manage")
 
 def quality_report(req, task_id, attempt, download=False):
     def lookup(db, space, user):
@@ -435,7 +435,6 @@ class BacktestSubmit(BaseModel, extra='forbid'):
         if (self.strategy_id is None)==(self.strategy_version_id is None): raise ValueError('choose one strategy reference')
         if self.pit_dataset_id is not None and self.engine!='pit': raise ValueError('PIT_DATASET_NOT_ALLOWED')
         if self.lake_config is not None and self.engine!='pit_lake': raise ValueError('LAKE_CONFIG_NOT_ALLOWED')
-        if self.engine in ('pit', 'pit_lake') and self.strategy_version_id is not None: raise ValueError('PIT_ENGINE_STRATEGY_ID_REQUIRED')
         return self
 
 class PredictionBacktestSubmit(BaseModel, extra='forbid'):
@@ -506,7 +505,7 @@ def paper_response(req,action,*,write=False,rules=False,download=False):
         except ValueError as error:
             code=str(error)
             if not code.startswith(('PAPER_','IDEMPOTENCY_')): code='PAPER_INTEGRITY_FAILED'
-            status=404 if code.endswith('_MISSING') else 422 if code in ('PAPER_INSUFFICIENT_CASH','PAPER_INSUFFICIENT_SELLABLE','PAPER_END_OF_DATA','PAPER_ORDER_LIMIT','PAPER_ACCOUNT_LIMIT','PAPER_UNSUPPORTED_INSTRUMENT','PAPER_PIT_DATASET_INVALID') else 409
+            status=404 if code.endswith('_MISSING') else 422 if code in ('PAPER_INSUFFICIENT_CASH','PAPER_INSUFFICIENT_SELLABLE','PAPER_END_OF_DATA','PAPER_ORDER_LIMIT','PAPER_ACCOUNT_LIMIT','PAPER_UNSUPPORTED_INSTRUMENT','PAPER_PIT_DATASET_INVALID','PAPER_LIMIT_PRICE_BAND','PAPER_INSTRUMENT_HALTED','PAPER_ST_RESTRICTED','PAPER_FORWARD_REQUIRES_PIT','PAPER_SYNC_UNAVAILABLE','PAPER_MODE_NOT_FORWARD','PAPER_ASOF_MISMATCH','PAPER_SYNTHETIC_NOT_LIVE') else 409
             return reply(req,status=status,code=code)
         if download:
             return Response(strategy_versions.encoded(result),media_type='application/json',headers={'Content-Disposition':'attachment; filename="paper-account.json"','Cache-Control':'no-store'})

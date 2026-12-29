@@ -359,6 +359,12 @@ def generate_weekly_review(
 
     summaries: list[dict] = []
     for acct in accounts:
+        snapshot = acct.snapshot or {}
+        if isinstance(snapshot, str):
+            import json
+            snapshot = json.loads(snapshot)
+        if snapshot.get("synthetic", True) or (snapshot.get("mode") or "replay") != "forward":
+            continue
         rows = db.execute(
             text("SELECT payload FROM paper_ledger WHERE account_id=:id ORDER BY seq"),
             dict(id=acct.id),

@@ -47,7 +47,7 @@ test('Beta B-03 B-04 B-05 B-06 B-07 new pages render and expose required control
   await expect(page.getByTestId('workflow-catalog')).toBeVisible()
 
   // B-05: Stock detail 6 tabs
-  await open(page, '/stocks/SYNTH_0')
+  await open(page, '/stocks/00000000-0000-4000-8000-000000000000')
   const tabs = page.getByTestId('page-content').locator('[role="tab"]')
   await expect(tabs).toHaveCount(6)
   for (let i = 0; i < 6; i++) {
@@ -57,7 +57,7 @@ test('Beta B-03 B-04 B-05 B-06 B-07 new pages render and expose required control
 
   // B-06 / B-09: Backtest new page shows no-strategy guidance when empty
   await open(page, '/backtests/new')
-  await expect(page.getByTestId('backtest-new-panel').getByRole('alert')).toBeVisible()
+  await expect(page.getByTestId('backtest-new-panel').getByRole('alert').first()).toBeVisible()
 
   // B-07: Task schedules page renders and includes alert_evaluate schedule row
   await open(page, '/tasks/schedules')

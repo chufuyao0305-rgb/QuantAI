@@ -17,9 +17,14 @@ def list_portfolios(req:Request):
     def query(db,s,u):
         items=[]
         for row in db.execute(text('SELECT id,name,account_id FROM portfolios WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC,id LIMIT 20'),dict(s=s,u=u)):
-            try: portfolios.describe(db,s,u,row.id);valid=True
+            extra={}
+            try:
+                info=portfolios.describe(db,s,u,row.id);valid=True
+                extra=dict(account_name=info.get('account_name'),as_of=info.get('as_of'),equity=info.get('equity'),
+                           cash=info.get('cash'),latest_target_id=info.get('latest_target_id'),
+                           holdings_count=len(info.get('holdings') or []),price_basis=info.get('price_basis'))
             except (ValueError,OSError): valid=False
-            items.append(dict(id=str(row.id),name=row.name,account_id=str(row.account_id),integrity_valid=valid))
+            items.append(dict(id=str(row.id),name=row.name,account_id=str(row.account_id),integrity_valid=valid,**extra))
         return dict(items=items),200
     return portfolio_response(req,query)
 

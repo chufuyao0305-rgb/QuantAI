@@ -178,7 +178,7 @@ function Query({ path, api, onExpired }: Pick<Props,'api'|'onExpired'> & {path: 
   return data ? <Report data={data} api={api} onExpired={onExpired} /> : <Spin />
 }
 
-export default function DailyHistory({ snapshots, api, onExpired, space }: Props) {
+export default function DailyHistory({ snapshots, api, onExpired, space, hideWatchlists }: Props & { hideWatchlists?: boolean }) {
   const { t } = useTranslation()
   const [selection, select] = useState('')
   const [basis, setBasis] = useState('raw')
@@ -198,10 +198,10 @@ export default function DailyHistory({ snapshots, api, onExpired, space }: Props
   }
   return <>
     <Button block type="primary" disabled={!options.length} onClick={() => choose(options[0].value)}>{t('historyTitle')}</Button>
-    <Watchlists space={space} api={api} onExpired={onExpired} open={choose}
+    {!hideWatchlists && <Watchlists space={space} api={api} onExpired={onExpired} open={choose}
       options={snapshots.filter(s => s.current && s.instrument_id && s.manifest).map(s => ({
         id: s.instrument_id!, snapshot: s.id, label: s.manifest!.instrument + ' · ' + t(s.source_id),
-      }))} />
+      }))} />}
     <Drawer aria-label={t('historyTitle')} open={!!selection} onClose={() => select('')} title={t('historyTitle')} width="min(920px,100vw)"
       closeIcon={null} extra={<Button onClick={() => select('')}>{t('closeHistory')}</Button>}>
       {selection && <div className="daily-history">

@@ -92,6 +92,8 @@ def realtime_quote(req: Request, instrument_id: UUID):
     import astock_market
 
     def lookup(db, space, user):
+        if not sample_access(space):
+            return reply(req, status=404, code="REALTIME_UNAVAILABLE")
         rows = market_reference.instruments(db, space, True, include_delisted=True, identity=instrument_id)
         if not rows:
             return reply(req, status=404, code="REALTIME_UNAVAILABLE")
@@ -200,7 +202,7 @@ def create_group(req: Request, body: GroupInput):
             return reply(req, status=409, code="GROUP_EXISTS")
         audit(db, req, "watchlist_create", user, space)
         return reply(req, group, 201)
-    return authenticated(req, "watchlists", task_handler=create, permission="snapshots.manage")
+    return authenticated(req, "watchlists", task_handler=create, permission="watchlists.manage")
 
 @router.patch("/api/v1/watchlists/{group_id}")
 def rename_watchlist_group(req: Request, group_id: UUID, body: GroupInput):
@@ -214,7 +216,7 @@ def rename_watchlist_group(req: Request, group_id: UUID, body: GroupInput):
             return reply(req, status=409, code="GROUP_EXISTS")
         audit(db, req, "watchlist_rename", user, space)
         return reply(req, group)
-    return authenticated(req, "watchlists", task_handler=rename, permission="snapshots.manage")
+    return authenticated(req, "watchlists", task_handler=rename, permission="watchlists.manage")
 
 @router.delete("/api/v1/watchlists/{group_id}")
 def delete_watchlist_group(req: Request, group_id: UUID):
@@ -224,7 +226,178 @@ def delete_watchlist_group(req: Request, group_id: UUID):
             return reply(req, status=404, code="missing")
         audit(db, req, "watchlist_delete", user, space)
         return reply(req, dict(id=str(group_id), deleted=True))
-    return authenticated(req, "watchlists", task_handler=remove, permission="snapshots.manage")
+    return authenticated(req, "watchlists", task_handler=remove, permission="watchlists.manage")
+
+def _market_context(req: Request, action: str, instrument_id: UUID | None = None):
+    """Authorize and load the catalog inside the session transaction; lake work runs afterwards."""
+    import market_data
+
+    def lookup(db, space, user):
+        authorized = sample_access(space)
+        directory = market_data.catalog(db, space, authorized)
+        entry = None
+        if instrument_id is not None:
+            rows = market_reference.instruments(db, space, authorized, include_delisted=True, identity=instrument_id)
+            if not rows:
+                return reply(req, status=404, code="missing")
+            entry = dict(rows[0], lake_id=market_reference.lake_instrument_id(rows[0]["market"], rows[0]["local_symbol"]))
+        return space, authorized, directory, entry
+    return authenticated(req, action, task_handler=lookup, permission="market.read")
+
+
+def _snapshot_rows(space, authorized, directory):
+    import market_data
+
+    out = {}
+    with engine.connect() as db:
+        for entry in directory:
+            quote = bars.latest_quote(db, space, authorized, entry["instrument_id"])
+            if not quote:
+                continue
+            close, prev = float(quote["close"]), float(quote["previous_close"] or 0) or None
+            out[entry["instrument_id"]] = dict(
+                trade_date=quote["trade_date"], open=float(quote["open"]), high=float(quote["high"]),
+                low=float(quote["low"]), close=close, prev_close=prev,
+                change=round(close - prev, 4) if prev else None, return_1=close / prev - 1 if prev else None,
+                volume=market_data._num(quote["volume_shares"]), turnover=market_data._num(quote["turnover_amount"]))
+    return out
+
+
+@router.get("/api/v1/market/quotes")
+def market_quotes(req: Request, query: str = Query("", max_length=64), market: str | None = Query(None, max_length=8),
+                  board: Literal["main", "chinext", "star", "bj"] | None = None,
+                  industry: str | None = Query(None, max_length=64),
+                  sort: str = Query("turnover", max_length=32), order: Literal["asc", "desc"] = "desc",
+                  page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100),
+                  include_delisted: bool = False, exclude_st: bool = False,
+                  ids: list[UUID] | None = Query(None, max_length=100)):
+    import market_data
+
+    ctx = _market_context(req, "market_quotes")
+    if not isinstance(ctx, tuple):
+        return ctx
+    space, authorized, directory, _ = ctx
+    real = [d for d in directory if d["market"] != "SYNTH"]
+    fallback = None
+    if ids:
+        real = market_data.entries_for(space, authorized, directory, ids)
+    if not ids and not real and directory:
+        real = directory
+        fallback = _snapshot_rows(space, authorized, real[:50])
+    return reply(req, market_data.quote_table(
+        real, query=query, market=market, board=board, industry=industry, sort=sort, order=order, page=page,
+        page_size=page_size, include_delisted=include_delisted, exclude_st=exclude_st,
+        ids={str(i) for i in ids} if ids else None, fallback=fallback))
+
+
+@router.get("/api/v1/market/summary")
+def market_summary(req: Request, top_n: int = Query(10, ge=5, le=20)):
+    """Market dashboard: indices, breadth, sectors and leaderboards linked to catalog ids."""
+    import market_data
+
+    ctx = _market_context(req, "market_summary")
+    if not isinstance(ctx, tuple):
+        return ctx
+    return reply(req, market_data.overview(ctx[2], top_n=top_n))
+
+
+@router.get("/api/v1/market/resolve")
+def market_resolve(req: Request, key: str = Query(min_length=1, max_length=32)):
+    import market_data
+
+    ctx = _market_context(req, "market_resolve")
+    if not isinstance(ctx, tuple):
+        return ctx
+    entry = market_data.resolve(ctx[2], key)
+    return reply(req, entry) if entry else reply(req, status=404, code="missing")
+
+
+@router.get("/api/v1/market/stocks/{instrument_id}")
+def market_stock(req: Request, instrument_id: UUID):
+    import market_data
+
+    ctx = _market_context(req, "market_stock", instrument_id)
+    if not isinstance(ctx, tuple):
+        return ctx
+    space, authorized, directory, entry = ctx
+    body = market_data.profile(entry, directory)
+    if body["quote"]["close"] is None:
+        snap = _snapshot_rows(space, authorized, [entry]).get(entry["instrument_id"])
+        if snap:
+            body["quote"].update(snap)
+    body["live_available"] = bool(authorized and entry["lake_id"])
+    return reply(req, body)
+
+
+@router.get("/api/v1/market/stocks/{instrument_id}/kline")
+def market_kline(req: Request, instrument_id: UUID, basis: Literal["raw", "qfq", "hfq"] = "qfq",
+                 start: date | None = None, end: date | None = None):
+    import market_data
+
+    if start and end and start > end:
+        return reply(req, status=422, code="invalid")
+    ctx = _market_context(req, "market_kline", instrument_id)
+    if not isinstance(ctx, tuple):
+        return ctx
+    space, authorized, _, entry = ctx
+    key = entry["lake_id"]
+    if key:
+        data = market_data.kline(key, basis, start, end)
+        if not data["items"] and authorized and not market_data.raw_history(key):
+            if bars._fetch_on_demand_bars(key, "raw", None, None):
+                data = market_data.kline(key, basis, start, end)
+        if data["items"]:
+            return reply(req, dict(data, instrument_id=str(instrument_id)))
+    with engine.connect() as db:
+        try:
+            if not bars.has_snapshot(db, space, authorized, instrument_id):
+                return reply(req, status=404, code="missing")
+            snap = bars.history(db, space, authorized, instrument_id, None, "raw" if basis == "raw" else "br", start, end)
+            raw_last = None
+            if basis == "qfq":
+                raw = bars.history(db, space, authorized, instrument_id, None, "raw", start, end)
+                raw_last = float(raw["items"][-1]["close"]) if raw and raw["items"] else None
+        except snapshots.InvalidSample as exc:
+            return reply(req, status=409, code=str(exc))
+        except (OSError, ValueError, KeyError):
+            return reply(req, status=409, code="ARTIFACT_INVALID")
+    return reply(req, dict(market_data.snapshot_kline(snap, basis, raw_last), instrument_id=str(instrument_id)))
+
+
+@router.get("/api/v1/market/compare")
+def market_compare(req: Request, ids: list[UUID] = Query(min_length=2, max_length=6),
+                   days: int = Query(120, ge=5, le=750)):
+    import market_data
+
+    ctx = _market_context(req, "market_compare")
+    if not isinstance(ctx, tuple):
+        return ctx
+    entries = [d for d in market_data.entries_for(ctx[0], ctx[1], ctx[2], ids) if d["lake_id"]]
+    if len(entries) < 2:
+        return reply(req, status=422, code="invalid")
+    return reply(req, market_data.compare(entries, days))
+
+
+@router.get("/api/v1/market/live-quotes")
+def market_live_quotes(req: Request, ids: list[UUID] = Query(min_length=1, max_length=50)):
+    import market_data
+
+    ctx = _market_context(req, "market_live_quotes")
+    if not isinstance(ctx, tuple):
+        return ctx
+    space, authorized, directory, _ = ctx
+    if not authorized:
+        return reply(req, dict(available=False, items={}, restrictions=[]))
+    wanted = {d["instrument_id"]: d["lake_id"] for d in market_data.entries_for(space, authorized, directory, ids)
+              if d["lake_id"]}
+    try:
+        quotes = market_data.live_quotes(list(wanted.values()))
+    except (OSError, ValueError):
+        return reply(req, status=502, code="REALTIME_UNAVAILABLE")
+    import astock_market
+    return reply(req, dict(available=True, restrictions=astock_market._REALTIME_RESTRICTIONS,
+                           items={iid: quotes[k] for iid, k in wanted.items() if k in quotes}))
+
 
 @router.get("/api/v1/market/overview")
 def get_market_overview(req: Request, as_of: date | None = None, top_n: int = Query(default=15, ge=5, le=50)):
@@ -614,7 +787,7 @@ def sync_benchmark_inputs(req: Request, body: BenchmarkSyncRequest):
         end_d = body.end_date or date.today()
         start_d = end_d - timedelta(days=90)
         try:
-            daily = omd.get_benchmark_daily(body.index_code, start_d.isoformat(), end_d.isoformat(), allow_fetch=True)
+            daily = omd.refresh_benchmark_daily(body.index_code, start_d.isoformat(), end_d.isoformat())
         except Exception:
             daily = []
         res = oc.sync_benchmark_sector_inputs(

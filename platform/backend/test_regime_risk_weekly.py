@@ -260,6 +260,10 @@ def test_slow_timing_guard_pe5y_and_weekly_anchor(tmp_path):
     assert comp["floor_triggered"] is False
     assert comp["target_position_pct"] == 0.0
     assert comp["cash_buffer_ratio"] == pytest.approx(1.0)
+    assert comp["min_floor_pct"] == 0.0
+    assert comp["bound_note"] == "空仓防守"
+    assert "空仓防守" in comp["rationale"]
+    assert "25%" not in comp["rationale"]
 
     # 4) Weekly anchor stays strictly on prior ISO week (not latest mid-week bar)
     latest_dt = neu_down[-1]["date"]
@@ -276,6 +280,7 @@ def test_slow_timing_guard_pe5y_and_weekly_anchor(tmp_path):
     assert comp_up["cap_triggered"] is True
     assert comp_up["target_position_pct"] == 95.0
     assert comp_up["cash_buffer_ratio"] == pytest.approx(0.05)
+    assert comp_up["bound_note"] == "保留5%现金缓冲"
 
 
 def test_build_slow_timing_schedule_and_dsl_backtest_comparison():

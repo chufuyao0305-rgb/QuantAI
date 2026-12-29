@@ -33,7 +33,7 @@ export function CompareModals({
   onOpenVersion,
   onDownloadReport,
 }: Props) {
-  const { t } = useCompareLabels()
+  const { t, tf } = useCompareLabels()
 
   return (
     <>
@@ -45,7 +45,7 @@ export function CompareModals({
           onCancel={onCloseReport}
           footer={<Button onClick={onCloseReport}>{t('m3bClose')}</Button>}
         >
-          <Alert type="warning" showIcon message={t('m3bHint')} />
+          <Alert type="info" showIcon message={tf('bt.compareHint')} />
           <p className="qa-dim formal-note" style={{ marginTop: 8 }}>
             {t('m3bShort')}
           </p>
@@ -144,7 +144,7 @@ export function CompareModals({
           onCancel={onCloseDetail}
           footer={<Button onClick={onCloseDetail}>{t('m3bClose')}</Button>}
         >
-          <Alert type="warning" showIcon message={t('m3bHint')} />
+          <Alert type="info" showIcon message={tf('bt.compareHint')} />
           <pre className="formal-pre" style={{ maxHeight: 500, marginTop: 10 }}>
             {JSON.stringify(detail, null, 2)}
           </pre>

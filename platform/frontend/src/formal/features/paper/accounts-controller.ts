@@ -21,10 +21,13 @@ export function usePaperAccountsController() {
   const [items, setItems] = useState<PaperAccountListItem[]>()
   const [pitDatasets, setPitDatasets] = useState<{ id: string; start_date: string; end_date: string; instrument_count: number }[]>([])
   const [pitDatasetId, setPitDatasetId] = useState('')
+  const [mode, setMode] = useState<'replay' | 'forward'>('forward')
+  const [useSynthetic, setUseSynthetic] = useState(false)
+  const [performance, setPerformance] = useState<{ risk?: { drawdown?: string; equity?: string }; fill_count?: number }>()
   const [revision, refresh] = useState(0)
   const [ruleName, setRuleName] = useState('')
-  const [rate, setRate] = useState('0.001')
-  const [minimum, setMinimum] = useState('1')
+  const [rate, setRate] = useState('0.0003')
+  const [minimum, setMinimum] = useState('5')
   const [participation, setParticipation] = useState('0.1')
   const [name, setName] = useState('')
   const [initial, setInitial] = useState('100000')
@@ -75,6 +78,7 @@ export function usePaperAccountsController() {
         setItems(a.items)
         setPitDatasets(p.items)
         setPitDatasetId((prev) => prev || p.items[0]?.id || '')
+        if (!p.items.length) setUseSynthetic(true)
       })
       .catch((e) => {
         if (active) fail(e)
@@ -93,6 +97,9 @@ export function usePaperAccountsController() {
     setSymbol((prev) => (prev && a.bars.some((b) => b.instrument_id === prev) ? prev : a.bars[0]?.instrument_id ?? ''))
     setEntries(l.items)
     setCursor(l.next_cursor)
+    api<{ risk?: { drawdown?: string; equity?: string }; fill_count?: number }>('paper-accounts/' + id + '/performance')
+      .then(setPerformance)
+      .catch(() => setPerformance(undefined))
     return a
   }
 
@@ -102,11 +109,13 @@ export function usePaperAccountsController() {
       setEntries([])
       setCursor(null)
       setTask(undefined)
+      setPerformance(undefined)
       return
     }
     let active = true
     setDetailLoading(true)
     setError('')
+    setPerformance(undefined)
     Promise.all([
       api<PaperAccount>('paper-accounts/' + accountId),
       api<{ items: PaperEntry[]; next_cursor: number | null }>('paper-accounts/' + accountId + '/ledger'),
@@ -118,6 +127,13 @@ export function usePaperAccountsController() {
         setEntries(l.items)
         setCursor(l.next_cursor)
         setDetailLoading(false)
+        api<{ risk?: { drawdown?: string; equity?: string }; fill_count?: number }>('paper-accounts/' + accountId + '/performance')
+          .then((p) => {
+            if (active) setPerformance(p)
+          })
+          .catch(() => {
+            if (active) setPerformance(undefined)
+          })
       })
       .catch((e) => {
         if (!active) return
@@ -190,7 +206,11 @@ export function usePaperAccountsController() {
 
   async function create() {
     const body: Record<string, unknown> = { name, initial_cash: initial, rule_id: rule }
-    if (pitDatasetId) body.pit_dataset_id = pitDatasetId
+    if (!useSynthetic) {
+      if (!pitDatasetId) throw 'paperError'
+      body.pit_dataset_id = pitDatasetId
+      body.mode = mode
+    }
     const signature = 'account:' + JSON.stringify(body)
     await action(async () => {
       const a = await api<PaperAccount>('paper-accounts', body, key(signature))
@@ -310,6 +330,11 @@ export function usePaperAccountsController() {
     pitDatasets,
     pitDatasetId,
     setPitDatasetId,
+    mode,
+    setMode,
+    useSynthetic,
+    setUseSynthetic,
+    performance,
     account,
     symbol,
     setSymbol,

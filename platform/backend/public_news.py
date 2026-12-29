@@ -16,7 +16,9 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 MAX_BYTES = 4 * 1024 * 1024
 MAX_ITEMS = 50
 MAX_BATCH_CODES = 50
-SUMMARY_CHARS = 200
+# Flash bodies run to a few hundred characters (sample of 60 CLS/WSCN items: max 341); the bound only guards
+# against unexpectedly long upstream text.
+SUMMARY_CHARS = 800
 LEAD_CHARS = 60
 TZ = timezone(timedelta(hours=8))
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"

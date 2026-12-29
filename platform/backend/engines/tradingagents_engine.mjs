@@ -27,6 +27,8 @@ for(const entry of tree){
 const outputLimit=Number(process.argv[2] || 512);
 assert.ok(Number.isInteger(outputLimit) && outputLimit>=64 && outputLimit<=4096);
 assert.ok(process.argv[3], 'Evidence file is required');
+const requestedLanguage = process.argv[4] === 'en' ? 'en' : process.argv[4] === 'zh' ? 'zh' : null;
+const blindEval = process.argv[5] === 'blind';
 const version = JSON.parse(await readFile(join(upstream, 'package.json'), 'utf8')).version;
 const evidence = JSON.parse(await readFile(process.argv[3],'utf8'));
 const workflowPrompt = evidence?.kind === 'workflow_prompt' ? evidence.prompt : null;
@@ -46,8 +48,24 @@ if(jointEvidence){
 if (workflowPrompt !== null) {
   assert.ok(typeof workflowPrompt === 'string' && Buffer.byteLength(workflowPrompt) <= 16000);
 }
+const languageInstruction = requestedLanguage === 'en'
+  ? ' Write key_risks and assessment in English.'
+  : requestedLanguage === 'zh'
+    ? ' Write key_risks and assessment in Simplified Chinese.'
+    : '';
+const promptEvidence = jointEvidence && blindEval
+  ? (() => {
+      const cloned = { ...evidence };
+      // 双盲去锚定：剥离量化排名、分数与立场，避免 LLM 迎合量化结论；哈希仍基于原始 evidence.json
+      delete cloned.quant_context;
+      return cloned;
+    })()
+  : evidence;
 const question = workflowPrompt ?? (jointEvidence
-  ? 'Analyze the supplied daily bars and read-only quant_context (never alter quant numbers) and return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Independently score ai_score (0-100 number), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief strings), and write a concise assessment (under 100 words) explaining agreement or divergence with quant_context based strictly on the supplied evidence. ' + JSON.stringify({...jointTemplate, label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', ai_score: 65, confidence: 'medium', key_risks: ['<brief risk>'], assessment: '<concise evidence-based observation under 100 words>'}) + '\nEvidence: ' + JSON.stringify(evidence)
+  ? (blindEval
+      ? 'Independently evaluate this stock strictly using the supplied daily bars and PIT evidence_bundle (technical summary, valuation, quarterly fundamentals, anomaly flags, industry, and recent news if present). No quant score or rank is provided — form an unbiased independent view. Return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Score ai_score (0-100 number; focus on risk flags, earnings quality, cash flow, valuation, and trend), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief evidence-backed risk strings), and write a concise assessment (under 100 words) strictly citing supplied facts.'
+      : 'Analyze the supplied daily bars, optional PIT evidence_bundle, and read-only quant_context (never alter quant numbers) and return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Independently score ai_score (0-100 number), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief strings), and write a concise assessment (under 100 words) explaining agreement or divergence with quant_context based strictly on the supplied evidence.')
+    + languageInstruction + ' ' + JSON.stringify({...jointTemplate, label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', ai_score: 65, confidence: 'medium', key_risks: ['<brief risk>'], assessment: '<concise evidence-based observation under 100 words>'}) + '\nEvidence: ' + JSON.stringify(promptEvidence)
   : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Reply in the requested language. ' + JSON.stringify(evidence));
 const endpoint = deepseekBaseURL();
 const nativeFetch = globalThis.fetch;

@@ -37,6 +37,8 @@ MONEYFLOW_COLUMNS = [
     "main_net_wan",
     "chg_5d_pct",
     "chg_20d_pct",
+    "mcap_yi",
+    "float_mcap_yi",
     "source",
 ]
 
@@ -93,17 +95,48 @@ def _write_parquet(path: Path, columns: list[str], rows: list[dict]) -> int:
     return len(rows)
 
 
+def _snapshot_matches_session(rows_raw: list[dict], session: date) -> bool:
+    """True when the live snapshot still shows the closes of the given published session."""
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    if not 0 <= (today - session).days <= 15:
+        return False
+    path = pit_lake.lake_root() / "bars" / f"_tdx_day_{session.strftime('%Y%m%d')}.parquet"
+    if not path.exists():
+        return False
+    table = pq.read_table(path, columns=["instrument_id", "close"]).to_pydict()
+    closes = dict(zip(table["instrument_id"], table["close"]))
+    compared = matched = 0
+    for r in rows_raw:
+        ref = _num(closes.get(r.get("instrument_id")))
+        px = _num(r.get("price"))
+        if not ref or not px or r.get("suspended"):
+            continue
+        compared += 1
+        matched += abs(ref - px) <= 0.0051
+    return compared > 0 and matched / compared >= 0.98
+
+
 def sync_daily_moneyflow(trade_date: date | None = None) -> dict[str, Any]:
-    """Capture today's full-market money-flow & turnover snapshot into an immutable daily partition."""
+    """Capture the full-market money-flow & turnover snapshot into the session it actually describes."""
     import astock_market
+    import pit_lake_engine
 
     now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
-    target = trade_date or now_cn.date()
-    # PIT guard: never stamp live snapshot onto a historical date earlier than today unless explicitly matching latest TDX day on weekend.
-    if target > now_cn.date():
+    if trade_date and trade_date > now_cn.date():
         raise ValueError("FUTURE_TRADE_DATE")
-
+    latest = pit_lake_engine._latest_tdx_day(pit_lake.lake_root() / "bars")
+    target = trade_date or latest
+    if target is None:
+        raise ValueError("MONEYFLOW_SESSION_UNAVAILABLE")
     rows_raw = astock_market.market_snapshot("all")
+    # PIT guard: only stamp the snapshot onto the session whose published closes it matches.
+    if target != latest or not _snapshot_matches_session(rows_raw, target):
+        raise ValueError("MONEYFLOW_SESSION_MISMATCH")
+    written = save_moneyflow_snapshot(rows_raw, target)
+    return dict(trade_date=target.isoformat(), rows_written=written, source="tencent_market_snapshot")
+
+
+def save_moneyflow_snapshot(rows_raw: list[dict], target: date) -> int:
     out_rows: list[dict] = []
     td_iso = target.isoformat()
     for r in rows_raw:
@@ -122,10 +155,11 @@ def sync_daily_moneyflow(trade_date: date | None = None) -> dict[str, Any]:
             main_net_wan=_num(r.get("main_net_wan")),
             chg_5d_pct=_num(r.get("chg_5d_pct")),
             chg_20d_pct=_num(r.get("chg_20d_pct")),
+            mcap_yi=_num(r.get("mcap_yi")),
+            float_mcap_yi=_num(r.get("float_mcap_yi")),
             source="tencent_market_snapshot",
         ))
-    written = _write_parquet(_mf_path(target), MONEYFLOW_COLUMNS, out_rows)
-    return dict(trade_date=td_iso, rows_written=written, source="tencent_market_snapshot")
+    return _write_parquet(_mf_path(target), MONEYFLOW_COLUMNS, out_rows)
 
 
 def _em_exchange_from_code(code6: str, market_str: str | None = None) -> str | None:
@@ -133,6 +167,8 @@ def _em_exchange_from_code(code6: str, market_str: str | None = None) -> str | N
     if len(c) != 6 or not c.isdigit():
         return None
     m = str(market_str or "").upper()
+    if c.startswith("92"):
+        return "BJ"
     if "SH" in m or c[0] in ("6", "9"):
         return "SH"
     if "BJ" in m or c[0] in ("4", "8") or c.startswith("92"):
@@ -140,7 +176,7 @@ def _em_exchange_from_code(code6: str, market_str: str | None = None) -> str | N
     return "SZ"
 
 
-def sync_margin_data(trade_date: date | None = None, *, max_pages: int = 12) -> dict[str, Any]:
+def sync_margin_data(trade_date: date | None = None, *, max_pages: int = 20) -> dict[str, Any]:
     """Fetch latest A-share stock-level margin financing & securities lending data from Eastmoney."""
     params_base: dict[str, Any] = {
         "reportName": "RPTA_WEB_RZRQ_GGMX",
@@ -231,6 +267,40 @@ def read_latest_moneyflow(as_of: str | None = None) -> dict[str, dict]:
         return {str(r["instrument_id"]): r for r in rows if r.get("instrument_id")}
     except Exception:
         return {}
+
+
+def read_latest_margin(as_of: str | None = None) -> dict[str, dict]:
+    """Return instrument_id -> latest margin-trading row on or before `as_of`."""
+    files = _recent_files("_margin_", as_of, 1)
+    if not files:
+        return {}
+    try:
+        return {str(r["instrument_id"]): r for r in pq.read_table(files[-1]).to_pylist() if r.get("instrument_id")}
+    except Exception:
+        return {}
+
+
+def _recent_files(prefix: str, as_of: str | None, limit: int) -> list[Path]:
+    d = pit_lake.lake_root() / "moneyflow"
+    if not d.exists():
+        return []
+    target = as_of.replace("-", "")[:8] if as_of else "99999999"
+    files = sorted(p for p in d.glob(f"{prefix}*.parquet") if len(p.stem) == len(prefix) + 8 and p.stem[-8:] <= target)
+    return files[-limit:]
+
+
+def read_instrument_history(instrument_id: str, as_of: str, limit: int = 20) -> dict[str, list[dict]]:
+    """Recent money-flow and margin rows for one instrument up to `as_of`, newest first."""
+    out: dict[str, list[dict]] = {}
+    for key, prefix in (("moneyflow", "_mf_"), ("margin", "_margin_")):
+        rows: list[dict] = []
+        for p in reversed(_recent_files(prefix, as_of, limit)):
+            try:
+                rows.extend(pq.read_table(p, filters=[("instrument_id", "=", instrument_id)]).to_pylist())
+            except Exception:
+                continue
+        out[key] = rows
+    return out
 
 
 def status() -> dict[str, Any]:

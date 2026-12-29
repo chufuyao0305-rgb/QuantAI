@@ -36,11 +36,13 @@ GET /alerts（支持unacknowledged/before/limit）及/{id}给值/阈值/时点/�
 
 ## M4-B 组合与再平衡（2026-12-15）
 
-均带/api/v1；portfolios.manage仅admin/researcher，组合、账户、计划与研究源按当前工作区/本人隔离。POST /portfolios接受name、account_id与Idempotency-Key；GET集合最多本人20项并返回integrity_valid；GET /portfolios/{id}读绑定与最新目标ID。
+均带/api/v1；portfolios.manage仅admin/researcher，组合、账户、计划与研究源按当前工作区/本人隔离。POST /portfolios接受name、account_id与Idempotency-Key；GET集合最多本人20项并返回integrity_valid，以及绑定账户名称、as_of、权益、现金、持仓数、价格口径与最新目标ID。GET /portfolios/{id}读绑定账户时点、净值、现金、持仓与最新目标ID。
 
-POST /portfolios/{id}/targets接受parent_version_id、weights（SYNTH_0—3、正权重最多6位小数，总和≤1，空表示全现金）、max_weight（默认0.6）、max_turnover（默认1，最大2）、可选source_draft_id/excluded_instruments/acknowledge_cross_dataset与幂等键。第一个版本无父，其后必须最新父；不同输入同键409。GET同集合最多50版本及integrity_valid，GET /portfolio-targets/{id}重验不可变配置、直接父SHA和草稿来源。源采用项必须是原草稿子集，未采用项显式排除；跨数据集必须确认，未来日期在计划中阻塞执行。
+POST /portfolios/{id}/targets接受parent_version_id、weights（绑定账户可交易标的：SYNTH_0—3 或 CN:SH/SZ/BJ 代码；正权重最多6位小数，总和≤1，空表示全现金）、max_weight（默认0.6）、max_turnover（默认1，最大2）、可选source_draft_id/excluded_instruments/acknowledge_cross_dataset与幂等键。第一个版本无父，其后必须最新父；不同输入同键409。GET同集合最多50版本及integrity_valid，GET /portfolio-targets/{id}重验不可变配置、直接父SHA和草稿来源。源采用项必须是原草稿子集，未采用项显式排除；跨数据集必须确认，未来日期在计划中阻塞执行。
 
-POST /portfolios/{id}/plans接受target_version_id、expected_session、expected_ledger_sha256及幂等键，拒绝待推进/开放委托/错误状态；冻结当前收盘价、权益/持仓、规则/快照/账本、具体版本。返回按100股向下取整的差额、费用预留、换手、当前已知量参考和阻塞原因，不创建委托。GET同集合limit默认20/最多50、before UUID，返回next_cursor/完整性/动态状态；GET /rebalance-plans/{id}、GET /{id}/export返回同一可复核报告/摘要/来源/回执，JSON下载no-store并审计。
+POST /portfolios/{id}/plans接受target_version_id、expected_session、expected_ledger_sha256及幂等键，拒绝待推进/开放委托/错误状态；冻结当前收盘价、权益/持仓、规则/快照/账本、具体版本。返回按100股向下取整的差额、费用预留、换手、当前已知量容量和阻塞原因，不创建委托。买入预留只对照当前可用现金，不得计入尚未成交的卖出回款；新计划报告写入 sell_proceeds_pending 与算法 close-weight-lot-floor-cash-reserve-v2。建议股数超过参与率容量记 PORTFOLIO_CAPACITY_LIMIT 并阻塞。缺少 sell_proceeds_pending 的历史冻结计划按 v1 报告重建校验，保持可读。GET同集合limit默认20/最多50、before UUID，返回next_cursor/完整性/动态状态；GET /rebalance-plans/{id}、GET /{id}/export返回同一可复核报告/摘要/来源/回执，JSON下载no-store并审计。
+
+GET /portfolios/{id}/risk、/optimize、/attribution 使用绑定模拟账户冻结快照，行情截断到账户 as_of，价格口径与账户一致。风险默认按当前持仓权重，同时返回目标权重假想组合与偏离；无持仓且无目标时不编造等权。收益样本少于20日不年化收益/夏普。优化沿用研究目标权重，样本不足30个收益日返回409。
 
 POST /rebalance-plans/{id}/confirm接受plan_sha256与Idempotency-Key。须仍为ready，账户变化/既有委托/推进中拒绝。整批原子调用M4-A委托服务，绑定UUID5(plan,instrument)客户键，每计划最多一次确认；不同重放键也绑定原计划，跨计划同键409。成功201，幂等重放200；仅预留，不撮合。后续用既有paper会话接口推进。状态ready/blocked/stale/no_changes/confirmed；不可见404、角色403、权重/源选择边界422，其他冲突/完整性409。无任意报价/历史日期注入字段。
 
@@ -48,9 +50,9 @@ POST /rebalance-plans/{id}/confirm接受plan_sha256与Idempotency-Key。须仍�
 
 均带/api/v1前缀、会话/工作区/CSRF保护。paper.manage仅admin/researcher且账户私有；paper.rules.manage仅admin。GET/POST /paper-rules列出最近50不可变版本/创建版本，配置fee_rate（0—0.01）、minimum_fee（0—100）、participation（0.01—0.5），固定100股、T+1、CNY、撮合算法和限制。无旧规则更新接口。
 
-POST /paper-accounts接受name、rule_id、initial_cash（1000—10000000）、seed（0—100000整数）与Idempotency-Key，保存冻结合成快照，初始位于会话0收盘；同键同输入复用、不同输入409。GET集合limit默认20/最多50、before UUID，返回integrity_valid/next_cursor。GET /paper-accounts/{id}返回现金/预留/可用/收盘权益、持仓/可卖/卖出预留、最近50委托、当日合成bar、规则/快照/账本摘要及pending_task_id；不返回未来bar。
+POST /paper-accounts接受name、rule_id、initial_cash（1000—10000000）、seed（0—100000整数）、可选 pit_dataset_id、max_sessions 与 mode（replay/forward，缺省 replay）及Idempotency-Key。合成账户保存冻结样本并位于会话0；PIT 账户按不复权日线建账。前瞻模式从最后交易日开账，同步后续行情不改变审计摘要。同键同输入复用、不同输入409。GET集合limit默认20/最多50、before UUID，返回integrity_valid/next_cursor。GET /paper-accounts/{id}返回现金/预留/可用/收盘权益、全市场 positions、非零 holdings、tradable、最近50委托、当日bar、规则/快照/账本摘要、mode/price_basis及pending_task_id；不返回未来bar。GET /{id}/performance 与 /{id}/risk 返回净值、回撤、成交与公司行动。POST /{id}/sync 仅前瞻账户可追加后续交易日。
 
-POST /paper-accounts/{id}/orders接受instrument（SYNTH_0—3）、side（buy/sell）、quantity（100—100000且100倍数）、limit_price（正数至10000，最多4位小数）、tif（DAY/GTC）与Idempotency-Key（作为client_order_id），提交原子预留。GET同路径按before sequence及limit分页。POST /orders/{order_id}/cancel接受空对象，只释放未成交部分；已撤重复200，其余终态409。价格/日期/任意行情输入等额外字段422。
+POST /paper-accounts/{id}/orders接受instrument（SYNTH_0—3 或 CN:SH/SZ/BJ 代码）、side（buy/sell）、quantity（100—100000且100倍数）、limit_price（正数至100000，最多4位小数）、tif（DAY/GTC）与Idempotency-Key（作为client_order_id），提交原子预留。PIT 账户提交时拒绝停牌、ST 买入和超出涨跌停的限价；v2 规则下未成交卖单的预估回款计入买入可用资金。GET同路径按before sequence及limit分页。POST /orders/{order_id}/cancel接受空对象，只释放未成交部分；已撤重复200，其余终态409。价格/日期/任意行情输入等额外字段422。
 
 POST /paper-accounts/{id}/steps接受expected_session及Idempotency-Key，创建既有paper_step任务，只处理下一会话。待推进期间禁止订单修改；不同key并发推进409，旧键重投仍返回原任务。通用/tasks的详情、事件、取消和租约恢复适用；无自动重复下单或手工历史重定价。末会话关闭时剩余GTC也失效。
 
@@ -83,6 +85,20 @@ POST /backtest-comparisons接受2—8个有序runs[{kind,run_id}]与Idempotency-
 - GET /api/v1/watchlists 返回 workspace_id 与个人分组 items。每组有 id、name 和成员 items。每个成员含 instrument_id、local_symbol、market、note、etag、quote。quote 复用最近日线的原价字段、日期、来源、币种和快照 ID。无有效报价时为 null，已失去来源授权的证券不返回。
 - POST /api/v1/watchlists 接收 name（去除两端空白后非空，原输入最多 64 字符）和可选 workspace_id 校验，创建成功 201，同名 409 GROUP_EXISTS。
 - PUT /api/v1/watchlists/{id}/items/{instrument_id} 接收 note（最多 500 字符，默认空）。首次加入无需版本，成功返回 200 和 ETag。相同内容重发不重复插入。修改现有备注或 DELETE 同路径移除现有成员须携带 If-Match，值为带双引号的成员 etag。版本冲突返回 409 VERSION_CONFLICT，移除成功或已不存在返回 204。
+
+D-058（2026-12-29）更新：读取为 `market.read`，分组与成员写入改为 `watchlists.manage`（admin、researcher）。成员新增 name、industry、lake_id、added_at；quote 优先取较新的 PIT 数据湖日线或冻结快照，不发起网络抓取。
+
+## 市场行情接口（2026-12-29，D-058）
+
+均需 `market.read`。收盘行情来自 PIT 数据湖，restrictions 为 `scraped_public_unlicensed`、`personal_only`。
+
+- GET /api/v1/market/quotes：query、market、board、industry、sort、order、page、page_size（≤100）、include_delisted、exclude_st、ids（≤100）。服务端筛选、排序（空值置后）与分页。
+- GET /api/v1/market/summary?top_n=5..20：指数、市场广度、行业板块、涨跌与成交榜、资金流与两融汇总。
+- GET /api/v1/market/resolve?key=：将 `CN:SH:600519`、`600519.SH` 或唯一代码解析为工作区 instrument_id。
+- GET /api/v1/market/stocks/{instrument_id}：报价、生命周期、截面分位、估值历史、PIT 财报、资金流、两融与同行业个股。
+- GET /api/v1/market/stocks/{instrument_id}/kline?basis=qfq|hfq|raw&start&end：本地复权日线及除权、代码变更事件。
+- GET /api/v1/market/compare?ids=（2–6）&days=5..750：后复权相对收益。
+- GET /api/v1/market/live-quotes?ids=（≤50）：按需批量报价，仅授权工作区可用。
 
 ## M1 历史日线（2026-12-13）
 

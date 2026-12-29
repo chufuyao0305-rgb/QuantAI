@@ -76,6 +76,30 @@ def list_strategy_deployment_runs(req: Request, deployment_id: UUID):
             return reply(req, status=404, code=str(error))
     return authenticated(req, 'strategy_deployment_runs', task_handler=lookup, permission='strategies.read')
 
+@router.get('/api/v1/strategies/{strategy_id}')
+def get_strategy(req: Request, strategy_id: UUID):
+    import strategies
+    def lookup(db, space, user):
+        row = strategies.get(db, space, strategy_id)
+        if row is None:
+            return reply(req, status=404, code='STRATEGY_MISSING')
+        return reply(req, row)
+    return authenticated(req, 'strategy_read', task_handler=lookup, permission='strategies.read')
+
+@router.post('/api/v1/strategies/{strategy_id}/copies')
+def copy_strategy(req: Request, strategy_id: UUID, body: dict | None = None):
+    import strategies
+    def save(db, space, user):
+        try:
+            row, created = strategies.copy_strategy(db, space, user, strategy_id, (body or {}).get('name'))
+        except ValueError as error:
+            code = str(error)
+            return reply(req, status=404 if code == 'STRATEGY_MISSING' else 422, code=code)
+        if created:
+            audit(db, req, 'strategy_copied', user, space)
+        return reply(req, row, 201 if created else 200)
+    return authenticated(req, 'strategy_copy', task_handler=save, permission='strategies.manage')
+
 @router.post('/api/v1/strategies')
 def create_strategy(req: Request, body: strategies.Strategy):
     import strategies
@@ -124,13 +148,11 @@ def compare_strategy_regime_timing(req: Request, strategy_id: UUID, body: dict |
     symbols = [str(s).strip() for s in (payload.get('symbols') or []) if str(s).strip()] or None
 
     def run_cmp(db, space, user):
-        row = db.execute(
-            text("SELECT id, name, kind, params FROM strategies WHERE id=:id AND workspace_id=:s"),
-            dict(id=strategy_id, s=space),
-        ).first()
+        import strategies as strategies_mod
+        row = strategies_mod.get(db, space, strategy_id)
         if not row:
             return reply(req, status=404, code='STRATEGY_NOT_FOUND')
-        if row.kind != 'dsl_rules':
+        if row['kind'] != 'dsl_rules':
             return reply(req, status=409, code='REGIME_TIMING_COMPARE_DSL_ONLY')
         if not start_date or not end_date:
             import pit_lake_reference
@@ -146,7 +168,7 @@ def compare_strategy_regime_timing(req: Request, strategy_id: UUID, body: dict |
             days = sorted({str(b['date'])[:10] for b in (dataset.get('bars') or [])})
             sched = market_regime.build_slow_timing_schedule(days)
             res = market_regime.compare_dsl_regime_timing(
-                dict(kind=row.kind, params=row.params),
+                dict(kind=row['kind'], params=row['params']),
                 dataset,
                 initial_cash=initial_cash,
                 regime_timing_schedule=sched,
@@ -155,8 +177,8 @@ def compare_strategy_regime_timing(req: Request, strategy_id: UUID, body: dict |
             return reply(req, status=409, code=str(err))
         audit(db, req, 'strategy_regime_timing_compare', user, space)
         return reply(req, dict(
-            strategy_id=str(row.id),
-            strategy_name=row.name,
+            strategy_id=str(row['id']),
+            strategy_name=row['name'],
             start_date=sd,
             end_date=ed,
             universe_size=universe_size,
@@ -188,9 +210,16 @@ def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = 
     def submit(db, space, user):
         try:
             if body.strategy_version_id:
-                if strategy_versions.get(db,space,body.strategy_version_id)['config']['kind']!='close_momentum':
+                version = strategy_versions.get(db,space,body.strategy_version_id)
+                kind = version['config']['kind']
+                if body.engine in ('pit', 'pit_lake'):
+                    task, created = backtests.submit(
+                        db, space, user, idempotency_key, version['family_id'], body.engine,
+                        body.pit_dataset_id, body.lake_config, strategy_version_id=body.strategy_version_id)
+                elif kind != 'close_momentum':
                     return reply(req,status=422,code='STRATEGY_TYPE_MISMATCH')
-                task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,body.engine)
+                else:
+                    task,created=versioned_runs.submit(db,space,user,idempotency_key,body.strategy_version_id,body.engine)
             else:
                 task, created = backtests.submit(db, space, user, idempotency_key, body.strategy_id, body.engine, body.pit_dataset_id, body.lake_config)
         except ValueError as error:
@@ -202,7 +231,10 @@ def submit_backtest(req: Request, body: BacktestSubmit, idempotency_key: UUID = 
 @router.get('/api/v1/backtests')
 def list_backtests(req: Request):
     def lookup(db, space, user):
-        return reply(req, dict(items=tasks.read(db, space, user, operation='backtest')))
+        import backtests
+        items = tasks.read(db, space, user, operation='backtest')
+        context = backtests.input_context(db, space, user, [r['task_id'] for r in items])
+        return reply(req, dict(items=[dict(r, **context.get(r['task_id'], {})) for r in items]))
     return authenticated(req, 'backtest_list', task_handler=lookup, permission='backtests.submit')
 
 @router.post('/api/v1/screens')
@@ -222,6 +254,23 @@ def list_screens(req: Request):
     def lookup(db, space, user):
         return reply(req, dict(items=tasks.read(db, space, user, operation='screen')))
     return authenticated(req, 'screen_list', task_handler=lookup, permission='screens.submit')
+
+@router.get('/api/v1/screens/meta')
+def read_screen_meta(req: Request, as_of: str | None = Query(None, pattern=r'^\d{4}-\d{2}-\d{2}$')):
+    import screens as screens_mod
+    def lookup(db, space, user):
+        return reply(req, screens_mod.lake_meta(as_of=as_of))
+    return authenticated(req, 'screen_meta', task_handler=lookup, permission='screens.submit')
+
+@router.post('/api/v1/screens/preview')
+def preview_screen(req: Request, body: screens.Screen):
+    import screens as screens_mod
+    def run_preview(db, space, user):
+        try:
+            return reply(req, screens_mod.preview(db, space, body))
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+    return authenticated(req, 'screen_preview', task_handler=run_preview, permission='screens.submit')
 
 @router.get('/api/v1/datasets')
 def list_datasets(req: Request):
@@ -582,7 +631,8 @@ def synthesize_strategies_rebalance(req: Request, body: dict | None = None):
     payload = body if isinstance(body, dict) else {}
     def run(db, space, user):
         as_of = payload.get('as_of')
-        top_n = max(1, min(int(payload.get('top_n', 10)), 30))
+        raw_top = payload.get('top_n')
+        top_n = None if raw_top is None else max(1, min(int(raw_top), 30))
         universe_size = max(30, min(int(payload.get('universe_size', 200)), 1000))
         strategy_signals = list(payload.get('strategy_signals') or [])
         strategy_weights = payload.get('strategy_weights') or []
@@ -687,19 +737,34 @@ def list_fundamental_anomalies(
     return authenticated(req, 'fundamental_anomalies_scan', task_handler=lookup, permission='strategies.read')
 
 
+class FundamentalCompareRequest(BaseModel, extra='forbid'):
+    instruments: list[str] = Field(min_length=2, max_length=6)
+    as_of: str | None = Field(default=None, pattern=r'^\d{4}-\d{2}-\d{2}$')
+    include_ai_summary: bool = False
+
+
 @router.post('/api/v1/fundamentals/compare')
-def compare_fundamentals(req: Request, body: dict | None = None):
+def compare_fundamentals(req: Request, body: FundamentalCompareRequest):
     import fundamental_anomalies
-    payload = body if isinstance(body, dict) else {}
     def run(db, space, user):
-        insts = payload.get('instruments') or []
-        as_of = payload.get('as_of')
-        include_ai = bool(payload.get('include_ai_summary', False))
+        # NOTE: 确定性财务对比沿用读权限，但开启 DeepSeek AI 点评会产生真实模型费用，
+        # 必须额外校验当前用户在工作区拥有 AI 提交权限（analyses.submit 或 joint.manage）。
+        if body.include_ai_summary:
+            perms = set(db.scalars(
+                text(
+                    "SELECT rp.permission FROM memberships m "
+                    "JOIN role_permissions rp ON rp.role=m.role "
+                    "WHERE m.workspace_id=:space AND m.user_id=:user AND m.active"
+                ),
+                dict(space=space, user=user),
+            ).all())
+            if not (perms & {'analyses.submit', 'joint.manage'}):
+                return reply(req, status=403, code='forbidden')
         try:
             out = fundamental_anomalies.compare_instruments_fundamentals(
-                insts,
-                as_of=as_of,
-                include_ai_summary=include_ai,
+                body.instruments,
+                as_of=body.as_of,
+                include_ai_summary=body.include_ai_summary,
                 db=db,
                 space=space,
                 user=user,

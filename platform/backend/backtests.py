@@ -6,19 +6,63 @@ from sqlalchemy import text
 import synthetic_universe
 
 
-def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=None, lake_config=None):
-    if engine not in ("baseline", "qlib", "pit", "pit_lake"):
-        raise ValueError("INVALID_ENGINE")
+def input_context(db, space, user, task_ids):
+    """Read run settings in one owner-scoped query; prefer frozen strategy metadata."""
+    if not task_ids:
+        return {}
+    rows = db.execute(text("""
+        SELECT b.task_id,b.strategy_id,b.config,s.name,s.kind,s.params,
+               v.ordinal,v.config AS version_config
+        FROM backtests b JOIN tasks t ON t.id=b.task_id
+        JOIN strategies s ON s.id=b.strategy_id AND s.workspace_id=t.workspace_id
+        LEFT JOIN strategy_versions v ON v.id=CAST(b.config->>'strategy_version_id' AS uuid)
+            AND v.workspace_id=t.workspace_id AND v.family_id=b.strategy_id
+        WHERE t.workspace_id=:space AND t.owner_id=:user AND t.id=ANY(CAST(:ids AS uuid[]))
+    """), dict(space=space, user=user, ids=task_ids))
+    result = {}
+    for row in rows:
+        frozen = row.version_config or {}
+        result[str(row.task_id)] = dict(
+            strategy_id=str(row.strategy_id), config=row.config,
+            strategy_name=frozen.get('name', row.name), strategy_kind=frozen.get('kind', row.kind),
+            strategy_params=frozen.get('params', row.params), strategy_ordinal=row.ordinal,
+        )
+    return result
+
+
+def _resolve_strategy(db, space, strategy_id, strategy_version_id=None):
+    version = None
+    if strategy_version_id is not None:
+        import strategy_versions
+        version = strategy_versions.get(db, space, strategy_version_id)
+        strategy_id = version['family_id']
     row = db.execute(text("""SELECT id,kind,params,provenance FROM strategies WHERE workspace_id=:space AND id=:id"""),
                      dict(space=space, id=strategy_id)).first()
     if row is None:
         raise ValueError('STRATEGY_MISSING')
+    if version is None:
+        latest = db.execute(text("""SELECT * FROM strategy_versions WHERE family_id=:id AND workspace_id=:space
+                                    ORDER BY ordinal DESC LIMIT 1"""), dict(id=strategy_id, space=space)).first()
+        if latest is not None:
+            import strategy_versions
+            version = strategy_versions.serialize(latest)
+    kind = (version or {}).get('config', {}).get('kind', row.kind)
+    params = (version or {}).get('config', {}).get('params', row.params)
+    provenance = (version or {}).get('config', {}).get('provenance', row.provenance)
+    return row, version, kind, params, provenance
+
+
+def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=None, lake_config=None, strategy_version_id=None):
+    if engine not in ("baseline", "qlib", "pit", "pit_lake"):
+        raise ValueError("INVALID_ENGINE")
+    row, version, kind, params, provenance = _resolve_strategy(db, space, strategy_id, strategy_version_id)
+    strategy_id = row.id
     if pit_dataset_id is not None and engine != 'pit':
         raise ValueError('PIT_DATASET_NOT_ALLOWED')
-    if row.kind in ('valuation_value', 'dsl_rules'):
+    if kind in ('valuation_value', 'dsl_rules'):
         if engine not in ('pit', 'pit_lake'):
             raise ValueError('PIT_ENGINE_REQUIRED')
-    elif row.kind != 'close_momentum':
+    elif kind != 'close_momentum':
         raise ValueError('STRATEGY_VERSION_REQUIRED')
     norm_lake = None
     if engine == 'pit':
@@ -51,18 +95,26 @@ def submit(db, space, user, key, strategy_id, engine="baseline", pit_dataset_id=
         expected_dataset = str(pit_dataset_id) if pit_dataset_id is not None else None
         if (str(existing.strategy_id) != str(strategy_id) or existing.config.get('engine','baseline') != engine
                 or existing.config.get('pit_dataset_id') != expected_dataset
-                or existing.config.get('lake_config') != norm_lake):
+                or existing.config.get('lake_config') != norm_lake
+                or existing.config.get('strategy_version_id') != (version['id'] if version else None)):
             raise ValueError('IDEMPOTENCY_CONFLICT')
         return str(existing.id), False
-    if row.provenance:
-        _, manifest, bars = source_rows(db, space, row.provenance)
-        if len(bars) < row.params['window'] + 2:
+    if provenance:
+        _, manifest, bars = source_rows(db, space, provenance)
+        window = int((params or {}).get('window') or 1)
+        if len(bars) < window + 2:
             raise ValueError('BACKTEST_EVIDENCE_TOO_SHORT')
-        if engine == 'qlib' and len(bars) < row.params['window'] + 3:
+        if engine == 'qlib' and len(bars) < window + 3:
             raise ValueError('QLIB_EVIDENCE_COVERAGE_UNAVAILABLE')
     lake_part = json.dumps(norm_lake, sort_keys=True) if norm_lake else ''
-    fingerprint = sha256(f"backtest:v2:{engine}:{strategy_id}:{pit_dataset_id or ''}:{lake_part}".encode()).hexdigest()
-    config = dict(schema_version=2, engine=engine)
+    version_part = str(version['id']) if version else ''
+    fingerprint = sha256(f"backtest:v3:{engine}:{strategy_id}:{version_part}:{pit_dataset_id or ''}:{lake_part}".encode()).hexdigest()
+    config = dict(schema_version=3, engine=engine)
+    if version:
+        config['strategy_version_id'] = version['id']
+        config['strategy_sha256'] = version['sha256']
+        config['strategy_kind'] = kind
+        config['strategy_params'] = params
     if pit_dataset_id:
         config['pit_dataset_id'] = str(pit_dataset_id)
     if norm_lake:
@@ -147,9 +199,14 @@ def _run_backtest(strategy, rows, *, precise=False):
 
 
 def result(db, task):
-    row = db.execute(text("""SELECT b.strategy_id,s.kind,s.params,s.provenance,t.workspace_id FROM backtests b JOIN tasks t ON t.id=b.task_id
+    row = db.execute(text("""SELECT b.strategy_id,b.config,s.kind,s.params,s.provenance,t.workspace_id FROM backtests b JOIN tasks t ON t.id=b.task_id
         JOIN strategies s ON s.id=b.strategy_id WHERE b.task_id=:id"""), dict(id=task)).one()
-    strategy = dict(id=str(row.strategy_id), kind=row.kind, params=row.params, provenance=row.provenance)
+    strategy = dict(
+        id=str(row.strategy_id),
+        kind=row.config.get('strategy_kind', row.kind),
+        params=row.config.get('strategy_params', row.params),
+        provenance=row.provenance,
+    )
     evidence = None
     synthetic = True
     if row.provenance:

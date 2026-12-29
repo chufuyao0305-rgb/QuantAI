@@ -14,14 +14,27 @@ export type PlanSummary = { id: string; status: string; integrity_valid: boolean
 export function usePortfolioController(initialPortfolio: string) {
   const { api, onExpired } = useFormal()
   const [accounts, setAccounts] = useState<{ id: string; name: string; integrity_valid: boolean }[]>([])
-  const [items, setItems] = useState<{ id: string; name: string; account_id: string; integrity_valid: boolean }[]>()
+  const [items, setItems] = useState<
+    {
+      id: string
+      name: string
+      account_id: string
+      integrity_valid: boolean
+      account_name?: string
+      as_of?: string
+      equity?: string
+      cash?: string
+      holdings_count?: number
+      latest_target_id?: string | null
+    }[]
+  >()
   const [sources, setSources] = useState<{ id: string; integrity_valid: boolean }[]>([])
   const [name, setName] = useState('')
   const [account, setAccount] = useState('')
   const [portfolio, setPortfolio] = useState(initialPortfolio)
   const [versions, setVersions] = useState<PortfolioVersionItem[]>([])
   const [selected, setSelected] = useState('')
-  const [weights, setWeights] = useState<Record<string, string>>({ 'CN:SH:600519': '0.5', 'CN:SZ:000001': '0.5' })
+  const [weights, setWeights] = useState<Record<string, string>>({})
   const [maxWeight, setMaxWeight] = useState('.6')
   const [turnover, setTurnover] = useState('1')
   const [draft, setDraft] = useState<PortfolioDraft>()
@@ -64,7 +77,20 @@ export function usePortfolioController(initialPortfolio: string) {
     let active = true
     Promise.all([
       api<{ items: { id: string; name: string; integrity_valid: boolean }[] }>('paper-accounts'),
-      api<{ items: { id: string; name: string; account_id: string; integrity_valid: boolean }[] }>('portfolios'),
+      api<{
+        items: {
+          id: string
+          name: string
+          account_id: string
+          integrity_valid: boolean
+          account_name?: string
+          as_of?: string
+          equity?: string
+          cash?: string
+          holdings_count?: number
+          latest_target_id?: string | null
+        }[]
+      }>('portfolios'),
       api<{ items: { id: string; integrity_valid: boolean }[] }>('joint-drafts'),
     ])
       .then(([a, p, s]) => {
@@ -94,6 +120,8 @@ export function usePortfolioController(initialPortfolio: string) {
         setSelected(targets.items.find((version) => version.integrity_valid)?.id ?? '')
         setPlans(proposals.items)
         setCursor(proposals.next_cursor)
+        const latest = targets.items.find((item) => item.integrity_valid && item.version)?.version
+        setWeights(latest?.config.weights ? { ...latest.config.weights } : {})
       })
       .catch((reason) => {
         if (active) fail(reason)
@@ -111,6 +139,8 @@ export function usePortfolioController(initialPortfolio: string) {
     setVersions(v.items)
     setPlans(p.items)
     setCursor(p.next_cursor)
+    const latest = v.items.find((item) => item.integrity_valid && item.version)?.version
+    setWeights(latest?.config.weights ? { ...latest.config.weights } : {})
     return v.items
   }
 
@@ -146,7 +176,8 @@ export function usePortfolioController(initialPortfolio: string) {
     setExcluded([])
     if (!id) {
       setDraft(undefined)
-      setWeights({ 'CN:SH:600519': '0.5', 'CN:SZ:000001': '0.5' })
+      const latest = versions.find((item) => item.integrity_valid && item.version)?.version
+      setWeights(latest?.config.weights ? { ...latest.config.weights } : {})
       return
     }
     const d = await api<PortfolioDraft>('joint-drafts/' + id)
@@ -161,10 +192,12 @@ export function usePortfolioController(initialPortfolio: string) {
     if (!portfolio) return
     await action(async () => {
       const cap = Math.min(1, Math.max(0.05, Number(maxWeight) || 0.5))
-      const res = await api<{ suggested_weights?: Record<string, number>; weights?: Record<string, number> }>(
-        `portfolios/${portfolio}/optimize?method=${method}&max_weight=${cap}`,
-      )
-      const suggested = res.suggested_weights ?? res.weights ?? {}
+      const res = await api<{
+        suggested_weights?: Record<string, number>
+        weights?: Record<string, number>
+        proposed?: { weights?: Record<string, number> }
+      }>(`portfolios/${portfolio}/optimize?method=${method}&max_weight=${cap}`)
+      const suggested = res.suggested_weights ?? res.proposed?.weights ?? res.weights ?? {}
       const entries = Object.entries(suggested).filter(([, v]) => Number.isFinite(Number(v)) && Number(v) > 0)
       if (entries.length) {
         setWeights(Object.fromEntries(entries.map(([k, v]) => [k, Number(v).toFixed(6)])))

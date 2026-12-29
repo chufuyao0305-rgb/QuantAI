@@ -12,9 +12,11 @@ type GroupSummary = {
   avg_joint_score: number | null
   eval_5d_count: number
   avg_fwd_5d: number | null
+  avg_excess_5d?: number | null
   win_rate_5d: number | null
   eval_20d_count: number
   avg_fwd_20d: number | null
+  avg_excess_20d?: number | null
   win_rate_20d: number | null
 }
 
@@ -32,8 +34,11 @@ type SampleRow = {
   ai_stance: string | null
   divergence: string
   confidence: string | null
+  risk_veto?: string | null
   fwd_5d: number | null
   fwd_20d: number | null
+  excess_5d?: number | null
+  excess_20d?: number | null
 }
 
 type DivergenceStatsPayload = {
@@ -41,12 +46,19 @@ type DivergenceStatsPayload = {
   runs_count: number
   as_of_dates: string[]
   sample_count: number
+  raw_sample_count?: number
   lake_available: boolean
   groups: GroupSummary[]
   overall: GroupSummary
   rank_comparison: {
     quant_top3: GroupSummary
     joint_top3: GroupSummary
+    ai_promoted?: GroupSummary
+    ai_demoted?: GroupSummary
+  }
+  veto_comparison?: {
+    vetoed: GroupSummary
+    passed: GroupSummary
   }
   samples: SampleRow[]
   methodology: string
@@ -64,9 +76,13 @@ function fmtNum(v: number | null | undefined, digits = 2): string {
 }
 
 function groupTag(group: string, isZh: boolean) {
-  if (group === 'aligned') return <Tag color="green">{isZh ? '量化/AI 共识 (aligned)' : 'Aligned'}</Tag>
-  if (group === 'divergent') return <Tag color="red">{isZh ? '明确分歧 (divergent)' : 'Divergent'}</Tag>
-  return <Tag color="orange">{isZh ? '部分分歧 (partial)' : 'Partial'}</Tag>
+  if (group === 'aligned') return <Tag color="green">{isZh ? '量化/AI 共识' : 'Aligned'}</Tag>
+  if (group === 'divergent') return <Tag color="red">{isZh ? '明确分歧' : 'Divergent'}</Tag>
+  if (group === 'vetoed') return <Tag color="red">{isZh ? '风险否决/降权' : 'Vetoed'}</Tag>
+  if (group === 'passed') return <Tag color="blue">{isZh ? '正常通过' : 'Passed'}</Tag>
+  if (group === 'ai_promoted') return <Tag color="green">{isZh ? 'AI 提拔进 Top3' : 'AI Promoted'}</Tag>
+  if (group === 'ai_demoted') return <Tag color="volcano">{isZh ? 'AI 挤出 Top3' : 'AI Demoted'}</Tag>
+  return <Tag color="orange">{isZh ? '部分分歧' : 'Partial'}</Tag>
 }
 
 export function JointDivergenceStatsPanel() {
@@ -76,9 +92,15 @@ export function JointDivergenceStatsPanel() {
   const stats = useLoad<DivergenceStatsPayload>(`joint-screens/divergence-stats?mode=${filterMode}&limit=30`)
   const data = stats.data
 
+  const extraBuckets: GroupSummary[] = []
+  if (data?.rank_comparison?.ai_promoted) extraBuckets.push(data.rank_comparison.ai_promoted)
+  if (data?.rank_comparison?.ai_demoted) extraBuckets.push(data.rank_comparison.ai_demoted)
+  if (data?.veto_comparison?.vetoed) extraBuckets.push(data.veto_comparison.vetoed)
+  if (data?.veto_comparison?.passed) extraBuckets.push(data.veto_comparison.passed)
+
   return (
     <Panel
-      title={isZh ? '跨截面分歧样本统计与 PIT 事后表现复盘' : 'Cross-Section Divergence & Ex-Post Evaluation'}
+      title={isZh ? '跨截面分歧样本统计与超额收益复盘' : 'Cross-Section Divergence & Excess Return Review'}
       testId="joint-divergence-stats-panel"
       extra={
         <Space size="small">
@@ -101,25 +123,29 @@ export function JointDivergenceStatsPanel() {
           <>
             <KpiRow>
               <KpiCard label={isZh ? '纳入实跑任务' : 'Runs'} value={data.runs_count} foot={data.as_of_dates.join(', ') || '—'} />
-              <KpiCard label={isZh ? '评估样本数' : 'Samples'} value={data.sample_count} />
               <KpiCard
-                label={isZh ? '样本事后 5D 均收益' : 'Overall 5D'}
+                label={isZh ? '去重样本数' : 'Dedup Samples'}
+                value={data.sample_count}
+                foot={data.raw_sample_count != null ? `${isZh ? '原始' : 'Raw'} ${data.raw_sample_count}` : undefined}
+              />
+              <KpiCard
+                label={isZh ? '事后 5D 均收益' : 'Overall 5D'}
                 value={fmtPct(data.overall.avg_fwd_5d)}
                 foot={`${isZh ? '胜率' : 'Win'} ${fmtPct(data.overall.win_rate_5d, false)} (n=${data.overall.eval_5d_count})`}
               />
               <KpiCard
-                label={isZh ? '样本事后 20D 均收益' : 'Overall 20D'}
+                label={isZh ? '事后 20D 均收益' : 'Overall 20D'}
                 value={fmtPct(data.overall.avg_fwd_20d)}
                 foot={`${isZh ? '胜率' : 'Win'} ${fmtPct(data.overall.win_rate_20d, false)} (n=${data.overall.eval_20d_count})`}
               />
               <KpiCard
-                label={isZh ? '量化 Top3 事后 20D' : 'Quant Top3 20D'}
-                value={fmtPct(data.rank_comparison.quant_top3.avg_fwd_20d)}
+                label={isZh ? '量化 Top3 20D 超额' : 'Quant Top3 20D Ex'}
+                value={fmtPct(data.rank_comparison.quant_top3.avg_excess_20d ?? data.rank_comparison.quant_top3.avg_fwd_20d)}
                 foot={`n=${data.rank_comparison.quant_top3.eval_20d_count}`}
               />
               <KpiCard
-                label={isZh ? '联合 Top3 事后 20D' : 'Joint Top3 20D'}
-                value={fmtPct(data.rank_comparison.joint_top3.avg_fwd_20d)}
+                label={isZh ? '联合 Top3 20D 超额' : 'Joint Top3 20D Ex'}
+                value={fmtPct(data.rank_comparison.joint_top3.avg_excess_20d ?? data.rank_comparison.joint_top3.avg_fwd_20d)}
                 foot={`n=${data.rank_comparison.joint_top3.eval_20d_count}`}
               />
             </KpiRow>
@@ -130,8 +156,8 @@ export function JointDivergenceStatsPanel() {
               style={{ marginBottom: 12 }}
               message={
                 isZh
-                  ? '事后 5D / 20D 收益严格按各任务 as_of 之后的本地 5 年 PIT 湖后复权日线（HFQ）因果计算；仅用于量化与 AI 融合分歧质量检验，不构成投资建议。'
-                  : 'Ex-post 5D/20D returns are strictly computed from PIT-lake HFQ daily bars after each run as_of date; for research validation only, not investment advice.'
+                  ? '事后 5D / 20D 收益按 (截面日, 标的) 去重，并相对同截面样本等权均值计算超额收益，严格基于本地 PIT 湖后复权日线（HFQ）；仅供研究检验，不构成投资建议。'
+                  : 'Deduplicated by (as_of, instrument) with excess returns computed vs the cross-sectional equal-weight baseline on PIT-lake HFQ daily bars; research only.'
               }
             />
 
@@ -140,7 +166,7 @@ export function JointDivergenceStatsPanel() {
               rowKey="group"
               size="small"
               pagination={false}
-              dataSource={data.groups}
+              dataSource={[...data.groups, ...extraBuckets]}
               style={{ marginBottom: 12 }}
               columns={[
                 { title: isZh ? '信号分组' : 'Group', dataIndex: 'group', render: (g) => groupTag(g, isZh) },
@@ -149,14 +175,14 @@ export function JointDivergenceStatsPanel() {
                 { title: isZh ? 'AI 均分' : 'Avg AI', dataIndex: 'avg_ai_score', align: 'right', render: (v) => fmtNum(v) },
                 { title: isZh ? '联合均分' : 'Avg Joint', dataIndex: 'avg_joint_score', align: 'right', render: (v) => fmtNum(v) },
                 {
-                  title: isZh ? '事后 5D 均收益 / 胜率' : 'Fwd 5D / Win',
+                  title: isZh ? '5D 均收益 / 超额 / 胜率' : '5D / Ex / Win',
                   align: 'right',
-                  render: (_, r) => `${fmtPct(r.avg_fwd_5d)} / ${fmtPct(r.win_rate_5d, false)} (n=${r.eval_5d_count})`,
+                  render: (_, r) => `${fmtPct(r.avg_fwd_5d)} / ${fmtPct(r.avg_excess_5d)} / ${fmtPct(r.win_rate_5d, false)} (n=${r.eval_5d_count})`,
                 },
                 {
-                  title: isZh ? '事后 20D 均收益 / 胜率' : 'Fwd 20D / Win',
+                  title: isZh ? '20D 均收益 / 超额 / 胜率' : '20D / Ex / Win',
                   align: 'right',
-                  render: (_, r) => `${fmtPct(r.avg_fwd_20d)} / ${fmtPct(r.win_rate_20d, false)} (n=${r.eval_20d_count})`,
+                  render: (_, r) => `${fmtPct(r.avg_fwd_20d)} / ${fmtPct(r.avg_excess_20d)} / ${fmtPct(r.win_rate_20d, false)} (n=${r.eval_20d_count})`,
                 },
               ]}
             />
@@ -178,10 +204,18 @@ export function JointDivergenceStatsPanel() {
                   },
                   { title: isZh ? '量化分' : 'Quant', dataIndex: 'quant_score', align: 'right', render: (v) => fmtNum(v) },
                   { title: isZh ? 'AI 分' : 'AI', dataIndex: 'ai_score', align: 'right', render: (v) => fmtNum(v) },
-                  { title: isZh ? '分组' : 'Divergence', dataIndex: 'divergence', render: (g) => groupTag(g, isZh) },
+                  {
+                    title: isZh ? '分组 / 否决' : 'Divergence / Veto',
+                    render: (_, r) => (
+                      <Space size={4}>
+                        {groupTag(r.divergence, isZh)}
+                        {r.risk_veto && <Tag color="red">{isZh ? '否决' : 'Veto'}</Tag>}
+                      </Space>
+                    ),
+                  },
                   { title: isZh ? '置信度' : 'Conf', dataIndex: 'confidence', render: (v) => v ?? '—' },
-                  { title: isZh ? '事后 5D' : 'Fwd 5D', dataIndex: 'fwd_5d', align: 'right', render: (v) => fmtPct(v) },
-                  { title: isZh ? '事后 20D' : 'Fwd 20D', dataIndex: 'fwd_20d', align: 'right', render: (v) => fmtPct(v) },
+                  { title: isZh ? '5D (超额)' : '5D (Ex)', align: 'right', render: (_, r) => `${fmtPct(r.fwd_5d)} (${fmtPct(r.excess_5d)})` },
+                  { title: isZh ? '20D (超额)' : '20D (Ex)', align: 'right', render: (_, r) => `${fmtPct(r.fwd_20d)} (${fmtPct(r.excess_20d)})` },
                 ]}
               />
             )}

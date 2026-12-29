@@ -930,6 +930,8 @@ def cross_section_from_rows(
     as_of: str | date | None = None,
     meta_map: dict[str, dict] | None = None,
     industry_lookup: Callable[[str, str], str | None] | None = None,
+    *,
+    adj_events_df=None,
 ) -> dict:
     """Compute cross-sectional metrics from in-memory rows (e.g. a frozen `pit_dataset`)."""
     caps = engine_capabilities()
@@ -955,29 +957,51 @@ def cross_section_from_rows(
         if prev is None or d > str(prev.get("date") or "")[:10]:
             val_map[inst] = v
 
+    # NOTE: 兼容两类 PIT 财报输入：旧 income 长表（仅含 net_profit）与季报宽表（含 roe/负债率/现金流等），
+    # 均严格按 disclosed_at <= as_of_iso 去重重述，确保与 query_lake_cross_section 口径一致。
     fund_map: dict[str, dict] = {}
-    by_inst_inc: dict[str, list[dict]] = defaultdict(list)
+    by_inst_fund: dict[str, list[dict]] = defaultdict(list)
     for f in (fundamentals or []):
-        if f.get("kind") == "income" and f.get("disclosed_at") and str(f["disclosed_at"])[:10] <= as_of_iso and f.get("net_profit") is not None:
-            by_inst_inc[str(f.get("instrument_id") or "")].append(f)
-    for inst, inc_rows in by_inst_inc.items():
+        disc = str(f.get("disclosed_at") or "")[:10]
+        rp = str(f.get("report_period") or "")[:10]
+        inst = str(f.get("instrument_id") or "")
+        if not inst or not disc or not rp or disc > as_of_iso:
+            continue
+        kind = f.get("kind")
+        if kind is not None and kind != "income" and f.get("roe") is None and f.get("debt_to_assets") is None and f.get("cfo_to_np") is None:
+            continue
+        by_inst_fund[inst].append(f)
+
+    wide_keys = ("roe", "np_margin", "gp_margin", "net_profit_yoy", "revenue_yoy", "debt_to_assets", "cfo_to_np", "net_profit")
+    for inst, rows_f in by_inst_fund.items():
         by_period: dict[str, dict] = {}
-        for r in inc_rows:
+        for r in rows_f:
             rp = str(r.get("report_period") or "")[:10]
+            disc = str(r.get("disclosed_at") or "")[:10]
             prev = by_period.get(rp)
-            if prev is None or str(r["disclosed_at"])[:10] > str(prev["disclosed_at"])[:10]:
+            if prev is None or disc > str(prev.get("disclosed_at") or "")[:10]:
                 by_period[rp] = r
+            elif disc == str(prev.get("disclosed_at") or "")[:10]:
+                merged = dict(prev)
+                for k, v in r.items():
+                    if v is not None:
+                        merged[k] = v
+                by_period[rp] = merged
         periods = sorted(by_period.keys(), reverse=True)
         latest = by_period[periods[0]]
         latest_rp = periods[0]
-        yoy = None
-        try:
-            prior = by_period.get(f"{int(latest_rp[:4]) - 1}{latest_rp[4:]}")
-            if prior and prior.get("net_profit") and abs(float(prior["net_profit"])) > 1e-6:
-                yoy = (float(latest["net_profit"]) - float(prior["net_profit"])) / abs(float(prior["net_profit"]))
-        except (ValueError, TypeError):
-            yoy = None
-        fund_map[inst] = dict(net_profit_yoy=yoy, report_period=latest_rp, disclosed_at=str(latest["disclosed_at"])[:10])
+        rec: dict = dict(report_period=latest_rp, disclosed_at=str(latest.get("disclosed_at") or "")[:10])
+        for k in wide_keys:
+            if latest.get(k) is not None:
+                rec[k] = latest[k]
+        if rec.get("net_profit_yoy") is None and latest.get("net_profit") is not None:
+            try:
+                prior = by_period.get(f"{int(latest_rp[:4]) - 1}{latest_rp[4:]}")
+                if prior and prior.get("net_profit") and abs(float(prior["net_profit"])) > 1e-6:
+                    rec["net_profit_yoy"] = (float(latest["net_profit"]) - float(prior["net_profit"])) / abs(float(prior["net_profit"]))
+            except (ValueError, TypeError):
+                pass
+        fund_map[inst] = rec
 
     if pl is not None:
         normalized = [
@@ -989,13 +1013,15 @@ def cross_section_from_rows(
                 low=float(r.get("low", r["close"])),
                 close=float(r["close"]),
                 volume=float(r.get("volume", 0.0) or 0.0),
+                amount=float(r["amount"]) if r.get("amount") is not None else None,
             )
             for r in bars
             if r.get("close") is not None and float(r["close"]) > 0
         ]
         if normalized:
             items = _compute_metrics_polars(
-                pl.DataFrame(normalized), as_of_iso, meta_map or {}, val_map, fund_map, industry_lookup
+                pl.DataFrame(normalized), as_of_iso, meta_map or {}, val_map, fund_map, industry_lookup,
+                adj_events_df=adj_events_df,
             )
             return dict(engine="polars", as_of=as_of_iso, total_scanned=len(items), items=items)
 
@@ -1312,6 +1338,7 @@ def sync_market_tdx_range(
         pool.shutdown(wait=False, cancel_futures=True)
 
     valuations_written = 0
+    moneyflow_written = 0
     if snap:
         val_date = max_synced_iso or (_latest_tdx_day(bars_dir).isoformat() if _latest_tdx_day(bars_dir) else None)
         if val_date is not None:
@@ -1321,10 +1348,16 @@ def sync_market_tdx_range(
                 today_iso = _dt.now(_ZI("Asia/Shanghai")).date().isoformat()
                 # Strict PIT anti-lookahead guard: live Tencent snapshot PE/PB reflects *today*;
                 # NEVER write today's live valuation into a historical trade_date partition.
-                if val_date == today_iso:
+                import pit_moneyflow_lake
+                session = date.fromisoformat(val_date)
+                same_session = val_date == today_iso or (
+                    session == _latest_tdx_day(bars_dir)
+                    and pit_moneyflow_lake._snapshot_matches_session(snap, session))
+                if same_session:
                     valuations_written = save_snapshot_valuations(
-                        snap, val_date, overwrite=True,
+                        snap, val_date, overwrite=val_date == today_iso,
                     )
+                    moneyflow_written = pit_moneyflow_lake.save_moneyflow_snapshot(snap, session)
             except OSError:
                 valuations_written = 0
 
@@ -1360,6 +1393,7 @@ def sync_market_tdx_range(
         meta_total=len(bulk_meta),
         meta_error=meta_error,
         valuations_written=valuations_written,
+        moneyflow_written=moneyflow_written,
         reference_rebuilt=reference_rebuilt,
         latest_trade_date=max_synced_iso,
         elapsed_sec=round(time.monotonic() - t0, 2),

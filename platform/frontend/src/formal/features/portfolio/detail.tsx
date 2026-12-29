@@ -17,7 +17,21 @@ function useLabels() {
 /* ------------------------------------------------------------------ */
 /* 组合详情 / 再平衡                                                   */
 /* ------------------------------------------------------------------ */
-type Portfolio = { id: string; name: string; account_id: string; account_name: string; latest_target_id: string | null }
+type Portfolio = {
+  id: string
+  name: string
+  account_id: string
+  account_name: string
+  latest_target_id: string | null
+  as_of?: string
+  session?: number
+  equity?: string
+  cash?: string
+  available_cash?: string
+  price_basis?: string
+  mode?: string
+  holdings?: { instrument: string; quantity: number; market_value: string }[]
+}
 
 type PortfolioTarget = {
   id: string
@@ -85,7 +99,23 @@ type PortfolioAttribution = {
 
 type PortfolioRisk = {
   sessions: number
+  returns?: number
+  as_of?: string
+  price_basis?: string
+  window_start?: string | null
+  window_end?: string | null
+  annualization_status?: string
   weight_source: string
+  book?: {
+    as_of?: string
+    equity?: string
+    cash?: string
+    available_cash?: string
+    cash_weight?: number
+    holdings?: { instrument: string; quantity?: number; market_value?: string; weight: number }[]
+  }
+  drift?: { instrument: string; target_weight: number; holding_weight: number; delta: number }[]
+  correlation_matrix?: { instrument: string; correlations: Record<string, number | null> }[]
   metrics: {
     annual_return: number | null
     annual_volatility: number | null
@@ -245,10 +275,29 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
               <Descriptions column={2} size="small" bordered>
                 <Descriptions.Item label={tf('ui.portfolioName')}>{detail.data.name}</Descriptions.Item>
                 <Descriptions.Item label={tf('ui.portfolioAccount')}>{detail.data.account_name}</Descriptions.Item>
+                <Descriptions.Item label={t('portfolioAsOf')}>{detail.data.as_of ?? '—'}</Descriptions.Item>
+                <Descriptions.Item label={tf('ui.priceBasis')}>{detail.data.price_basis ?? '—'}</Descriptions.Item>
+                <Descriptions.Item label={t('portfolioEquity')}>{detail.data.equity ?? '—'}</Descriptions.Item>
+                <Descriptions.Item label={t('portfolioAvailable')}>{detail.data.available_cash ?? detail.data.cash ?? '—'}</Descriptions.Item>
                 <Descriptions.Item label={tf('ui.id')} span={2}>
                   <span className="qa-mono">{detail.data.id}</span>
                 </Descriptions.Item>
               </Descriptions>
+              {(detail.data.holdings?.length ?? 0) > 0 && (
+                <Table<{ instrument: string; quantity: number; market_value: string }>
+                  className="qa-table"
+                  rowKey="instrument"
+                  size="small"
+                  pagination={false}
+                  style={{ marginTop: 12 }}
+                  dataSource={detail.data.holdings}
+                  columns={[
+                    { title: tf('ui.marketSymbol'), dataIndex: 'instrument' },
+                    { title: t('portfolioHeld'), dataIndex: 'quantity', align: 'right' },
+                    { title: t('portfolioEquity'), dataIndex: 'market_value', align: 'right' },
+                  ]}
+                />
+              )}
             </Panel>
           )}
         </Loadable>
@@ -288,6 +337,34 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
             <Loadable loading={risk.loading} error={risk.error} reload={risk.reload}>
               {risk.data && (
                 <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <p className="qa-dim formal-note">
+                    {tf('ui.portfolioRiskHint')} · {t('portfolioAsOf')} {risk.data.as_of ?? '—'} · {tf('ui.priceBasis')} {risk.data.price_basis ?? '—'} ·{' '}
+                    {risk.data.weight_source === 'holdings' ? (zh ? '当前持仓' : 'Holdings') : risk.data.weight_source === 'target' ? (zh ? '目标权重' : 'Target') : zh ? '无权重' : 'No weights'} ·{' '}
+                    {risk.data.window_start ?? '—'} → {risk.data.window_end ?? '—'} · {risk.data.sessions}
+                    {zh ? ' 交易日' : ' sessions'}
+                  </p>
+                  {risk.data.annualization_status === 'INSUFFICIENT_SAMPLE' && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      message={zh ? '样本不足 20 个收益日，不展示年化收益与夏普。' : 'Fewer than 20 return days; annualized return and Sharpe are withheld.'}
+                    />
+                  )}
+                  {risk.data.weight_source === 'none' && (
+                    <Alert type="info" showIcon message={zh ? '当前没有持仓或目标权重，风险指标为空。' : 'No holdings or target weights; risk metrics are empty.'} />
+                  )}
+                  {risk.data.book && (
+                    <KpiRow>
+                      <KpiCard label={t('portfolioEquity')} value={risk.data.book.equity ?? '—'} />
+                      <KpiCard label={t('portfolioAvailable')} value={risk.data.book.available_cash ?? risk.data.book.cash ?? '—'} />
+                      <KpiCard label={zh ? '现金权重' : 'Cash weight'} value={pctPlain(risk.data.book.cash_weight)} />
+                      <KpiCard
+                        label={zh ? '年化收益 / 夏普' : 'Ann. return / Sharpe'}
+                        value={risk.data.metrics.annual_return == null ? '—' : pct(risk.data.metrics.annual_return)}
+                        foot={risk.data.metrics.sharpe == null ? '—' : String(risk.data.metrics.sharpe)}
+                      />
+                    </KpiRow>
+                  )}
                   <KpiRow>
                     <KpiCard
                       label={zh ? '年化波动率' : 'Annual Volatility'}
@@ -350,6 +427,39 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
                       { title: zh ? '风险贡献占比' : 'Risk Contrib', dataIndex: 'risk_contribution_pct', align: 'right', render: (v: number) => pctPlain(v) },
                     ]}
                   />
+                  {risk.data.drift && risk.data.drift.length > 0 && (
+                    <Table<{ instrument: string; target_weight: number; holding_weight: number; delta: number }>
+                      className="qa-table"
+                      rowKey="instrument"
+                      size="small"
+                      pagination={false}
+                      dataSource={risk.data.drift}
+                      columns={[
+                        { title: zh ? '持仓对照' : 'Drift', dataIndex: 'instrument' },
+                        { title: zh ? '目标权重' : 'Target', dataIndex: 'target_weight', align: 'right', render: (v: number) => pctPlain(v) },
+                        { title: zh ? '持仓权重' : 'Holding', dataIndex: 'holding_weight', align: 'right', render: (v: number) => pctPlain(v) },
+                        { title: zh ? '偏离' : 'Delta', dataIndex: 'delta', align: 'right', render: (v: number) => pct(v) },
+                      ]}
+                    />
+                  )}
+                  {risk.data.correlation_matrix && risk.data.correlation_matrix.length > 0 && (
+                    <Table<Record<string, string | number | null>>
+                      className="qa-table"
+                      rowKey="instrument"
+                      size="small"
+                      pagination={false}
+                      dataSource={risk.data.correlation_matrix.map((row) => ({ instrument: row.instrument, ...row.correlations }))}
+                      columns={[
+                        { title: zh ? '相关系数' : 'Correlation', dataIndex: 'instrument' },
+                        ...risk.data.correlation_matrix.map((row) => ({
+                          title: row.instrument,
+                          dataIndex: row.instrument,
+                          align: 'right' as const,
+                          render: (v: number | null) => (v == null ? '—' : v.toFixed(2)),
+                        })),
+                      ]}
+                    />
+                  )}
                 </Space>
               )}
             </Loadable>
@@ -418,7 +528,7 @@ function PortfolioHeader({ portfolioId }: { portfolioId: string }) {
               }
             />
           )}
-          {optimize.error === 'PORTFOLIO_HISTORY_TOO_SHORT' ? (
+          {optimize.error === 'PORTFOLIO_HISTORY_TOO_SHORT' || optimize.error === 'PORTFOLIO_NO_TARGETS' ? (
             <Alert
               type="info"
               showIcon

@@ -141,6 +141,28 @@ def test_reannotate_upgrades_old_labels_but_keeps_referenced_evidence(client, mo
         assert news_alerts.reannotate_public(db)["upgraded"] == 0
 
 
+def test_reimport_completes_a_summary_cut_by_an_earlier_import(client, monkeypatch):
+    full = "【行云科技合作】" + "合作内容包括渠道销售与认证。" * 12
+    cut = full[:200]
+    url = "https://www.cls.cn/detail/cut1"
+    row = dict(source_id="cls", external_id="cut1", title="行云科技合作", summary=cut, url=url,
+               published_at="2026-12-03T10:00:00+08:00", instruments=[])
+    monkeypatch.setattr(public_news, "fetch", lambda source, code, limit: [dict(row)])
+    monkeypatch.setattr(public_news, "stock_directory", lambda allow_remote=True: DIRECTORY)
+    monkeypatch.setitem(news_entity_linker._CACHE, "code_to_id", {})
+    sign_in(client)
+    _collect(client, "cls")
+    stored = client.get("/api/v1/news", params=dict(public_only="true", q="行云科技")).json()["data"]["items"][0]
+    assert stored["content"]["summary"]["zh"] == cut
+
+    row["summary"] = full
+    _collect(client, "cls")
+    restored = client.get("/api/v1/news/" + stored["id"]).json()["data"]
+    assert restored["content"]["summary"]["zh"] == full
+    assert restored["sources"][0]["item_sha256"] == restored["sha256"]
+    assert client.get("/api/v1/news/" + stored["id"]).status_code == 200
+
+
 def test_ai_review_is_stored_once_and_listed(client, monkeypatch):
     space, user, _, _ = _setup(client, monkeypatch)
     maotai = client.get("/api/v1/news", params=dict(instrument="CN:SH:600519")).json()["data"]["items"][0]

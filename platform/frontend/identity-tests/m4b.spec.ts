@@ -11,6 +11,7 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  await rulePanel.getByRole('button',{name:'保存模拟规则版本',exact:true}).click()
  await expect.poll(()=>pickText(page,'模拟规则版本')).toBe('M4-B paper rules')
  const createAccount=panel(page,'paper-create-panel')
+ await pick(page,'账户模式','时点回放')
  await createAccount.getByLabel('虚拟账户名称',{exact:true}).fill('M4-B virtual account')
  await createAccount.getByLabel('初始虚拟资金',{exact:true}).fill('2000000')
  const [createdAccount]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/paper-accounts')&&r.request().method()==='POST'),createAccount.getByRole('button',{name:'创建虚拟账户',exact:true}).click()])
@@ -27,10 +28,20 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  await pick(page,'绑定模拟账户','M4-B virtual account')
  const [createdPortfolio]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/portfolios')&&r.request().method()==='POST'),createPanel.getByRole('button',{name:'创建组合',exact:true}).click()])
  expect(createdPortfolio.status(),await createdPortfolio.text()).toBe(201)
+ await expect(panel(page,'portfolio-ledger-panel')).toContainText('M4-B allocation')
  await expect.poll(()=>pickText(page,'选择组合')).toBe('M4-B allocation')
+ await selectPanel.getByTestId('portfolio-add-symbol-input').fill('600519.SH')
+ await selectPanel.getByTestId('portfolio-add-symbol-btn').click()
+ await selectPanel.getByTestId('portfolio-add-symbol-input').fill('000001.SZ')
+ await selectPanel.getByTestId('portfolio-add-symbol-btn').click()
+ await page.getByLabel('目标权重 CN:SH:600519',{exact:true}).fill('0.5')
+ await page.getByLabel('目标权重 CN:SZ:000001',{exact:true}).fill('0.5')
  const [target]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/targets')&&r.request().method()==='POST'),selectPanel.getByRole('button',{name:'保存新目标版本',exact:true}).click()])
  expect(target.status(),await target.text()).toBe(201)
  const portfolioId=(await createdPortfolio.json()).data.id
+ await open(page,'/portfolios/'+portfolioId)
+ await expect(panel(page,'portfolio-overview')).toContainText('账户时点')
+ await expect(panel(page,'portfolio-risk')).toBeVisible()
  await open(page,'/portfolios/'+portfolioId+'/rebalance')
 
  await expect.poll(()=>pickText(page,'目标权重版本')).toContain('v1')
@@ -49,7 +60,9 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  // same amount. The reviewed proposal must fail instead of submitting orders.
  const csrf=(await (await context.request.get('/api/v1/auth/csrf')).json()).data.csrf
  const headers={'Origin':new URL(page.url()).origin,'X-CSRF-Token':csrf,'Idempotency-Key':crypto.randomUUID()}
- const reserved=await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders',{headers,data:{instrument:'CN:SH:601318',side:'buy',quantity:100,limit_price:'1',tif:'DAY'}})
+ const live=(await (await context.request.get('/api/v1/paper-accounts/'+proposal.report.account.account_id)).json()).data
+ const pingAn=live.bars.find((bar:{instrument_id:string})=>bar.instrument_id==='CN:SH:601318')
+ const reserved=await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders',{headers,data:{instrument:'CN:SH:601318',side:'buy',quantity:100,limit_price:String(pingAn.close),tif:'DAY'}})
  expect(reserved.status()).toBe(201)
  const reserveId=(await reserved.json()).data.order_id
  expect((await context.request.post('/api/v1/paper-accounts/'+proposal.report.account.account_id+'/orders/'+reserveId+'/cancel',{headers,data:{}})).status()).toBe(200)
@@ -83,7 +96,7 @@ test('M4-B immutable targets proposal explicit confirmation paper provenance exp
  await expect(rows(ordersPanel)).toHaveCount(3)
  await expect(ordersPanel).toContainText(receipt.orders[0].order_id.slice(0,14))
  await expect(panel(page,'paper-ledger-panel')).toContainText('委托预留')
- const [advanced]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/steps')&&r.request().method()==='POST'),actionsPanel.getByRole('button',{name:'推进下一合成会话',exact:true}).click()])
+ const [advanced]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/steps')&&r.request().method()==='POST'),actionsPanel.getByRole('button',{name:'推进下一交易日',exact:true}).click()])
  expect(advanced.status(),await advanced.text()).toBe(202)
  await expect.poll(async()=>{const a=await context.request.get('/api/v1/paper-accounts/'+proposal.report.account.account_id);return(await a.json()).data.session},{timeout:60000}).toBe(1)
  await expect(panel(page,'paper-account-kpi').locator('.qa-kpi-value')).toHaveText('1')

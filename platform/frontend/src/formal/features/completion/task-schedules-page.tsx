@@ -364,7 +364,7 @@ export function TaskSchedulesPage() {
                       )
                     }
                     if (row.kind === 'daily_signal_push') {
-                      const topN = Number(params.top_n ?? 10)
+                      const topN = params.top_n == null ? '' : Number(params.top_n)
                       const usize = Number(params.universe_size ?? 300)
                       const pushWh = params.push_webhook !== false
                       const aiBrief = Boolean(params.include_ai_brief)
@@ -379,7 +379,8 @@ export function TaskSchedulesPage() {
                             disabled={saving !== undefined}
                             aria-label="daily-signal-top-n"
                             value={topN}
-                            onChange={(e) => setParam(row, 'top_n', Number(e.target.value) || 10)}
+                            placeholder="策略默认"
+                            onChange={(e) => setParam(row, 'top_n', e.target.value === '' ? undefined : Number(e.target.value) || 10)}
                           />
                           <span className="qa-small">池</span>
                           <Input
@@ -519,7 +520,7 @@ export function TaskSchedulesPage() {
                             </Button>
                           </div>
                           <div className="qa-dim qa-small">
-                            工作日 09:30-11:30 / 13:00-15:00 自动监控持仓+自选+策略入选股；填写「成本止损%」可自动按持仓均价套用动态止损线。
+                            {t('completion.intradayCostHint')}
                           </div>
                           <div className="qa-dim qa-small">{t('completion.intradayTrailingHint')}</div>
                         </div>

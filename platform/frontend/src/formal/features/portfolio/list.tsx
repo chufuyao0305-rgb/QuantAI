@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import i18n from '../../i18n'
 import { Button, Alert, Tag, Table, Input, Select, Modal } from 'antd'
 import { KpiRow, KpiCard, Panel } from '../../kit'
@@ -94,6 +94,53 @@ export function PortfoliosPage({ initialPortfolio = '' }: { initialPortfolio?: s
             foot={selectedPortfolio?.name}
           />
         </KpiRow>
+        {!initialPortfolio && (
+          <Panel title={t('portfolioLedger')} flush testId="portfolio-ledger-panel">
+            <Table
+              className="qa-table"
+              rowKey="id"
+              size="small"
+              pagination={false}
+              dataSource={ctrl.items ?? []}
+              locale={{ emptyText: t('portfolioEmpty') }}
+              columns={[
+                {
+                  title: t('portfolioName'),
+                  dataIndex: 'name',
+                  render: (v: string, row: { id: string; integrity_valid: boolean }) =>
+                    row.integrity_valid ? <Link to={'/portfolios/' + row.id}>{v}</Link> : v,
+                },
+                { title: t('portfolioAccount'), dataIndex: 'account_name', render: (v?: string) => v ?? '—' },
+                { title: t('portfolioAsOf'), dataIndex: 'as_of', width: 120, render: (v?: string) => v ?? '—' },
+                { title: t('portfolioEquity'), dataIndex: 'equity', align: 'right', render: (v?: string) => (v ? fmt(v) : '—') },
+                { title: t('portfolioAvailable'), dataIndex: 'cash', align: 'right', render: (v?: string) => (v ? fmt(v) : '—') },
+                { title: t('portfolioHoldings'), dataIndex: 'holdings_count', width: 90, render: (v?: number) => v ?? '—' },
+                {
+                  title: tf('ui.status'),
+                  dataIndex: 'integrity_valid',
+                  width: 140,
+                  render: (v: boolean) => (v ? <Tag color="success">{tf('ui.enabled')}</Tag> : <Tag color="error">{t('portfolioIntegrity')}</Tag>),
+                },
+                {
+                  title: tf('ui.actions'),
+                  width: 200,
+                  render: (_v, row: { id: string; integrity_valid: boolean }) =>
+                    row.integrity_valid ? (
+                      <>
+                        <Link className="qa-link" to={'/portfolios/' + row.id}>
+                          {t('portfolioOpenDetail')}
+                        </Link>
+                        {' · '}
+                        <Link className="qa-link" to={'/portfolios/' + row.id + '/rebalance'}>
+                          {t('portfolioOpenRebalance')}
+                        </Link>
+                      </>
+                    ) : null,
+                },
+              ]}
+            />
+          </Panel>
+        )}
         <div className="formal-grid-2">
           {!initialPortfolio && (
             <Panel title={t('portfolioCreate')} testId="portfolio-create-panel">

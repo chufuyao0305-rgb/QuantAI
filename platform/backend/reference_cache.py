@@ -62,6 +62,11 @@ def read_through(workspace, namespace, parts, ttl, loader):
 
 def invalidate(workspace, namespace):
     """Drop every cached entry of one namespace in one workspace."""
+    if namespace == "instrument":
+        import sys
+        module = sys.modules.get("market_data")
+        if module:
+            module.invalidate_catalog(workspace)
     client = _redis()
     if client is None:
         return

@@ -12,6 +12,7 @@ test('M4-A virtual account reservation matching T+1 cancellation ledger export a
  await rulePanel.getByRole('button',{name:'保存模拟规则版本',exact:true}).click()
  await expect.poll(()=>pickText(page,'模拟规则版本')).toBe('M4-A rule v1')
  const createPanel=panel(page,'paper-create-panel')
+ await createPanel.getByRole('button',{name:'合成测试账户',exact:true}).click()
  await createPanel.getByLabel('虚拟账户名称',{exact:true}).fill('M4-A virtual account')
  const [createdAccount]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/paper-accounts')&&r.request().method()==='POST'),createPanel.getByRole('button',{name:'创建虚拟账户',exact:true}).click()])
  expect(createdAccount.status(),await createdAccount.text()).toBe(201)
@@ -28,10 +29,10 @@ test('M4-A virtual account reservation matching T+1 cancellation ledger export a
  const [created]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/orders')&&r.request().method()==='POST'),submitOrder.click()])
  expect(created.status(),await created.text()).toBe(201)
  const orderId=(await created.json()).data.order_id
- await expect(main(page)).toContainText('2,002')
+ await expect(main(page)).toContainText('2,005')
  await expect(panel(page,'paper-ledger-panel')).toContainText('委托预留')
  async function advance(session:number){
-  const [response]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/steps')&&r.request().method()==='POST'),rulesPanel.getByRole('button',{name:'推进下一合成会话',exact:true}).click()])
+  const [response]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/steps')&&r.request().method()==='POST'),rulesPanel.getByRole('button',{name:'推进下一交易日',exact:true}).click()])
   expect(response.status(),await response.text()).toBe(202)
   await expect.poll(async()=>{const current=await context.request.get('/api/v1/paper-accounts/'+accountId);return (await current.json()).data.session},{timeout:60000}).toBe(session)
   await expect(kpi.locator('.qa-kpi-value')).toHaveText(String(session))

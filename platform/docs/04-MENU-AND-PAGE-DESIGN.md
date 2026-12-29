@@ -18,6 +18,7 @@
 - 行情列表 `/market/quotes`：代码/名称/市场、价格、涨跌、成交量额、来源、延迟。搜索、排序、加入自选；GET `/instruments`、`/quotes`，数据来源为已启用 Provider 的标准化快照，不由浏览器直连供应商。
 - 自选股 `/market/watchlists`：分组、标的、备注、最近研究；GET/POST `/watchlists`，PUT/DELETE `/watchlists/{id}/items/{instrument_id}`。点击进入详情，批量分析带入当前组的固定标的清单。
 - 股票详情 `/stocks/:instrumentId`：见文末统一详情规范，所有证券模块复用。
+- 当前实现（D-058）：行情列表由主要指数、市场广度、行业板块、排行榜与服务端排序的报价表组成；自选页按分组展示跟踪统计、涨跌、资金流与备注；个股详情为报价头部加行情、财务、资金与两融、量化信号、资讯与风险、AI 研究六页签。数据来自 `/market/*` 接口，旧自选页中的冻结快照历史移至 `/data/snapshots`。
 
 ## 03 智能选股 `/screening`
 

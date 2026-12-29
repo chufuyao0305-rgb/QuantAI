@@ -1,6 +1,7 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { Button, Checkbox, Popconfirm, Space, Spin, Table, Tag } from 'antd'
 import { Panel } from '../../kit'
+import { engineOf, metric, formatValue, periodOf } from './research-model'
 import { short, term } from '../shared'
 import { useCompareLabels } from './compare-controller'
 import { statusColor, type CompareRef, type CompareRun } from './compare-types'
@@ -32,7 +33,7 @@ export function CompareRunsPanel({
   onReproduceRun,
   onCancelRun,
 }: Props) {
-  const { tf, t } = useCompareLabels()
+  const { tf, t, instance } = useCompareLabels()
 
   return (
     <Panel
@@ -65,6 +66,7 @@ export function CompareRunsPanel({
           size="small"
           pagination={{ pageSize: 20, hideOnSinglePage: true }}
           dataSource={runItems}
+          scroll={{ x: 1500 }}
           locale={{ emptyText: t('m3bRunsEmpty') }}
           columns={[
             {
@@ -84,9 +86,9 @@ export function CompareRunsPanel({
               ),
             },
             {
-              title: tf('ui.taskId'),
+              title: tf('bt.strategy'),
               dataIndex: 'task_id',
-              render: (v: string) => <span className="qa-mono qa-small">{short(v, 16)}</span>,
+              render: (v: string, row) => <><div>{row.result?.strategy?.name ?? row.strategy_name ?? '—'}</div><span className="qa-mono qa-small">{short(v, 16)}</span></>,
             },
             {
               title: t('m3bKind'),
@@ -112,6 +114,12 @@ export function CompareRunsPanel({
                   '—'
                 ),
             },
+            { title: tf('bt.engine'), render: (_v, row) => engineOf(row.result, row.config) || '—' },
+            { title: tf('bt.period'), render: (_v, row) => periodOf(row.result, row.config).map(v => v ?? '—').join(' → ') },
+            ...(['total_return', 'max_drawdown', 'sharpe'] as const).map((key, i) => ({
+              title: tf(['bt.return', 'bt.drawdown', 'bt.sharpe'][i]), key, align: 'right' as const,
+              render: (_v: unknown, row: CompareRun) => formatValue(metric(row.result, key), instance.language, key === 'sharpe' ? 'number' : 'ratio'),
+            })),
             {
               title: tf('ui.actions'),
               width: 320,

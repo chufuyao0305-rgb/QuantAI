@@ -11,6 +11,8 @@ test('M4-C news provenance cutoff canonical alerts muted rules independent inbox
  await rulePanel.getByRole('button',{name:'保存模拟规则版本',exact:true}).click()
  await expect.poll(()=>pickText(page,'模拟规则版本')).toBe('M4-C paper rules')
  const createAccount=panel(page,'paper-create-panel')
+ const synthetic=createAccount.getByRole('button',{name:'合成测试账户',exact:true})
+ if (await synthetic.count()) await synthetic.click()
  await createAccount.getByLabel('虚拟账户名称',{exact:true}).fill('M4-C virtual account')
  const [createdAccount]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/v1/paper-accounts')&&r.request().method()==='POST'),createAccount.getByRole('button',{name:'创建虚拟账户',exact:true}).click()])
  expect(createdAccount.status(),await createdAccount.text()).toBe(201)

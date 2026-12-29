@@ -98,8 +98,11 @@ const MA_STYLES = [
 ] as const
 
 export function DailyPriceChart({
-  bars, height = 300, testId, colors, footnote,
-}: PriceChartProps & { colors: ReturnType<typeof useChartColorsFor>; footnote?: string }) {
+  bars, height = 300, testId, colors, footnote, markers, visibleBars,
+}: PriceChartProps & {
+  colors: ReturnType<typeof useChartColorsFor>; footnote?: string
+  markers?: { date: string; text: string }[]; visibleBars?: number
+}) {
   const ref = useRef<HTMLDivElement>(null)
   const macdRef = useRef<HTMLDivElement>(null)
   const { theme, up, down, grid, text, panel } = colors
@@ -223,8 +226,25 @@ export function DailyPriceChart({
       }
     }
 
-    chart.timeScale().fitContent()
-  }, [bars, up, down, overlay, indicators])
+  }, [bars, up, down, overlay, indicators, theme, grid, text, height])
+
+  useEffect(() => {
+    const chart = chartRef.current
+    if (!chart) return
+    if (visibleBars && bars.length > visibleBars) {
+      chart.timeScale().setVisibleLogicalRange({ from: bars.length - visibleBars, to: bars.length + 1 })
+    } else {
+      chart.timeScale().fitContent()
+    }
+  }, [bars, visibleBars, up, down, theme, grid, text, height])
+
+  useEffect(() => {
+    const candle = candleRef.current
+    if (!candle) return
+    const days = new Set(bars.map((b) => b.date))
+    candle.setMarkers((markers ?? []).filter((m) => days.has(m.date)).sort((a, b) => a.date.localeCompare(b.date))
+      .map((m) => ({ time: m.date, position: 'aboveBar' as const, shape: 'circle' as const, color: '#f59e0b', text: m.text })))
+  }, [bars, markers, up, down, theme, grid, text, height])
 
   useEffect(() => {
     if (!showMacd || !macdRef.current) return
@@ -275,8 +295,10 @@ export function DailyPriceChart({
         color: p.value >= 0 ? `${up}aa` : `${down}aa`,
       })),
     )
-    macdChartRef.current?.timeScale().fitContent()
-  }, [showMacd, indicators, up, down])
+    const range = chartRef.current?.timeScale().getVisibleLogicalRange()
+    if (range) macdChartRef.current?.timeScale().setVisibleLogicalRange(range)
+    else macdChartRef.current?.timeScale().fitContent()
+  }, [showMacd, indicators, up, down, theme, grid, text])
 
   const btnStyle = (active: boolean): CSSProperties => ({
     padding: '1px 8px',
@@ -340,7 +362,7 @@ export function DailyPriceChart({
         </div>
       )}
       <div className="qa-chart-foot">
-        <span>Lightweight Charts · OHLC + Volume{overlay !== 'none' ? ` + ${overlay.toUpperCase()}` : ''}{showMacd ? ' + MACD' : ''}</span>
+        <span>OHLC + VOL{overlay !== 'none' ? ` + ${overlay.toUpperCase()}` : ''}{showMacd ? ' + MACD' : ''}</span>
         {footnote && <span>{footnote}</span>}
       </div>
     </div>

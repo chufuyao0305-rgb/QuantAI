@@ -121,8 +121,11 @@ def test_pit_engine_submission_boundaries(client):
     # A PIT dataset is only meaningful for the pit engine; it must not be silently recorded on other engines.
     assert post(dict(strategy_id=momentum['id'], engine='baseline', pit_dataset_id=dataset_a)).status_code == 422
     assert post(dict(strategy_id=momentum['id'], engine='qlib', pit_dataset_id=dataset_a)).status_code == 422
-    # The pit engine cannot run through the versioned (strategy_version_id) path.
-    assert post(dict(strategy_version_id=str(uuid4()), engine='pit', pit_dataset_id=dataset_a)).status_code == 422
+    missing_version = post(dict(strategy_version_id=str(uuid4()), engine='pit', pit_dataset_id=dataset_a))
+    assert missing_version.status_code == 404 and missing_version.json()['error']['code'] == 'STRATEGY_VERSION_MISSING'
+    versions = client.get('/api/v1/strategies/' + momentum['id'] + '/versions').json()['data']['items']
+    bound = post(dict(strategy_version_id=versions[0]['id'], engine='pit', pit_dataset_id=dataset_a))
+    assert bound.status_code == 202
     # Valuation strategies are refused unless the pit engine is selected.
     refused = post(dict(strategy_id=valuation['id'], engine='baseline'))
     assert refused.status_code == 409 and refused.json()['error']['code'] == 'PIT_ENGINE_REQUIRED'

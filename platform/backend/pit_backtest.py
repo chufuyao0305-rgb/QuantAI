@@ -707,25 +707,27 @@ def result(db, task):
     else:
         dataset = load(db, row.workspace_id, row.config["pit_dataset_id"])
         snapshot_ref = row.config["pit_dataset_id"]
-    strategy = dict(id=str(row.strategy_id), kind=row.kind, params=row.params, provenance=row.provenance)
+    frozen_kind = row.config.get("strategy_kind") or row.kind
+    frozen_params = row.config.get("strategy_params") or row.params
+    strategy = dict(id=str(row.strategy_id), kind=frozen_kind, params=frozen_params, provenance=row.provenance)
     as_of = date.fromisoformat(dataset["manifest"]["end_date"])
     growth = fundamental_growth(dataset, as_of)
-    if row.kind == "close_momentum":
+    if frozen_kind == "close_momentum":
         orders, equity, cash, blocked, price_basis = run_momentum(strategy, dataset, return_details=True)
         signal = "previous close momentum; next session open"
         valuation_signal = None
-    elif row.kind == "valuation_value":
+    elif frozen_kind == "valuation_value":
         orders, equity, cash, blocked, price_basis = run_valuation(strategy, dataset, return_details=True)
-        field = row.params.get("field", "pe_ttm")
-        signal = (f"valuation {field} top_n={row.params.get('top_n', 1)} "
-                  f"hold_days={row.params.get('hold_days', 5)}; prior session close")
+        field = frozen_params.get("field", "pe_ttm")
+        signal = (f"valuation {field} top_n={frozen_params.get('top_n', 1)} "
+                  f"hold_days={frozen_params.get('hold_days', 5)}; prior session close")
         valuation_signal = valuation_as_of(dataset, as_of, field)
-    elif row.kind == "dsl_rules":
+    elif frozen_kind == "dsl_rules":
         import strategy_dsl
         orders, equity, cash, blocked, price_basis = strategy_dsl.run_dsl(strategy, dataset, INITIAL_CASH)
-        signal = (f"dsl_rules ({len(row.params.get('entry_rules', []))} entry, "
-                  f"rank={row.params.get('rank_by')} {row.params.get('rank_order')}, "
-                  f"top_n={row.params.get('top_n')}, hold={row.params.get('hold_days')}d); prior session close")
+        signal = (f"dsl_rules ({len(frozen_params.get('entry_rules', []))} entry, "
+                  f"rank={frozen_params.get('rank_by')} {frozen_params.get('rank_order')}, "
+                  f"top_n={frozen_params.get('top_n')}, hold={frozen_params.get('hold_days')}d); prior session close")
         valuation_signal = None
     else:
         raise ValueError("STRATEGY_TYPE_MISMATCH")

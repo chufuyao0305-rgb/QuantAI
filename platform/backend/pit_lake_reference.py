@@ -257,6 +257,36 @@ def adjust_rows(instrument: str, rows: list[dict], basis: str = "hfq",
     return out
 
 
+_master_cache: dict[str, tuple[float, dict[str, dict]]] = {}
+
+
+def lifecycle_map() -> dict[str, dict]:
+    """Security-master lifecycle per instrument (listing, delisting and BJ code migrations)."""
+    import pyarrow.parquet as pq
+
+    path = reference_dir() / "instruments.parquet"
+    if not path.exists():
+        return {}
+    mtime = path.stat().st_mtime
+    hit = _master_cache.get(str(path))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    out: dict[str, dict] = {}
+    for r in pq.read_table(path).to_pylist():
+        successor = r.get("code_successor")
+        status = "migrated" if successor else ("delisted" if r.get("delisted") else "listed")
+        out[str(r["instrument_id"])] = dict(
+            status=status,
+            successor=successor,
+            predecessor=r.get("code_predecessor"),
+            first_date=str(r["first_date"])[:10] if r.get("first_date") else None,
+            last_date=str(r["last_date"])[:10] if r.get("last_date") else None,
+            ipo_date=str(r["ipo_date"])[:10] if r.get("ipo_date") else None,
+        )
+    _master_cache[str(path)] = (mtime, out)
+    return out
+
+
 if __name__ == "__main__":
     import sys
 

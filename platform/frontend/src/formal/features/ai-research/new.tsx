@@ -104,6 +104,11 @@ export function AiNewPage() {
     }
   }, [api, can, instQuery, sourceKind])
 
+  const preset = useLoad<Instrument>(
+    defaultInstrument && !instOptions.some((o) => o.instrument_id === defaultInstrument) ? 'instruments/' + defaultInstrument : null,
+    'market.read',
+  )
+
   const snapshots = (inputs.data?.items ?? []).filter(
     (v) =>
       v.source_id !== 'fixture' &&
@@ -279,7 +284,8 @@ export function AiNewPage() {
                         value={instrumentId || undefined}
                         onChange={setInstrumentId}
                         disabled={busy}
-                        options={instOptions.map((item) => ({
+                        options={(preset.data?.instrument_id && !instOptions.some((o) => o.instrument_id === preset.data?.instrument_id)
+                          ? [preset.data, ...instOptions] : instOptions).map((item) => ({
                           value: item.instrument_id,
                           label: [item.local_symbol, item.name, item.market].filter(Boolean).join(' · '),
                         }))}

@@ -44,6 +44,7 @@ export function RebalanceReviewContent({
         <KpiCard label={t('portfolioTurnover')} value={view.report.turnover_ratio} />
         <KpiCard label={t('portfolioOrders')} value={view.report.orders.length} />
         <KpiCard label={t('portfolioReserve')} value={fmt(view.report.buy_reserve)} />
+        <KpiCard label={t('portfolioSellPending')} value={fmt(view.report.sell_proceeds_pending ?? 0)} />
       </KpiRow>
       <p className="qa-dim formal-note">
         v{view.target.ordinal} · <span className="qa-mono qa-small">{view.target.id}</span> ·{' '}

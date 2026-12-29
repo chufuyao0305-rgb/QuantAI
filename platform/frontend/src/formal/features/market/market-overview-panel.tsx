@@ -1,195 +1,187 @@
-import { Button, Space, Table, Tabs, Tag } from 'antd'
-import { ReloadOutlined, RiseOutlined, FallOutlined, FireOutlined, AppstoreOutlined } from '@ant-design/icons'
+import { useState, type ReactNode } from 'react'
+import { Button, Segmented, Space, Table } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import { useFormal } from '../../context'
+import { Loadable, Panel, useLoad } from '../../kit'
+import { useChartColorsFor } from '@/components/price-chart'
+import { amount, Change, Flow, num, pct, Sparkline, stockPath, tone, useIndustry, useMkt, wan, type Num } from './market-shared'
 import { Link } from 'react-router-dom'
-import { KpiCard, KpiRow, Loadable, Panel, useLoad } from '../../kit'
-import i18n from '../../i18n'
 
-type Leader = { instrument_id: string; name: string; return_1: number | null; close: number | null }
-type SectorRow = {
+type Leader = {
+  instrument_id: string
+  lake_id: string
+  catalog_id: string | null
+  name: string
+  industry?: string
+  close: Num
+  return_1: Num
+  return_20?: Num
+  turnover?: Num
+  main_net_wan?: Num
+}
+type Sector = {
   industry: string
   count: number
   advancers: number
   decliners: number
-  avg_return_1: number | null
-  avg_return_20: number | null
-  total_turnover: number
+  avg_return_1: Num
+  avg_return_20: Num
+  cap_return_1: Num
+  total_turnover: Num
+  main_net_wan: Num
   leader: Leader | null
 }
-type RankRow = {
-  instrument_id: string
-  name: string
-  exchange: string
-  industry: string
-  trade_date: string
-  close: number | null
-  return_1: number | null
-  return_20: number | null
-  volume: number | null
-  turnover: number | null
-  pe_ttm: number | null
-  is_st: boolean
-}
-type MarketOverview = {
-  engine: string
-  as_of: string
+type IndexQuote = { code: string; name: string; trade_date: string; close: number; return_1: Num; return_20: Num; spark: number[]; stale: boolean }
+export type MarketSummary = {
+  as_of: string | null
+  indices: IndexQuote[]
   breadth: {
-    total_scanned: number
-    active_count: number
-    suspended_count: number
-    advancers: number
-    decliners: number
-    unchanged: number
-    gain_over_5pct: number
-    loss_over_5pct: number
-    avg_return_1: number | null
-    total_turnover: number
+    total_scanned: number; active_count: number; suspended_count: number
+    advancers: number; decliners: number; unchanged: number
+    gain_over_5pct: number; loss_over_5pct: number; avg_return_1: Num; total_turnover: Num
+    limit_up: number; limit_down: number
+    distribution: { low: Num; high: Num; count: number }[]
   }
-  sectors: SectorRow[]
-  top_gainers: RankRow[]
-  top_losers: RankRow[]
-  top_turnover: RankRow[]
+  sectors: Sector[]
+  top_gainers: Leader[]
+  top_losers: Leader[]
+  top_turnover: Leader[]
+  moneyflow: { date: string | null; available: boolean; inflow: Leader[]; outflow: Leader[]; net_total_wan: Num }
+  margin: { date: string | null; rz_balance: Num; count: number }
 }
 
-function Pct({ value }: { value: number | null | undefined }) {
-  if (value === null || value === undefined) return <span>—</span>
-  const pct = value * 100
-  const color = pct > 0 ? '#cf1322' : pct < 0 ? '#389e0d' : undefined
-  return <span className="qa-mono" style={{ color, fontWeight: 600 }}>{pct > 0 ? '+' : ''}{pct.toFixed(2)}%</span>
+const sorter = <T,>(key: keyof T) => (a: T, b: T) => ((a[key] as number | null) ?? -Infinity) - ((b[key] as number | null) ?? -Infinity)
+
+function Stat({ label, children }: { label: string; children: ReactNode }) {
+  return <div><div className="mkt-stat-label">{label}</div><div className="mkt-stat-value">{children}</div></div>
 }
 
-function fmtTurnover(v: number | null | undefined): string {
-  if (v === null || v === undefined) return '—'
-  if (v >= 1e8) return `${(v / 1e8).toFixed(2)}亿`
-  if (v >= 1e4) return `${(v / 1e4).toFixed(1)}万`
-  return v.toFixed(0)
+function bucket(b: { low: Num; high: Num }) {
+  const f = (v: number) => Math.round(v * 100)
+  if (b.low == null) return `<${f(b.high!)}%`
+  if (b.high == null) return `>${f(b.low)}%`
+  return `${f(b.low)}~${f(b.high)}`
 }
 
-export function MarketOverviewPanel() {
-  const zh = i18n.language !== 'en'
-  const { data, loading, error, reload } = useLoad<MarketOverview>('market/overview?top_n=15')
+export function MarketOverviewPanel({ summary, onIndustry }: {
+  summary: ReturnType<typeof useLoad<MarketSummary>>
+  onIndustry: (industry: string) => void
+}) {
+  const m = useMkt()
+  const ind = useIndustry()
+  const { prefs } = useFormal()
+  const colors = useChartColorsFor(prefs.theme, prefs.convention)
+  const [board, setBoard] = useState<'gainers' | 'losers' | 'byTurnover' | 'inflow' | 'outflow'>('gainers')
+  const [allSectors, setAllSectors] = useState(false)
+  const [boards, setBoards] = useState(() => localStorage.getItem('qa.market.boards') !== '0')
+  const data = summary.data
 
-  const rankColumns = [
-    {
-      title: zh ? '证券' : 'Security',
-      dataIndex: 'instrument_id',
-      render: (v: string, r: RankRow) => (
-        <Space size={6}>
-          <span className="qa-mono">{v}</span>
-          {r.name && <span>{r.name}</span>}
-          {r.is_st && <Tag color="red">ST</Tag>}
-        </Space>
-      ),
-    },
-    { title: zh ? '申万行业' : 'Sector', dataIndex: 'industry' },
-    { title: zh ? '收盘价' : 'Close', dataIndex: 'close', align: 'right' as const, render: (v: number | null) => (v !== null ? v.toFixed(2) : '—') },
-    { title: zh ? '日涨跌' : '1D Chg', dataIndex: 'return_1', align: 'right' as const, render: (v: number | null) => <Pct value={v} /> },
-    { title: zh ? '20日动量' : '20D Chg', dataIndex: 'return_20', align: 'right' as const, render: (v: number | null) => <Pct value={v} /> },
-    { title: zh ? '成交额' : 'Turnover', dataIndex: 'turnover', align: 'right' as const, render: (v: number | null) => <span className="qa-mono">{fmtTurnover(v)}</span> },
-    { title: 'PE_TTM', dataIndex: 'pe_ttm', align: 'right' as const, render: (v: number | null) => (v !== null ? v.toFixed(2) : '—') },
+  if (!data || summary.error) return <Loadable loading={summary.loading} error={summary.error} reload={summary.reload}>{null}</Loadable>
+  if (!data.as_of || !data.breadth) return null
+
+  const b = data.breadth
+  const total = Math.max(1, b.advancers + b.decliners + b.unchanged)
+  const peak = Math.max(1, ...b.distribution.map((d) => d.count))
+  const lists = { gainers: data.top_gainers, losers: data.top_losers, byTurnover: data.top_turnover, inflow: data.moneyflow.inflow, outflow: data.moneyflow.outflow }
+  const nameLink = (r: Leader) => <Link className="qa-link" to={stockPath(r.catalog_id ?? r.lake_id)}>{r.name || r.lake_id.split(':').pop()}</Link>
+  const hasCap = data.sectors.some((s) => s.cap_return_1 != null)
+
+  const sectorCols: ColumnsType<Sector> = [
+    { title: m('industry'), dataIndex: 'industry', render: (v: string) => <button type="button" className="mkt-linkbtn" onClick={() => onIndustry(v)}>{ind(v)}</button> },
+    { title: m('changePct'), dataIndex: 'avg_return_1', align: 'right', sorter: sorter<Sector>('avg_return_1'), defaultSortOrder: 'descend', render: (v) => <Change value={v} /> },
+    ...(hasCap ? [{ title: m('capWeighted'), dataIndex: 'cap_return_1', align: 'right' as const, sorter: sorter<Sector>('cap_return_1'), render: (v: Num) => <Change value={v} /> }] : []),
+    { title: m('ret20'), dataIndex: 'avg_return_20', align: 'right', sorter: sorter<Sector>('avg_return_20'), render: (v) => <Change value={v} /> },
+    { title: m('upDown'), align: 'right', render: (_, s) => <span className="qa-tabnum"><span className="up">{s.advancers}</span>/<span className="down">{s.decliners}</span></span> },
+    { title: m('turnover'), dataIndex: 'total_turnover', align: 'right', sorter: sorter<Sector>('total_turnover'), render: (v) => amount(v) },
+    ...(data.moneyflow.available ? [{ title: m('mainFlow'), dataIndex: 'main_net_wan', align: 'right' as const, sorter: sorter<Sector>('main_net_wan'), render: (v: Num) => <Flow value={wan(v)} /> }] : []),
+    { title: m('leader'), render: (_, s) => (s.leader ? <span className="qa-nowrap">{nameLink(s.leader)} <Change value={s.leader.return_1} /></span> : '—') },
   ]
-
-  const b = data?.breadth
+  const flowBoard = board === 'inflow' || board === 'outflow'
 
   return (
-    <Panel
-      title={zh ? '市场全景 · 行业板块与行情榜单' : 'Market Overview · Sectors & Leaderboards'}
-      extra={
-        <Space>
-          {data && <Tag color="blue">{data.engine} · {data.as_of}</Tag>}
-          <Button size="small" icon={<ReloadOutlined />} onClick={reload}>
-            {zh ? '刷新' : 'Reload'}
+    <div data-testid="market-overview-panel">
+      <div className="mkt-indices" aria-label={m('indices')}>
+        {data.indices.length === 0 && <div className="qa-dim qa-small">{m('noIndices')}</div>}
+        {data.indices.map((ix) => (
+          <div key={ix.code} className="mkt-index" data-testid="market-index">
+            <span className="mkt-index-name">{ix.name}</span>
+            <Sparkline values={ix.spark} color={(ix.return_20 ?? 0) >= 0 ? colors.up : colors.down} />
+            <span className={'mkt-index-value ' + tone(ix.return_1)}>{num(ix.close)}</span>
+            <span className="qa-small" style={{ gridColumn: '1 / -1' }}>
+              <Change value={ix.return_1} /> <span className="qa-dim">· {m('ret20')}</span> <Change value={ix.return_20} />
+            </span>
+            {ix.stale && <span className="mkt-stale">{m('indexStale', { date: ix.trade_date })}</span>}
+          </div>
+        ))}
+      </div>
+
+      <Panel title={m('breadth')} testId="market-breadth" extra={
+        <Space size={8}>
+          <span className="qa-dim qa-small">{m('limitHint')}</span>
+          <Button size="small" type="link" onClick={() => { localStorage.setItem('qa.market.boards', boards ? '0' : '1'); setBoards(!boards) }}>
+            {boards ? m('hideBoards') : m('showBoards')}
           </Button>
         </Space>
-      }
-      testId="market-overview-panel"
-    >
-      <Loadable loading={loading} error={error} reload={reload}>
-        {b && (
-          <>
-            <KpiRow>
-              <KpiCard
-                label={zh ? '涨 / 跌 / 平（家）' : 'Adv / Dec / Flat'}
-                value={
-                  <Space size={4}>
-                    <span style={{ color: '#cf1322' }}>{b.advancers}</span>
-                    <span>/</span>
-                    <span style={{ color: '#389e0d' }}>{b.decliners}</span>
-                    <span>/</span>
-                    <span>{b.unchanged}</span>
-                  </Space>
-                }
-              />
-              <KpiCard label={zh ? '平均日涨跌' : 'Avg 1D Return'} value={<Pct value={b.avg_return_1} />} />
-              <KpiCard label={zh ? '涨超5% / 跌超5%' : '≥+5% / ≤-5%'} value={`${b.gain_over_5pct} / ${b.loss_over_5pct}`} />
-              <KpiCard label={zh ? '活跃证券 / 总成交额' : 'Active / Turnover'} value={`${b.active_count} · ${fmtTurnover(b.total_turnover)}`} />
-            </KpiRow>
-
-            {b.total_scanned === 0 ? (
-              <div className="qa-dim qa-small" style={{ padding: '12px 0' }}>
-                {zh
-                  ? '本地 PIT 数据湖暂无缓存行情。请前往「数据中心 · 数据同步」执行增量同步后查看全市场板块与榜单。'
-                  : 'Local PIT lake has no cached bars yet. Run incremental sync under Data Center -> Syncs.'}{' '}
-                <Link to="/data/syncs" className="qa-link">{zh ? '前往同步' : 'Go to Syncs'}</Link>
+      }>
+        <div className="qa-flex-between">
+          <span className="up">{m('advancers')} {b.advancers}</span>
+          <span className="qa-dim">{m('unchanged')} {b.unchanged} · {m('suspended')} {b.suspended_count}</span>
+          <span className="down">{m('decliners')} {b.decliners}</span>
+        </div>
+        <div className="mkt-breadth-bar">
+          <span style={{ width: `${(b.advancers / total) * 100}%`, background: colors.up }} />
+          <span style={{ width: `${(b.unchanged / total) * 100}%`, background: colors.flat }} />
+          <span style={{ width: `${(b.decliners / total) * 100}%`, background: colors.down }} />
+        </div>
+        <div className="mkt-stats">
+          <Stat label={m('totalTurnover')}>{amount(b.total_turnover)}</Stat>
+          <Stat label={m('avgReturn')}><Change value={b.avg_return_1} /></Stat>
+          <Stat label={m('limitUp')}><span className="up">{b.limit_up}</span></Stat>
+          <Stat label={m('limitDown')}><span className="down">{b.limit_down}</span></Stat>
+          <Stat label={m('gain5')}><span className="up">{b.gain_over_5pct}</span></Stat>
+          <Stat label={m('loss5')}><span className="down">{b.loss_over_5pct}</span></Stat>
+          {data.margin.rz_balance ? <Stat label={`${m('marginTotal')} · ${data.margin.date?.slice(5)}`}>{amount(data.margin.rz_balance)}</Stat> : null}
+        </div>
+        <div className="mkt-dist">
+          {b.distribution.map((d, i) => {
+            const mid = ((d.low ?? (d.high ?? 0) - 0.02) + (d.high ?? (d.low ?? 0) + 0.02)) / 2
+            const color = Math.abs(mid) < 0.005 ? colors.flat : mid > 0 ? colors.up : colors.down
+            return (
+              <div key={i}>
+                <span>{d.count}</span>
+                <i style={{ height: `${(d.count / peak) * 60}%`, background: color }} />
+                <span className="mkt-dist-label">{bucket(d)}</span>
               </div>
-            ) : (
-              <Tabs
-                style={{ marginTop: 12 }}
-                size="small"
-                items={[
-                  {
-                    key: 'sectors',
-                    label: <Space size={4}><AppstoreOutlined />{zh ? `行业板块 (${data.sectors.length})` : `Sectors (${data.sectors.length})`}</Space>,
-                    children: (
-                      <Table<SectorRow>
-                        className="qa-table"
-                        size="small"
-                        rowKey="industry"
-                        pagination={{ pageSize: 12, hideOnSinglePage: true }}
-                        dataSource={data.sectors}
-                        columns={[
-                          { title: zh ? '申万行业' : 'SW Sector', dataIndex: 'industry', render: (v: string) => <strong>{v}</strong> },
-                          { title: zh ? '成分数' : 'Count', dataIndex: 'count', align: 'right' },
-                          { title: zh ? '涨 / 跌' : 'Adv / Dec', render: (_v, r) => <span><span style={{ color: '#cf1322' }}>{r.advancers}</span> / <span style={{ color: '#389e0d' }}>{r.decliners}</span></span> },
-                          { title: zh ? '平均日涨跌' : 'Avg 1D', dataIndex: 'avg_return_1', align: 'right', render: (v: number | null) => <Pct value={v} /> },
-                          { title: zh ? '平均20日动量' : 'Avg 20D', dataIndex: 'avg_return_20', align: 'right', render: (v: number | null) => <Pct value={v} /> },
-                          { title: zh ? '板块成交额' : 'Turnover', dataIndex: 'total_turnover', align: 'right', render: (v: number) => <span className="qa-mono">{fmtTurnover(v)}</span> },
-                          {
-                            title: zh ? '领涨标的' : 'Leader',
-                            dataIndex: 'leader',
-                            render: (l: Leader | null) =>
-                              l ? (
-                                <Space size={4}>
-                                  <span className="qa-mono qa-small">{l.instrument_id}</span>
-                                  <span>{l.name}</span>
-                                  <Pct value={l.return_1} />
-                                </Space>
-                              ) : '—',
-                          },
-                        ]}
-                      />
-                    ),
-                  },
-                  {
-                    key: 'gainers',
-                    label: <Space size={4}><RiseOutlined />{zh ? '涨幅榜' : 'Top Gainers'}</Space>,
-                    children: <Table<RankRow> className="qa-table" size="small" rowKey="instrument_id" pagination={false} dataSource={data.top_gainers} columns={rankColumns} />,
-                  },
-                  {
-                    key: 'losers',
-                    label: <Space size={4}><FallOutlined />{zh ? '跌幅榜' : 'Top Losers'}</Space>,
-                    children: <Table<RankRow> className="qa-table" size="small" rowKey="instrument_id" pagination={false} dataSource={data.top_losers} columns={rankColumns} />,
-                  },
-                  {
-                    key: 'turnover',
-                    label: <Space size={4}><FireOutlined />{zh ? '成交额榜' : 'Top Turnover'}</Space>,
-                    children: <Table<RankRow> className="qa-table" size="small" rowKey="instrument_id" pagination={false} dataSource={data.top_turnover} columns={rankColumns} />,
-                  },
-                ]}
-              />
-            )}
-          </>
-        )}
-      </Loadable>
-    </Panel>
+            )
+          })}
+        </div>
+      </Panel>
+
+      {boards && <div className="mkt-split">
+        <Panel title={m('sectors')} flush testId="market-sectors"
+          extra={data.sectors.length > 8 && (
+            <Button size="small" type="link" onClick={() => setAllSectors((v) => !v)}>{allSectors ? m('showLess') : m('showAll')}</Button>
+          )}>
+          <Table<Sector> className="qa-table" size="small" rowKey="industry" columns={sectorCols} dataSource={data.sectors}
+            showSorterTooltip={false} scroll={{ x: 640 }} pagination={allSectors ? false : { pageSize: 8, hideOnSinglePage: true, showSizeChanger: false }} />
+        </Panel>
+        <Panel title={m('leaders')} testId="market-leaders"
+          extra={<span className="qa-dim qa-small">{data.moneyflow.available ? m('flowDate', { date: data.moneyflow.date }) : m('flowUnavailable')}</span>}>
+          <Segmented size="small" className="qa-mb8" value={board} onChange={(v) => setBoard(v as typeof board)}
+            options={(Object.keys(lists) as (typeof board)[]).map((k) => ({
+              value: k, label: m(k), disabled: (k === 'inflow' || k === 'outflow') && !data.moneyflow.available,
+            }))} />
+          <Table<Leader> className="qa-table" size="small" rowKey="instrument_id" pagination={false} dataSource={lists[board].slice(0, 8)}
+            columns={[
+              { title: m('name'), render: (_, r) => <span className="qa-nowrap" title={`${r.lake_id.split(':').pop()} · ${ind(r.industry)}`}>{nameLink(r)} <span className="qa-dim qa-small qa-mono">{r.lake_id.split(':').pop()}</span></span> },
+              { title: m('close'), dataIndex: 'close', align: 'right', render: (v) => num(v) },
+              { title: m('changePct'), dataIndex: 'return_1', align: 'right', render: (v: Num) => <span className={'qa-tabnum ' + tone(v)}>{pct(v)}</span> },
+              flowBoard
+                ? { title: m('mainFlow'), dataIndex: 'main_net_wan', align: 'right', render: (v: Num) => <Flow value={wan(v)} /> }
+                : { title: m('turnover'), dataIndex: 'turnover', align: 'right', render: (v: Num) => amount(v) },
+            ]} />
+        </Panel>
+      </div>}
+    </div>
   )
 }

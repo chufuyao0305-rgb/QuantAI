@@ -41,6 +41,9 @@ export type PaperAccount = {
   ledger_sha256: string
   pending_task_id: string | null
   can_advance: boolean
+  mode?: string
+  price_basis?: string
+  holdings?: { instrument: string; quantity: number; sellable: number; reserved: number; market_value: string }[]
   orders: PaperOrder[]
   total_orders: number
   positions: { instrument: string; quantity: number; sellable: number; reserved: number; market_value: string }[]

@@ -167,6 +167,7 @@ function IntradayContent() {
         </Descriptions>
         <div className="qa-dim formal-note" data-testid="intraday-rules-note">
           {t('alerts.cfgBoardNote')}
+          {config.autoSl != null ? ` ${t('alerts.cfgAutoSlNote')}` : ''}
         </div>
         <div className="formal-toolbar" style={{ marginTop: 12 }}>
           <Button
@@ -224,9 +225,9 @@ function IntradayContent() {
               {
                 title: t('alerts.colCode'),
                 render: (_, q) => (
-                  <span>
+                  <Link className="qa-link" to={'/stocks/' + encodeURIComponent(q.instrument_id)}>
                     <strong>{shortCode(q.instrument_id)}</strong> {q.name}
-                  </span>
+                  </Link>
                 ),
               },
               { title: t('alerts.colQuoteAt'), dataIndex: 'quote_at', width: 170, render: (v: string | null) => fmtCnTime(v) },

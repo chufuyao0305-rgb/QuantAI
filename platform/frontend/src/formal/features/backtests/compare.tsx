@@ -1,5 +1,6 @@
 import { ReloadOutlined } from '@ant-design/icons'
-import { Alert, Button } from 'antd'
+import { Alert, Button, Collapse } from 'antd'
+import { Link } from 'react-router-dom'
 import { FormalPage, Guard } from '../../components'
 import { KpiCard, KpiRow } from '../../kit'
 import { term } from '../shared'
@@ -26,7 +27,7 @@ export function BacktestComparePage() {
       }
     >
       <Guard perm="comparisons.manage">
-        <Alert type="warning" showIcon message={t('m3bHint')} />
+        <Alert type="info" showIcon message={tf('bt.compareHint')} />
         {c.error && <Alert type="error" showIcon message={term(t, c.error)} />}
         <KpiRow>
           <KpiCard label={t('m3bFamily')} value={c.families.length} testId="compare-families-kpi" />
@@ -36,7 +37,23 @@ export function BacktestComparePage() {
           <KpiCard label={tf('ui.runActive')} value={c.activeRuns} />
           <KpiCard label={t('m3bReports')} value={c.reports.length} />
         </KpiRow>
-        <CompareStrategyPanels
+        <CompareRunsPanel
+          busy={c.busy}
+          error={c.error}
+          runs={c.runs}
+          runItems={c.runItems}
+          selected={c.selected}
+          setSelected={c.setSelected}
+          onCompare={() => void c.compareSelected()}
+          onOpenRun={(ref) => void c.openRun(ref)}
+          onOpenVersion={(id) => void c.openVersion(id)}
+          onReproduceRun={(row) => void c.reproduceRun(row)}
+          onCancelRun={c.cancelRun}
+        />
+        <Collapse items={[
+          { key: 'versions', label: tf('bt.settings'), children: <>
+            <p>{tf('bt.settingsHint')} <Link to="/strategies">{tn('nav.strategies')}</Link></p>
+            <CompareStrategyPanels
           canManage={c.canManage}
           busy={c.busy}
           families={c.families}
@@ -75,20 +92,12 @@ export function BacktestComparePage() {
           onRunBacktest={() => void c.runBacktest()}
           onCreateFamily={() => void c.createFamily()}
         />
-        <CompareRunsPanel
-          busy={c.busy}
-          error={c.error}
-          runs={c.runs}
-          runItems={c.runItems}
-          selected={c.selected}
-          setSelected={c.setSelected}
-          onCompare={() => void c.compareSelected()}
-          onOpenRun={(ref) => void c.openRun(ref)}
-          onOpenVersion={(id) => void c.openVersion(id)}
-          onReproduceRun={(row) => void c.reproduceRun(row)}
-          onCancelRun={c.cancelRun}
-        />
-        <PortfolioAllocatePanel runItems={c.runItems} selected={c.selected} />
+          </> },
+          { key: 'portfolio', label: tf('bt.portfolio'), children: <>
+            <p>{tf('bt.portfolioHint')} <Link to="/portfolios">{tn('nav.portfolios')}</Link></p>
+            <PortfolioAllocatePanel runItems={c.runItems} selected={c.selected} />
+          </> },
+        ]} />
         <CompareReportsPanel
           busy={c.busy}
           reports={c.reports}

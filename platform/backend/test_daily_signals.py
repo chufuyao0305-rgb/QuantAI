@@ -77,7 +77,9 @@ def test_evaluate_strategy_on_lake_dsl_valuation_and_momentum(tmp_path, monkeypa
             hold_days=20,
         ),
     )
-    res_dsl = daily_signals.evaluate_strategy_on_lake(dsl_strat, as_of=as_of, universe_size=50, top_n=10)
+    res_dsl = daily_signals.evaluate_strategy_on_lake(dsl_strat, as_of=as_of, universe_size=50, top_n=None)
+    assert res_dsl["top_n"] == 10
+    assert res_dsl["top_n_source"] == "strategy"
     assert res_dsl["as_of"] == as_of
     assert [s["instrument_id"] for s in res_dsl["signals"]] == ["CN:SH:600519"]
     assert abs(res_dsl["signals"][0]["roe"] - 0.2464) < 1e-5

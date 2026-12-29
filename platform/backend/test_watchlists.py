@@ -64,7 +64,7 @@ def test_access(client, monkeypatch, tmp_path):
     assert client.delete(url, headers={"Origin":"https://invalid.example"}).status_code == 403
     assert client.put(url, json={}).status_code == 200
     assert client.post("/api/v1/auth/workspace", json={"workspace_id":other}).status_code == 200
-    assert client.get(URL).status_code == client.put(url, json={}).status_code == 403
+    assert client.get(URL).status_code == 200 and client.put(url, json={}).status_code == 403
     with engine.begin() as db:
         db.execute(text("UPDATE memberships SET role='admin' WHERE workspace_id=:id"), dict(id=other))
     assert groups(client) == []

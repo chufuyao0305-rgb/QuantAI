@@ -8,6 +8,7 @@ import { Button, Table, Space, Input, Select, Alert } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Strategy, fmtCnTime, short, term } from '../shared'
 import { DailySignalsPanel } from './daily-signals-panel'
+import { DEFAULT_DSL, DslEditor, dslToParams, type DslDraft } from './dsl-editor'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -26,7 +27,8 @@ export function StrategiesListPage() {
   const [search] = useSearchParams()
   const { data, loading, error, reload } = useLoad<{ items: Strategy[] }>('strategies')
   const [name, setName] = useState('')
-  const [kind, setKind] = useState<'close_momentum' | 'valuation_value'>('close_momentum')
+  const [kind, setKind] = useState<'close_momentum' | 'valuation_value' | 'dsl_rules'>('close_momentum')
+  const [dsl, setDsl] = useState<DslDraft>(DEFAULT_DSL)
   const [window_, setWindow] = useState('1')
   const [field, setField] = useState('pe_ttm')
   const [topN, setTopN] = useState('1')
@@ -108,12 +110,14 @@ export function StrategiesListPage() {
                 hold_days: Number(holdDays) || 5,
               },
             }
-          : {
-              name: name.trim(),
-              kind: 'close_momentum' as const,
-              params: { window: Number(window_) || 1 },
-              ...(source.trim() ? { source_report_id: source.trim() } : {}),
-            }
+          : kind === 'dsl_rules'
+            ? { name: name.trim(), kind, params: dslToParams(dsl) }
+            : {
+                name: name.trim(),
+                kind: 'close_momentum' as const,
+                params: { window: Number(window_) || 1 },
+                ...(source.trim() ? { source_report_id: source.trim() } : {}),
+              }
       await api('strategies', body)
       setName('')
       setSource('')
@@ -160,6 +164,11 @@ export function StrategiesListPage() {
                 },
                 { title: t('strategyKind'), dataIndex: 'kind', width: 160 },
                 {
+                  title: tf('ui.versionOrdinal'),
+                  width: 80,
+                  render: (_v, row) => (row.latest_ordinal ? `v${row.latest_ordinal}` : 'v1'),
+                },
+                {
                   title: t('strategyParams'),
                   width: 220,
                   render: (_v, row) =>
@@ -183,12 +192,27 @@ export function StrategiesListPage() {
                 { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {
                   title: tf('ui.actions'),
-                  width: 170,
+                  width: 220,
                   render: (_v, row) => (
                     <Space size={10}>
                       <Link to={'/strategies/' + row.id} className="qa-link">
                         {tf('ui.view')}
                       </Link>
+                      {can('strategies.manage') && (
+                        <a
+                          className="qa-link"
+                          onClick={() => {
+                            void api('strategies/' + row.id + '/copies', {}, undefined, 'POST')
+                              .then(() => reload())
+                              .catch((reason) => {
+                                if (reason === 'expired') onExpired()
+                                else setActionError(typeof reason === 'string' ? reason : 'unavailable')
+                              })
+                          }}
+                        >
+                          {t('strategyCopy')}
+                        </a>
+                      )}
                       {can('backtests.submit') && (
                         <a
                           className="qa-link"
@@ -196,6 +220,7 @@ export function StrategiesListPage() {
                             navigate(
                               '/backtests/new?strategy=' +
                                 row.id +
+                                (row.latest_version_id ? '&version=' + row.latest_version_id : '') +
                                 (row.kind === 'valuation_value' || row.kind === 'dsl_rules' ? '&engine=pit' : ''),
                             )
                           }
@@ -233,6 +258,7 @@ export function StrategiesListPage() {
                 options={[
                   { value: 'close_momentum', label: t('strategyKindMomentum') },
                   { value: 'valuation_value', label: t('strategyKindValuation') },
+                  { value: 'dsl_rules', label: t('strategyKindDsl') },
                 ]}
               />
               {kind === 'close_momentum' ? (
@@ -255,7 +281,7 @@ export function StrategiesListPage() {
                     style={{ width: 280 }}
                   />
                 </>
-              ) : (
+              ) : kind === 'valuation_value' ? (
                 <>
                   <Select
                     style={{ width: 130 }}
@@ -288,7 +314,8 @@ export function StrategiesListPage() {
                     style={{ width: 110 }}
                   />
                 </>
-              )}
+              ) : null}
+              {kind === 'dsl_rules' && <DslEditor value={dsl} onChange={setDsl} disabled={busy} />}
               <Button type="primary" disabled={busy || !name.trim()} onClick={() => void create()}>
                 {t('strategyCreate')}
               </Button>

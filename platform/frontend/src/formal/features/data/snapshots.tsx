@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useState, type ComponentProps } from 'react'
+import DailyHistory from '@/identity/DailyHistory'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 import { useLoad, Panel, Loadable, KpiRow, KpiCard } from '../../kit'
@@ -83,6 +84,22 @@ type VerifyResult = {
   sample_removed: string[]
   sample_modified: string[]
   checked_at: string
+}
+
+function SnapshotHistory() {
+  const { t: tf } = useTranslation('formal')
+  const { api, onExpired, space } = useFormal()
+  type Snapshots = ComponentProps<typeof DailyHistory>['snapshots']
+  const snaps = useLoad<{ items: Snapshots }>('snapshots')
+  const items = snaps.data?.items ?? []
+  if (!snaps.error && !items.some((s) => s.instrument_id && s.manifest)) return null
+  return (
+    <Panel title={tf('mkt.snapshotHistory')} testId="snapshot-history-panel">
+      <Loadable loading={snaps.loading} error={snaps.error} reload={snaps.reload}>
+        <DailyHistory snapshots={items} api={api} onExpired={onExpired} space={space} hideWatchlists />
+      </Loadable>
+    </Panel>
+  )
 }
 
 export function DataSnapshotsPage() {
@@ -340,6 +357,8 @@ export function DataSnapshotsPage() {
             </Loadable>
           </Panel>
         )}
+
+        <SnapshotHistory />
 
         <Modal
           open={!!verifyModal}

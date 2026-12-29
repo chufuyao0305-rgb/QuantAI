@@ -67,7 +67,8 @@ def build_quote_frame(
     # Try local PIT lake first as fast baseline / fallback map
     lake_map: dict[str, dict[str, Any]] = {}
     try:
-        rows = lake_rows if lake_rows is not None else pit_lake_engine.query_lake_cross_section().get("items", [])
+        rows = lake_rows if lake_rows is not None else pit_lake_engine.query_lake_cross_section(
+            include_fundamentals=False).get("items", [])
         for row in rows:
             for key in (row.get("code"), row.get("instrument_id"), row.get("symbol")):
                 if key:
@@ -79,9 +80,19 @@ def build_quote_frame(
     except Exception:
         lake_map = {}
 
-    target_symbols = symbols or list(dict.fromkeys(
-        str(r.get("instrument_id") or r.get("code") or "") for r in lake_map.values() if r.get("instrument_id") or r.get("code")
-    ))[:10]
+    target_symbols = symbols
+    if not target_symbols:
+        unique = {str(r.get("instrument_id") or r.get("code")): r for r in lake_map.values()
+                  if (r.get("instrument_id") or r.get("code")) and not r.get("suspended")}
+        target_symbols = sorted(unique, key=lambda k: (-float(unique[k].get("turnover") or 0), k))[:10]
+
+    batch: dict[str, dict[str, Any]] = {}
+    if allow_live and live_fetcher is None and target_symbols:
+        import market_data
+        try:
+            batch = market_data.live_quotes([_provider_code_from_symbol(s) or s for s in target_symbols])
+        except Exception:
+            batch = {}
 
     for sym in target_symbols:
         live_row = None
@@ -92,8 +103,11 @@ def build_quote_frame(
                     if live_fetcher is not None:
                         live_row = live_fetcher(provider_code)
                     else:
-                        import astock_market
-                        live_row = astock_market.tencent_realtime_quote(provider_code)
+                        q = batch.get(market_data.normalize_key(provider_code) or "")
+                        if q:
+                            live_row = dict(q, previous_close=q["prev_close"], volume_shares=q.get("volume"),
+                                            amount_cny=q.get("amount"), provider_code=provider_code,
+                                            source_id="tencent_realtime")
                 except Exception:
                     live_row = None
 
@@ -146,9 +160,13 @@ def build_quote_frame(
                 }
             )
 
+    live_count = sum(1 for q in quotes if q["live"])
+    if 0 < live_count < len(quotes):
+        mode = "partial_live"
     return {
         "ts": now_iso,
         "mode": mode,
+        "live_count": live_count,
         "count": len(quotes),
         "items": quotes,
     }

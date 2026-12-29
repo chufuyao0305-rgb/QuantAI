@@ -506,3 +506,50 @@ def test_data_center_canonical_codes_gap_ranges_stats_and_hfq_cross_section(tmp_
     assert jobs[0]["status"] == "succeeded"
 
 
+def test_cross_section_from_rows_preserves_wide_fundamentals_and_hfq():
+    """cross_section_from_rows 须保留宽表财务指标并支持传入 adj_events_df 复权计算。"""
+    import polars as pl
+
+    bars = [
+        dict(instrument_id="CN:SH:600519", date="2025-05-06", open=20.0, high=20.0, low=20.0, close=20.0, volume=100.0, amount=2000.0),
+        dict(instrument_id="CN:SH:600519", date="2025-05-07", open=10.0, high=10.0, low=10.0, close=10.0, volume=200.0, amount=2000.0),
+    ]
+    adj_df = pl.DataFrame([
+        dict(instrument_id="CN:SH:600519", date="2025-05-07", hfq_factor=2.0),
+    ])
+    fundamentals = [
+        dict(
+            instrument_id="CN:SH:600519",
+            report_period="2025-03-31",
+            disclosed_at="2025-04-28",
+            roe=0.22,
+            np_margin=0.51,
+            gp_margin=0.91,
+            net_profit_yoy=0.14,
+            debt_to_assets=0.18,
+            cfo_to_np=1.05,
+        ),
+        # 未来披露不得泄漏
+        dict(
+            instrument_id="CN:SH:600519",
+            report_period="2025-06-30",
+            disclosed_at="2025-08-15",
+            roe=-0.50,
+            debt_to_assets=0.95,
+        ),
+    ]
+    panel = pit_lake_engine.cross_section_from_rows(
+        bars, fundamentals=fundamentals, as_of="2025-05-07", adj_events_df=adj_df
+    )
+    assert len(panel["items"]) == 1
+    row = panel["items"][0]
+    assert row["return_1"] == pytest.approx(0.0, abs=1e-5)
+    assert row["roe"] == pytest.approx(0.22)
+    assert row["debt_to_assets"] == pytest.approx(0.18)
+    assert row["cfo_to_np"] == pytest.approx(1.05)
+    assert row["np_margin"] == pytest.approx(0.51)
+    assert row["gp_margin"] == pytest.approx(0.91)
+    assert row["net_profit_yoy"] == pytest.approx(0.14)
+
+
+

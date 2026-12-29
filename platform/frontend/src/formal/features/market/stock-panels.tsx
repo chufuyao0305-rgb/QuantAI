@@ -1,10 +1,10 @@
 import { useTranslation } from 'react-i18next'
-import { useLoad, Panel, Loadable, KpiRow, KpiCard } from '../../kit'
+import { useLoad, Panel, Loadable } from '../../kit'
 import i18n from '../../i18n'
 import { Button, Alert, Spin, Descriptions, Table, Tag } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { Link } from 'react-router-dom'
-import { BarsResponse, ReportItem, fmtCnTime, short } from '../shared'
+import { ReportItem, fmtCnTime, short } from '../shared'
 import { SentimentTag } from '../news/news-shared'
 
 function useLabels() {
@@ -12,45 +12,6 @@ function useLabels() {
   const { t: tf } = useTranslation('formal')
   const { t } = useTranslation()
   return { tn, tf, t }
-}
-
-type RealtimeQuote = {
-  provider_code: string
-  trading: boolean
-  price: number | null
-  previous_close: number
-  change: number | null
-  change_pct: number | null
-  volume_shares: number | null
-  amount_cny: number
-  as_of: string
-  retrieved_at: string
-}
-
-export function StockRealtime({ instrumentId }: { instrumentId: string }) {
-  const { tn, tf, t } = useLabels()
-  const quote = useLoad<RealtimeQuote>('instruments/' + instrumentId + '/realtime')
-  const data = quote.data
-  const pct = data?.change_pct
-  const number = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2 })
-  return <Panel title={tf('ui.realtimeTitle')} testId="stock-realtime"
-    extra={<Button size="small" icon={<ReloadOutlined />} loading={quote.loading} onClick={quote.reload}>{t('reload')}</Button>}>
-    <Loadable loading={quote.loading && !data} error={quote.error} reload={quote.reload}>
-      {data && <>
-        <KpiRow>
-          <KpiCard label={tf('ui.realtimePrice')} value={data.trading ? data.price : tf('ui.realtimeSuspended')}
-            foot={data.provider_code} />
-          <KpiCard label={tn('common.changePct')} value={pct == null ? '—' :
-            <span className={pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat'}>
-              {new Intl.NumberFormat(undefined, { signDisplay: 'exceptZero', maximumFractionDigits: 2 }).format(pct)}%
-            </span>} foot={`${tf('ui.preClose')} ${data.previous_close}`} />
-          <KpiCard label={tf('ui.volume')} value={data.volume_shares == null ? '—' : number.format(data.volume_shares)} />
-          <KpiCard label={tf('ui.turnover')} value={number.format(data.amount_cny)} />
-        </KpiRow>
-        <p className="qa-dim formal-note">{tf('ui.realtimeNote').replace('{{asOf}}', data.as_of)}</p>
-      </>}
-    </Loadable>
-  </Panel>
 }
 
 type FundamentalItem = {
@@ -174,37 +135,5 @@ export function StockReports({ instrumentId }: { instrumentId: string }) {
           { title: tn('common.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
         ]} />
     </Loadable>
-  </Panel>
-}
-
-export function StockQuantSummary({ history }: { history: BarsResponse }) {
-  const { tn, tf } = useLabels()
-  const recent = history.items.slice(-20)
-  const closes = recent.map((row) => Number(row.close))
-  const first = closes[0]
-  const last = closes[closes.length - 1]
-  const cumulative = closes.length > 1 && first > 0 && last > 0 ? last / first - 1 : undefined
-  const changes = closes.slice(1).map((close, index) => close / closes[index] - 1)
-  const mean = changes.reduce((sum, change) => sum + change, 0) / changes.length
-  const volatility = changes.length > 1 && changes.every(Number.isFinite) ? Math.sqrt(
-    changes.reduce((sum, change) => sum + (change - mean) ** 2, 0) / (changes.length - 1),
-  ) : undefined
-  const formatPercent = new Intl.NumberFormat(i18n.language, { style: 'percent', maximumFractionDigits: 2 })
-  const percent = (value: number | undefined) => value === undefined ? '—' : formatPercent.format(value)
-
-  return <Panel title={tf('ui.stockQuantTitle')} testId="stock-quant-summary"
-    extra={<Link to="/quant/factors">{tn('nav.quantFactors')}</Link>}>
-    <KpiRow>
-      <KpiCard label={tf('ui.stockQuantReturn')} value={percent(cumulative)} />
-      <KpiCard label={tf('ui.stockQuantVolatility')} value={percent(volatility)} />
-      <KpiCard label={tf('ui.stockQuantBars')} value={recent.length} />
-    </KpiRow>
-    <p className="qa-dim formal-note">
-      {history.source_id} · {history.price_basis} · {recent[0]?.trade_date ?? '—'} – {recent.at(-1)?.trade_date ?? '—'}
-    </p>
-    {history.price_basis === 'raw' && <p className="qa-dim formal-note">{tf('ui.quantRawWarning')}</p>}
-    <Alert className="qa-mt12" type="info" showIcon message={tf('ui.predictionScopeTitle')} description={<>
-      {tf('ui.predictionScope')} <Link to="/quant/models">{tn('nav.quantModels')}</Link>
-    </>} />
   </Panel>
 }

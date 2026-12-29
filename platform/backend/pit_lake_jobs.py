@@ -160,7 +160,7 @@ def _execute_kind(kind: str, params: dict, *, db_callback: Callable[[], Any] | N
         end_d = date.fromisoformat(str(params["end_date"])) if params.get("end_date") else date.today()
         start_d = end_d - timedelta(days=90)
         try:
-            daily = omd.get_benchmark_daily(index_code, start_d.isoformat(), end_d.isoformat(), allow_fetch=True)
+            daily = omd.refresh_benchmark_daily(index_code, start_d.isoformat(), end_d.isoformat())
         except Exception:
             daily = []
         res = oc.sync_benchmark_sector_inputs(
@@ -185,8 +185,13 @@ def _execute_kind(kind: str, params: dict, *, db_callback: Callable[[], Any] | N
     if kind == "sync_moneyflow":
         import pit_moneyflow_lake
         td = date.fromisoformat(str(params["trade_date"])) if params.get("trade_date") else None
-        mf_res = pit_moneyflow_lake.sync_daily_moneyflow(td)
         margin_res: dict[str, Any] = dict(rows_written=0, error=None)
+        try:
+            mf_res = pit_moneyflow_lake.sync_daily_moneyflow(td)
+        except ValueError as exc:
+            if str(exc) != "MONEYFLOW_SESSION_MISMATCH" or not bool(params.get("include_margin", True)):
+                raise
+            mf_res = dict(trade_date=None, rows_written=0, error=str(exc))
         if bool(params.get("include_margin", True)):
             try:
                 margin_res = pit_moneyflow_lake.sync_margin_data(td)

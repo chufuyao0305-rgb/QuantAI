@@ -9,6 +9,7 @@ import paper,joint_screens
 
 SYMBOLS=tuple('SYNTH_'+str(i) for i in range(4))
 ALGORITHM='close-weight-lot-floor-cash-reserve-v1'
+ALGORITHM_V2='close-weight-lot-floor-cash-reserve-v2'
 
 
 class Portfolio(BaseModel,extra='forbid'):
@@ -72,7 +73,10 @@ def describe(db,space,user,identifier):
     p=get(db,space,user,identifier)
     account=paper.read(db,space,user,p.account_id)
     latest=db.scalar(text('SELECT id FROM portfolio_targets WHERE portfolio_id=:p ORDER BY ordinal DESC LIMIT 1'),dict(p=p.id))
-    return dict(id=str(p.id),name=p.name,account_id=str(p.account_id),account_name=account['name'],latest_target_id=str(latest) if latest else None)
+    return dict(id=str(p.id),name=p.name,account_id=str(p.account_id),account_name=account['name'],latest_target_id=str(latest) if latest else None,
+                as_of=account['as_of'],session=account['session'],equity=account['equity'],cash=account['cash'],
+                available_cash=account['available_cash'],price_basis=account.get('price_basis'),mode=account.get('mode'),
+                holdings=account.get('holdings') or [],synthetic=bool(account.get('synthetic',True)))
 
 
 def draft_source(db,space,user,body,account_symbols=None):
@@ -85,11 +89,22 @@ def draft_source(db,space,user,body,account_symbols=None):
     if (not included or not included.issubset(draft['instruments']) or len(set(body.excluded_instruments))!=len(body.excluded_instruments)
         or set(body.excluded_instruments)!=omitted): raise ValueError('PORTFOLIO_SOURCE_SELECTION_INVALID')
     if not body.acknowledge_cross_dataset: raise ValueError('PORTFOLIO_CROSS_DATASET_ACK_REQUIRED')
-    return dict(draft_id=str(body.source_draft_id),draft_sha256=digest(draft),parent_task_id=draft['parent_task_id'],
-                report_sha256=draft['report_sha256'],prediction_id=draft['prediction_id'],as_of=draft['as_of'],
-                mapping_sha256=draft['mapping']['sha256'],mapping_policy='synthetic_symbol_identity_v1',cross_dataset=True,
-                included=[dict(source=s,target=s) for s in draft['instruments'] if s in included],
-                excluded=[dict(instrument=s,reason='UNSUPPORTED_PAPER_SYMBOL' if s not in supported else 'USER_EXCLUDED') for s in draft['instruments'] if s in omitted])
+    is_real_cn=all(str(s).startswith('CN:') for s in draft['instruments'])
+    src_kind=draft.get('source_kind','prediction')
+    # NOTE: 真实 A 股草稿不再绑定 synthetic_symbol_identity_v1；合成预测草稿保留原策略名以确保历史哈希不变
+    policy='canonical_cn_symbol_v1' if is_real_cn and src_kind in ('lake_research','screen_cross_section') else 'synthetic_symbol_identity_v1'
+    out=dict(draft_id=str(body.source_draft_id),draft_sha256=digest(draft),parent_task_id=draft['parent_task_id'],
+             report_sha256=draft['report_sha256'],prediction_id=draft.get('prediction_id'),as_of=draft['as_of'],
+             mapping_sha256=draft['mapping']['sha256'],mapping_policy=policy,cross_dataset=True,
+             included=[dict(source=s,target=s) for s in draft['instruments'] if s in included],
+             excluded=[dict(instrument=s,reason='UNSUPPORTED_PAPER_SYMBOL' if s not in supported else 'USER_EXCLUDED') for s in draft['instruments'] if s in omitted])
+    if src_kind in ('lake_research','screen_cross_section'):
+        out['source_kind']=src_kind
+    if draft.get('lake_research_task_id'):
+        out['lake_research_task_id']=draft['lake_research_task_id']
+    if draft.get('screen_task_id'):
+        out['screen_task_id']=draft['screen_task_id']
+    return out
 
 
 def create_target(db,space,user,identifier,key,body):
@@ -109,7 +124,7 @@ def create_target(db,space,user,identifier,key,body):
     parent=target(db,space,user,latest.id) if latest else None
     source=draft_source(db,space,user,body,account_symbols)
     config=dict(body.model_dump(mode='json'),algorithm=ALGORITHM,cash_weight=str(1-sum(body.weights.values(),D(0))),source=source,
-                parent_sha256=parent['sha256'] if parent else None,limitations=account['limitations']+['NO_INDUSTRY_DATA','CROSS_DATASET_SIGNALS_REQUIRE_CUTOFF'])
+                parent_sha256=parent['sha256'] if parent else None,limitations=account['limitations']+['CROSS_DATASET_SIGNALS_REQUIRE_CUTOFF'])
     identifier=db.scalar(text('INSERT INTO portfolio_targets(portfolio_id,ordinal,parent_id,config,sha256,idempotency_key,input_hash) VALUES (:p,:n,:parent,CAST(:c AS jsonb),:h,:k,:input) RETURNING id'),dict(p=p.id,n=latest.ordinal+1 if latest else 1,parent=body.parent_version_id,c=encoded(config),h=digest(config),k=key,input=fingerprint))
     return target(db,space,user,identifier),True
 
@@ -135,7 +150,7 @@ def state(a):
     return dict(account_id=a['id'],session=a['session'],ledger_sha256=a['ledger_sha256'],snapshot_sha256=a['snapshot_sha256'],rule_sha256=a['rule']['sha256'])
 
 
-def build(inputs):
+def build(inputs,legacy=False):
     a=inputs['account'];v=inputs['target'];cfg=v['config'];equity=D(a['equity']);weights=cfg['weights']
     marks={b['instrument_id']:D(str(b['close'])) for b in a['bars']};positions={p['instrument']:p for p in a['positions']}
     symbols=sorted(marks.keys())
@@ -152,21 +167,26 @@ def build(inputs):
             buy_reserve+=reserve;turnover+=count*marks[symbol]
             orders.append(dict(instrument=symbol,side=side,quantity=count,limit_price=format(marks[symbol],'.4f'),tif='DAY'))
         bar=next(b for b in a['bars'] if b['instrument_id']==symbol)
+        capacity=int(D(bar['volume'])*D(a['rule']['config']['participation'])//100)*100
+        if not legacy and delta and abs(delta)>capacity: violations.append('PORTFOLIO_CAPACITY_LIMIT')
         rows.append(dict(instrument=symbol,weight=str(weight),price=paper.amount(marks[symbol]),held=position['quantity'],sellable=position['sellable'],target_quantity=quantity,delta=delta,
-                         buy_reserve=paper.amount(reserve),known_session_capacity=int(D(bar['volume'])*D(a['rule']['config']['participation'])//100)*100))
+                         buy_reserve=paper.amount(reserve),known_session_capacity=capacity))
     ratio=turnover/equity if equity else D(0)
     if ratio>D(cfg['max_turnover']): violations.append('PORTFOLIO_TURNOVER_LIMIT')
+    sell_credit=sum((D(marks[o['instrument']])*o['quantity'] for o in orders if o['side']=='sell'), D(0))
     if buy_reserve>D(a['available_cash']): violations.append('PORTFOLIO_CASH_SHORTFALL')
     if a['total_orders']+len(orders)>200: violations.append('PORTFOLIO_ORDER_COUNT_LIMIT')
     if not a['can_advance']: violations.append('PAPER_END_OF_DATA')
     if cfg['source'] and cfg['source']['as_of']>a['as_of']: violations.append('PORTFOLIO_SOURCE_IN_FUTURE')
     is_synth=bool(a.get('synthetic',True))
-    return dict(kind='rebalance_proposal',algorithm=ALGORITHM,portfolio_id=v['portfolio_id'],target_version_id=v['id'],target_sha256=v['sha256'],
+    report=dict(kind='rebalance_proposal',algorithm=ALGORITHM if legacy else ALGORITHM_V2,portfolio_id=v['portfolio_id'],target_version_id=v['id'],target_sha256=v['sha256'],
                 account=state(a),as_of=a['as_of'],equity=a['equity'],cash=a['cash'],available_cash=a['available_cash'],cash_weight=cfg['cash_weight'],
                 rows=rows,orders=orders,buy_reserve=paper.amount(buy_reserve),cash_after_reservation=paper.amount(D(a['available_cash'])-buy_reserve),
                 turnover_notional=paper.amount(turnover),turnover_ratio=paper.amount(ratio),violations=sorted(set(violations)),
                 executable=bool(orders) and not violations,source=cfg['source'],synthetic=is_synth,virtual_money=True,
                 limitations=cfg['limitations']+['CURRENT_CLOSE_LIMIT_NOT_GUARANTEED_FILL','SELL_PROCEEDS_NOT_AVAILABLE_BEFORE_FILL'])
+    if not legacy: report['sell_proceeds_pending']=paper.amount(sell_credit)
+    return report
 
 
 def create_plan(db,space,user,identifier,key,body):
@@ -191,7 +211,8 @@ def load_plan(db,space,user,identifier,lock=False):
     row=db.execute(text('SELECT * FROM rebalance_plans WHERE id=:id'+(' FOR UPDATE' if lock else ' FOR SHARE')),dict(id=identifier)).first()
     if not row: raise ValueError('PORTFOLIO_PLAN_MISSING')
     p=get(db,space,user,row.portfolio_id)
-    if digest(row.inputs)!=row.input_sha256 or digest(row.report)!=row.sha256 or build(row.inputs)!=row.report: raise ValueError('PORTFOLIO_PLAN_INTEGRITY')
+    legacy='sell_proceeds_pending' not in row.report
+    if digest(row.inputs)!=row.input_sha256 or digest(row.report)!=row.sha256 or build(row.inputs,legacy=legacy)!=row.report: raise ValueError('PORTFOLIO_PLAN_INTEGRITY')
     v=target(db,space,user,row.target_id)
     if v!=row.inputs['target'] or row.inputs['account']['id']!=str(p.account_id): raise ValueError('PORTFOLIO_PLAN_INTEGRITY')
     return row,p

@@ -31,7 +31,8 @@ export function JointDetailModal({
   onCreateDraft,
   onDownload,
 }: JointDetailModalProps) {
-  const { tf, t } = useJointLabels()
+  const { tf, t, instance } = useJointLabels()
+  const isZh = (instance.language || 'zh').startsWith('zh')
   return (
     <Modal
       width={1180}
@@ -45,6 +46,12 @@ export function JointDetailModal({
       <p className="qa-dim formal-note" style={{ marginTop: 10 }}>
         <span className="qa-mono">{view.task_id}</span> · {term(t, view.status)} · {t('jointAsOf')}:{' '}
         {view.request.as_of}
+        {view.request.evidence_profile === 'pit_rich_v2' && (
+          <> · <Tag color="blue">{isZh ? 'PIT 多维证据包 v2' : 'PIT Rich v2'}</Tag></>
+        )}
+        {view.request.blind_eval && (
+          <> · <Tag color="purple">{isZh ? '双盲去锚定' : 'Blind Eval'}</Tag></>
+        )}
       </p>
       <p className="qa-dim formal-note">
         <span className="qa-mono qa-small">{view.input_sha256}</span>
@@ -68,16 +75,22 @@ export function JointDetailModal({
               value={`${view.result.counts.evaluated} / ${view.result.counts.selected} / ${view.result.counts.total}`}
             />
             <KpiCard
-              label={view.result.source_kind === 'lake_research' ? '5年湖研究源' : t('jointQuantScore')}
-              value={view.result.lake_research_task_id ?? view.result.prediction_id ?? '—'}
+              label={
+                view.result.source_kind === 'lake_research'
+                  ? (isZh ? '5年湖研究源' : 'Lake Source')
+                  : view.result.source_kind === 'screen_cross_section'
+                    ? (isZh ? '条件选股源' : 'Screen Source')
+                    : t('jointQuantScore')
+              }
+              value={view.result.lake_research_task_id ?? view.result.screen_task_id ?? view.result.prediction_id ?? '—'}
             />
             {view.result.universe_size && (
               <KpiCard label="全市场截面标的数" value={view.result.universe_size} />
             )}
             {view.result.fusion_summary && (
               <KpiCard
-                label="共识 / 分歧 / 部分"
-                value={`${view.result.fusion_summary.aligned} / ${view.result.fusion_summary.divergent} / ${view.result.fusion_summary.partial}`}
+                label={isZh ? '共识 / 分歧 / 部分 / 否决' : 'Aligned / Div / Partial / Veto'}
+                value={`${view.result.fusion_summary.aligned} / ${view.result.fusion_summary.divergent} / ${view.result.fusion_summary.partial}${view.result.fusion_summary.vetoed != null ? ` / ${view.result.fusion_summary.vetoed}` : ''}`}
               />
             )}
           </KpiRow>
@@ -175,7 +188,55 @@ export function JointDetailModal({
                 dataIndex: 'label',
                 render: (v: string | null) => (v ? term(t, v) : '—'),
               },
-              { title: t('jointScore'), dataIndex: 'joint_score', render: (v: number | null) => numeric(v) },
+              {
+                title: isZh ? 'AI 评分' : 'AI Score',
+                dataIndex: 'ai_score',
+                align: 'right',
+                width: 110,
+                render: (v: number | undefined, row) =>
+                  v !== undefined && v !== null ? (
+                    <Space size={4}>
+                      <span>{numeric(v)}</span>
+                      {row.score_source === 'ai_score' && <Tag color="blue">{isZh ? '直出' : 'Direct'}</Tag>}
+                    </Space>
+                  ) : row.ai_status === 'evaluated' ? (
+                    <Tag>{isZh ? '标签映射' : 'Label'}</Tag>
+                  ) : (
+                    '—'
+                  ),
+              },
+              {
+                title: isZh ? '置信度' : 'Confidence',
+                dataIndex: 'confidence',
+                width: 90,
+                render: (v: 'low' | 'medium' | 'high' | undefined) => {
+                  if (!v) return '—'
+                  const color = v === 'high' ? 'green' : v === 'medium' ? 'gold' : 'default'
+                  const label = isZh ? (v === 'high' ? '高' : v === 'medium' ? '中' : '低') : v
+                  return <Tag color={color}>{label}</Tag>
+                },
+              },
+              {
+                title: t('jointScore'),
+                dataIndex: 'joint_score',
+                render: (v: number | null, row) => (
+                  <Space size={4} wrap>
+                    <span>{numeric(v)}</span>
+                    {row.risk_veto && (
+                      <Tag color="red">
+                        {row.risk_veto === 'fundamental_and_ai_veto'
+                          ? (isZh ? '双重否决' : 'Dual Veto')
+                          : row.risk_veto === 'ai_low_score_veto'
+                            ? (isZh ? 'AI低分否决' : 'AI Veto')
+                            : (isZh ? '财报红旗降权' : 'Risk Penalty')}
+                      </Tag>
+                    )}
+                    {row.effective_ai_weight != null && (
+                      <span className="qa-dim qa-small">w:{row.effective_ai_weight.toFixed(2)}</span>
+                    )}
+                  </Space>
+                ),
+              },
               {
                 title: t('jointRank'),
                 dataIndex: 'joint_rank',
@@ -198,6 +259,63 @@ export function JointDetailModal({
                   </p>
                   <p className="qa-dim formal-note">{fmtCnTime(row.evidence.available_at)}</p>
                   {row.assessment && <p>{row.assessment}</p>}
+                  {row.key_risks && row.key_risks.length > 0 && (
+                    <Space wrap size={[4, 4]} style={{ marginBottom: 8 }}>
+                      <span className="qa-dim qa-small">{isZh ? '关键风险：' : 'Key risks: '}</span>
+                      {row.key_risks.map((risk, idx) => (
+                        <Tag key={`${row.instrument}-risk-${idx}`} color="orange">
+                          {risk}
+                        </Tag>
+                      ))}
+                    </Space>
+                  )}
+                  {row.evidence.evidence_bundle && (
+                    <div style={{ marginBottom: 10 }}>
+                      <Space wrap size={[6, 6]} style={{ marginBottom: 6 }}>
+                        <Tag color="blue">{row.evidence.evidence_bundle.industry || (isZh ? '未分类行业' : 'Unknown Ind')}</Tag>
+                        {row.evidence.evidence_bundle.valuation?.pe_ttm != null && (
+                          <Tag>PE {row.evidence.evidence_bundle.valuation.pe_ttm.toFixed(1)}</Tag>
+                        )}
+                        {row.evidence.evidence_bundle.valuation?.pb_mrq != null && (
+                          <Tag>PB {row.evidence.evidence_bundle.valuation.pb_mrq.toFixed(2)}</Tag>
+                        )}
+                        {row.evidence.evidence_bundle.fundamentals?.roe != null && (
+                          <Tag>ROE {(row.evidence.evidence_bundle.fundamentals.roe * 100).toFixed(1)}%</Tag>
+                        )}
+                        {row.evidence.evidence_bundle.fundamentals?.net_profit_yoy != null && (
+                          <Tag>
+                            {isZh ? '净利同比' : 'NP YoY'} {(row.evidence.evidence_bundle.fundamentals.net_profit_yoy * 100).toFixed(1)}%
+                          </Tag>
+                        )}
+                        {row.evidence.evidence_bundle.fundamentals?.debt_to_assets != null && (
+                          <Tag>
+                            {isZh ? '负债率' : 'Debt'} {(row.evidence.evidence_bundle.fundamentals.debt_to_assets * 100).toFixed(1)}%
+                          </Tag>
+                        )}
+                        {row.evidence.evidence_bundle.tech_summary?.return_20d != null && (
+                          <Tag>
+                            20D {(row.evidence.evidence_bundle.tech_summary.return_20d * 100).toFixed(1)}%
+                          </Tag>
+                        )}
+                        {row.evidence.evidence_bundle.tech_summary?.max_drawdown_60d != null && (
+                          <Tag>
+                            60D MDD {(row.evidence.evidence_bundle.tech_summary.max_drawdown_60d * 100).toFixed(1)}%
+                          </Tag>
+                        )}
+                        {row.evidence.evidence_bundle.anomaly_flags?.flags?.map((f) => (
+                          <Tag key={f.code} color={f.severity === 'high' ? 'red' : f.severity === 'medium' ? 'gold' : 'green'}>
+                            {f.label}
+                          </Tag>
+                        ))}
+                      </Space>
+                      {row.evidence.evidence_bundle.recent_news && row.evidence.evidence_bundle.recent_news.length > 0 && (
+                        <div className="qa-small qa-dim">
+                          {isZh ? 'PIT 资讯：' : 'PIT News: '}
+                          {row.evidence.evidence_bundle.recent_news.map((n) => n.title).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <Table
                     className="qa-table"
                     rowKey="date"

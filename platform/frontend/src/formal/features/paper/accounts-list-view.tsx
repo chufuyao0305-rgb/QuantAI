@@ -21,6 +21,10 @@ type PaperAccountsListViewProps = {
   pitDatasets: { id: string; start_date: string; end_date: string; instrument_count: number }[]
   pitDatasetId: string
   setPitDatasetId: (v: string) => void
+  mode: 'replay' | 'forward'
+  setMode: (v: 'replay' | 'forward') => void
+  useSynthetic: boolean
+  setUseSynthetic: (v: boolean) => void
   ruleName: string
   setRuleName: (v: string) => void
   rate: string
@@ -49,6 +53,10 @@ export function PaperAccountsListView({
   pitDatasets,
   pitDatasetId,
   setPitDatasetId,
+  mode,
+  setMode,
+  useSynthetic,
+  setUseSynthetic,
   ruleName,
   setRuleName,
   rate,
@@ -117,15 +125,30 @@ export function PaperAccountsListView({
               />
               <Select
                 style={{ minWidth: 260 }}
-                allowClear
-                placeholder="行情源：选择真实 PIT 数据集（留空为合成）"
-                value={pitDatasetId || undefined}
+                aria-label="行情源"
+                placeholder="真实 PIT 数据集"
+                disabled={useSynthetic}
+                value={useSynthetic ? undefined : pitDatasetId || undefined}
                 onChange={(v) => setPitDatasetId(v ?? '')}
                 options={pitDatasets.map((p) => ({
                   value: p.id,
                   label: `真实PIT · ${p.start_date}~${p.end_date} (${p.instrument_count}只)`,
                 }))}
               />
+              <Select
+                style={{ minWidth: 180 }}
+                aria-label="账户模式"
+                disabled={useSynthetic}
+                value={useSynthetic ? 'replay' : mode}
+                onChange={(v) => setMode(v)}
+                options={[
+                  { value: 'forward', label: '前瞻跟踪' },
+                  { value: 'replay', label: '时点回放' },
+                ]}
+              />
+              <Button disabled={busy} onClick={() => setUseSynthetic(!useSynthetic)}>
+                {useSynthetic ? '改用真实 PIT' : '合成测试账户'}
+              </Button>
               <Button type="primary" disabled={busy || !name.trim() || !rule} onClick={() => void onCreate()}>
                 {t('paperCreate')}
               </Button>

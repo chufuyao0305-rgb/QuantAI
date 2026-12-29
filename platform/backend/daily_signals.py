@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import json
+import logging
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import BaseModel, Field
@@ -14,12 +15,15 @@ import pit_lake_engine
 import strategies
 import strategy_deployments
 import strategy_dsl
+import strategy_eval
+
+LOG = logging.getLogger(__name__)
 
 
 class DailySignalRunRequest(BaseModel, extra="forbid"):
     strategy_ids: list[UUID] | None = Field(default=None, max_length=5)
     as_of: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
-    top_n: int = Field(default=10, ge=1, le=50)
+    top_n: int | None = Field(default=None, ge=1, le=50)
     universe_size: int = Field(default=300, ge=30, le=1500)
     run_deployments: bool = True
     push_webhook: bool = True
@@ -150,6 +154,7 @@ def _serialize_digest(row) -> dict:
             return default
         return v if isinstance(v, (list, dict)) else json.loads(v)
 
+    plan = _j(getattr(row, "rebalance_plan", None), {}) or {}
     return dict(
         id=str(row.id),
         workspace_id=str(row.workspace_id),
@@ -160,10 +165,15 @@ def _serialize_digest(row) -> dict:
         strategy_kind=row.strategy_kind,
         universe_size=int(row.universe_size),
         top_n=int(row.top_n),
+        strategy_version_id=plan.get("strategy_version_id"),
+        strategy_ordinal=plan.get("strategy_ordinal"),
+        top_n_source=plan.get("top_n_source"),
+        hold_days=plan.get("hold_days"),
+        hold_reuse=plan.get("hold_reuse"),
         signals=_j(row.signals, []),
         added=_j(row.added, []),
         dropped=_j(row.dropped, []),
-        rebalance_plan=_j(getattr(row, "rebalance_plan", None), {}),
+        rebalance_plan=plan,
         deployments_triggered=_j(row.deployments_triggered, []),
         webhook_results=_j(row.webhook_results, []),
         status=row.status,
@@ -203,6 +213,7 @@ def build_rebalance_plan(
     reference_mode: str = "model_1m",
     account_name: str | None = None,
     cash_buffer_ratio: float = 0.05,
+    hold_book: bool = False,
 ) -> dict:
     """Generate an actionable A-share rebalance checklist with target weights, lot-rounded orders, turnover & fees."""
     equity = max(0.0, float(reference_equity or 0.0))
@@ -217,7 +228,7 @@ def build_rebalance_plan(
     for s in priced_signals:
         inst = str(s["instrument_id"])
         close = float(s["close"])
-        t_qty = _a_share_target_qty(inst, per_budget, close)
+        t_qty = cur_pos.get(inst, 0) if hold_book else _a_share_target_qty(inst, per_budget, close)
         target_by_id[inst] = dict(
             instrument_id=inst,
             name=str(s.get("name") or ""),
@@ -238,6 +249,8 @@ def build_rebalance_plan(
     extra_meta = dropped_meta or {}
     for inst, cur_qty in sorted(cur_pos.items()):
         tgt = target_by_id.get(inst)
+        if hold_book and tgt is None and inst not in extra_meta:
+            continue
         t_qty = tgt["target_qty"] if tgt is not None else 0
         if t_qty < cur_qty:
             delta = cur_qty - t_qty
@@ -329,6 +342,7 @@ def evaluate_strategy_on_lake(
     as_of: str | None = None,
     universe_size: int = 300,
     top_n: int | None = None,
+    track_held: bool = False,
 ) -> dict:
     """Evaluate a strategy on the local PIT lake strictly up to `as_of` (zero lookahead).
 
@@ -349,7 +363,7 @@ def evaluate_strategy_on_lake(
     cs_by_inst = {item["instrument_id"]: item for item in items}
     kind = strategy["kind"]
     params = strategy.get("params") or {}
-    limit = int(top_n or params.get("top_n") or 10)
+    limit, top_n_source = strategy_eval.resolve_top_n(strategy, top_n)
 
     def _enrich(sym: str, score: float, reason: str, ind: dict | None = None, close_fb: float | None = None) -> dict:
         meta = cs_by_inst.get(sym) or {}
@@ -398,36 +412,17 @@ def evaluate_strategy_on_lake(
             pool.sort(key=lambda x: float(x.get("amount") or x.get("volume") or 0.0), reverse=True)
             pool = pool[:universe_size]
         scanned = len(pool)
-        if kind == "dsl_rules" and validated_dsl is not None:
-            rank_by = validated_dsl["rank_by"]
-            reverse = validated_dsl["rank_order"] == "desc"
-            for row in pool:
-                if strategy_dsl._matches(row, validated_dsl["entry_rules"], validated_dsl["entry_logic"]):
-                    val = row.get(rank_by)
-                    if val is None:
-                        continue
-                    signals.append(_enrich(
-                        row["instrument_id"], float(val),
-                        f"dsl:{validated_dsl['entry_logic']}:rank={rank_by}", row,
-                    ))
-            signals.sort(key=lambda s: (s["score"], s["instrument_id"]), reverse=reverse)
-        elif kind == "valuation_value":
-            field = params.get("field", "pe_ttm")
-            for row in pool:
-                val = row.get(field)
-                if val is None or float(val) <= 0:
-                    continue
-                signals.append(_enrich(row["instrument_id"], float(val), f"valuation:{field}_asc", row))
-            signals.sort(key=lambda s: (s["score"], s["instrument_id"]))
-        else:
-            win = int(params.get("window", 5))
-            ret_key = f"return_{win}"
-            for row in pool:
-                val = row.get(ret_key)
-                if val is not None and float(val) > 0:
-                    signals.append(_enrich(row["instrument_id"], float(val), f"momentum:{win}d", row))
-            signals.sort(key=lambda s: (s["score"], s["instrument_id"]), reverse=True)
-        return dict(as_of=resolved_as_of, universe_size=scanned, top_n=limit, signals=signals[:limit])
+        picked = strategy_eval.select_from_rows(strategy, pool, limit)
+        for item in picked:
+            row = item.get("row") or cs_by_inst.get(item["instrument_id"]) or {}
+            signals.append(_enrich(item["instrument_id"], float(item["score"]), item["reason"], row))
+        result = dict(
+            as_of=resolved_as_of, universe_size=scanned, top_n=limit,
+            top_n_source=top_n_source, signals=signals,
+        )
+        if track_held:
+            result["held_rows"] = cs_by_inst
+        return result
 
     # Fallback: load multi-day series via pit_backtest.load_from_lake
     end_dt = date.fromisoformat(resolved_as_of)
@@ -437,85 +432,125 @@ def evaluate_strategy_on_lake(
         end_dt.isoformat(),
         universe_size=universe_size,
     )
-    bars_by_inst: dict[str, list[dict]] = {}
-    for b in dataset.get("bars") or []:
-        sym = b.get("instrument_id") or b.get("instrument")
-        if sym:
-            bars_by_inst.setdefault(sym, []).append(b)
-    for sym in bars_by_inst:
-        bars_by_inst[sym].sort(key=lambda r: str(r["date"])[:10])
+    bars_by_inst, val_by_inst, fund_by_inst = strategy_eval.bars_maps_from_dataset(dataset)
+    skip_flags = {
+        sym: dict(is_st=bool(meta.get("is_st")), suspended=bool(meta.get("suspended")), name=meta.get("name"), industry=meta.get("industry"))
+        for sym, meta in cs_by_inst.items()
+    }
+    picked = strategy_eval.select_from_series(
+        strategy, bars_by_inst, val_by_inst, fund_by_inst, top_n=limit, skip_flags=skip_flags,
+    )
+    for item in picked:
+        row = item.get("row") or {}
+        series = bars_by_inst.get(item["instrument_id"]) or []
+        close_fb = series[-1].get("raw_close") if series else None
+        signals.append(_enrich(item["instrument_id"], float(item["score"]), item["reason"], row, close_fb))
 
-    val_by_inst: dict[str, dict[str, dict]] = {}
-    for v in dataset.get("valuations") or []:
-        sym = v.get("instrument") or v.get("instrument_id")
-        if sym:
-            val_by_inst.setdefault(sym, {})[str(v["date"])[:10]] = v
-
-    fund_by_inst: dict[str, list[dict]] = {}
-    for f in dataset.get("fundamentals") or []:
-        sym = f.get("instrument") or f.get("instrument_id")
-        if sym:
-            fund_by_inst.setdefault(sym, []).append(f)
-
-    if kind == "dsl_rules" and validated_dsl is not None:
-        rank_by = validated_dsl["rank_by"]
-        reverse = validated_dsl["rank_order"] == "desc"
-        for sym in sorted(bars_by_inst.keys()):
-            series = bars_by_inst[sym]
-            if len(series) < 2:
-                continue
-            meta = cs_by_inst.get(sym) or {}
-            if meta.get("is_st") or meta.get("suspended"):
-                continue
-            inds = strategy_dsl._compute_symbol_indicators(
-                series, val_by_inst.get(sym, {}), fund_by_inst.get(sym, [])
-            )
-            latest = inds[-1]
-            if strategy_dsl._matches(latest, validated_dsl["entry_rules"], validated_dsl["entry_logic"]):
-                val = latest.get(rank_by)
-                if val is None:
-                    continue
-                signals.append(_enrich(
-                    sym, float(val), f"dsl:{validated_dsl['entry_logic']}:rank={rank_by}",
-                    latest, series[-1].get("close"),
-                ))
-        signals.sort(key=lambda s: (s["score"], s["instrument_id"]), reverse=reverse)
-    else:
-        win = max(1, int(params.get("window", 5)))
-        for sym, series in bars_by_inst.items():
-            if len(series) <= win:
-                continue
-            meta = cs_by_inst.get(sym) or {}
-            if meta.get("is_st") or meta.get("suspended"):
-                continue
-            prev_c = float(series[-1 - win]["close"])
-            cur_c = float(series[-1]["close"])
-            if prev_c > 0 and cur_c > prev_c:
-                signals.append(_enrich(sym, cur_c / prev_c - 1.0, f"momentum:{win}d", None, cur_c))
-        signals.sort(key=lambda s: (s["score"], s["instrument_id"]), reverse=True)
-
-    return dict(
+    result = dict(
         as_of=resolved_as_of,
         universe_size=len(dataset.get("universe") or []),
         top_n=limit,
-        signals=signals[:limit],
+        top_n_source=top_n_source,
+        signals=signals,
     )
+    if track_held:
+        result["held_rows"] = cs_by_inst
+    return result
 
 
-def _previous_signal_rows(db, space, strategy_id: UUID, current_as_of: str) -> list[dict]:
+def _previous_digest(db, space, strategy_id: UUID, current_as_of: str) -> dict | None:
     prev = db.execute(
         text("""
-            SELECT signals FROM daily_signal_digests
+            SELECT as_of, signals, rebalance_plan FROM daily_signal_digests
             WHERE workspace_id=:s AND strategy_id=:sid AND as_of < CAST(:as_of AS date)
             ORDER BY as_of DESC, created_at DESC
             LIMIT 1
         """),
         dict(s=space, sid=strategy_id, as_of=current_as_of),
     ).first()
-    if not prev or not prev.signals:
-        return []
-    raw = prev.signals if isinstance(prev.signals, list) else json.loads(prev.signals)
-    return [x for x in raw if isinstance(x, dict) and x.get("instrument_id")]
+    if not prev:
+        return None
+    raw = prev.signals if isinstance(prev.signals, list) else json.loads(prev.signals or "[]")
+    rows = [x for x in raw if isinstance(x, dict) and x.get("instrument_id")]
+    as_of = prev.as_of.isoformat() if hasattr(prev.as_of, "isoformat") else str(prev.as_of)
+    plan = prev.rebalance_plan if isinstance(prev.rebalance_plan, dict) else json.loads(prev.rebalance_plan or "{}")
+    return dict(as_of=as_of[:10], signals=rows, plan=plan or {})
+
+
+def _session_dates() -> list[str]:
+    try:
+        import pit_lake_reference
+        dates = pit_lake_reference.load_calendar()
+        if dates:
+            return [str(d)[:10] for d in dates]
+    except Exception:
+        pass
+    return []
+
+
+def _strategy_version(strategy: dict) -> str | None:
+    return strategy.get("latest_version_id") or strategy.get("version_id")
+
+
+def _apply_hold_and_exits(strategy: dict, eval_res: dict, previous: dict | None, dates: list[str] | None = None) -> dict:
+    """Inside a rebalance cycle keep the prior book, dropping names that hit DSL exits or stops."""
+    held_rows = eval_res.pop("held_rows", None) or {}
+    prev_plan = (previous or {}).get("plan") or {}
+    anchor = prev_plan.get("rebalance_anchor")
+    same_book = (
+        bool(anchor)
+        and prev_plan.get("strategy_version_id") == _strategy_version(strategy)
+        and prev_plan.get("top_n") == eval_res.get("top_n")
+    )
+    eval_res["hold_reuse"] = False
+    eval_res["rebalance_anchor"] = eval_res["as_of"]
+    eval_res["exits"] = []
+
+    def _stamp(rows: list[dict]) -> list[dict]:
+        prior = {str(r["instrument_id"]): r for r in (previous or {}).get("signals") or []} if same_book else {}
+        out = []
+        for row in rows:
+            item = dict(row)
+            old = prior.get(str(item["instrument_id"]))
+            entry = (old.get("entry_close") or old.get("close")) if old else item.get("close")
+            if entry is not None:
+                item["entry_close"] = entry
+            out.append(item)
+        return out
+
+    hold = strategy_eval.hold_days(strategy)
+    if not same_book or hold <= 1:
+        eval_res["signals"] = _stamp(eval_res.get("signals") or [])
+        return eval_res
+    sessions = _session_dates() if dates is None else dates
+    if strategy_eval.session_gap(sessions, anchor, eval_res["as_of"]) >= hold:
+        eval_res["signals"] = _stamp(eval_res.get("signals") or [])
+        return eval_res
+
+    current_by_id = {str(s["instrument_id"]): s for s in eval_res.get("signals") or []}
+    kept = []
+    for row in previous.get("signals") or []:
+        inst = str(row["instrument_id"])
+        live = held_rows.get(inst) or current_by_id.get(inst) or {}
+        item = dict(row)
+        item.pop("risk_flags", None)
+        for key in ("close", "return_5", "pe_ttm", "pb_mrq", "roe", "debt_to_assets"):
+            value = strategy_eval._finite(live.get(key))
+            if value is not None:
+                item[key] = round(value, 4 if key in ("close", "pe_ttm", "pb_mrq") else 6)
+        entry = row.get("entry_close") or row.get("close")
+        reason = strategy_eval.exit_reason(strategy, live or None, strategy_eval._finite(live.get("close")), entry)
+        if reason:
+            eval_res["exits"].append(dict(instrument_id=inst, reason=reason, close=item.get("close")))
+            continue
+        item["signal_date"] = eval_res["as_of"]
+        base_reason = str(row.get("reason") or "")
+        item["reason"] = base_reason if base_reason.startswith("hold:") else "hold:" + base_reason
+        kept.append(item)
+    eval_res["signals"] = _stamp(kept)
+    eval_res["hold_reuse"] = True
+    eval_res["rebalance_anchor"] = anchor
+    return eval_res
 
 
 def _resolve_rebalance_context(db, space, user, strategy_id: UUID, prev_rows: list[dict]) -> dict:
@@ -571,7 +606,7 @@ def run_pipeline(
     user,
     *,
     strategy_ids: list[UUID] | None = None,
-    top_n: int = 10,
+    top_n: int | None = None,
     universe_size: int = 300,
     as_of: str | None = None,
     run_deployments: bool = True,
@@ -639,8 +674,10 @@ def run_pipeline(
     digests: list[dict] = []
     for strat in targets:
         eval_res = evaluate_strategy_on_lake(
-            strat, as_of=as_of, universe_size=universe_size, top_n=top_n
+            strat, as_of=as_of, universe_size=universe_size, top_n=top_n, track_held=True
         )
+        previous = _previous_digest(db, space, UUID(strat["id"]), eval_res["as_of"])
+        eval_res = _apply_hold_and_exits(strat, eval_res, previous)
         day_key = eval_res["as_of"]
         if day_key not in regime_cache:
             regime_cache[day_key] = market_regime.get_market_regime(as_of=day_key)
@@ -656,14 +693,17 @@ def run_pipeline(
                 sig["risk_flags"] = rf
 
         cur_ids = [x["instrument_id"] for x in eval_res["signals"]]
-        prev_rows = _previous_signal_rows(db, space, UUID(strat["id"]), day_key)
+        prev_rows = (previous or {}).get("signals") or []
         prev_ids = [str(x["instrument_id"]) for x in prev_rows]
         prev_set, cur_set = set(prev_ids), set(cur_ids)
         added = [x for x in cur_ids if x not in prev_set] if prev_ids else []
         dropped = [x for x in prev_ids if x not in cur_set] if prev_ids else []
 
         rb_ctx = _resolve_rebalance_context(db, space, user, UUID(strat["id"]), prev_rows)
-        dropped_meta = {str(r["instrument_id"]): r for r in prev_rows}
+        dropped_meta = {str(r["instrument_id"]): dict(r) for r in prev_rows}
+        for ex in eval_res.get("exits") or []:
+            if ex["instrument_id"] in dropped_meta and ex.get("close"):
+                dropped_meta[ex["instrument_id"]]["close"] = ex["close"]
         timing = (regime or {}).get("timing") if isinstance(regime, dict) else None
         cash_buf = (
             float(timing["cash_buffer_ratio"])
@@ -679,7 +719,16 @@ def run_pipeline(
             reference_mode=rb_ctx["reference_mode"],
             account_name=rb_ctx["account_name"],
             cash_buffer_ratio=cash_buf,
+            hold_book=bool(eval_res.get("hold_reuse")),
         )
+        rebalance_plan["rebalance_anchor"] = eval_res.get("rebalance_anchor")
+        rebalance_plan["exits"] = eval_res.get("exits") or []
+        rebalance_plan["strategy_version_id"] = strat.get("latest_version_id") or strat.get("version_id")
+        rebalance_plan["strategy_ordinal"] = strat.get("latest_ordinal")
+        rebalance_plan["top_n_source"] = eval_res.get("top_n_source")
+        rebalance_plan["hold_days"] = strategy_eval.hold_days(strat)
+        rebalance_plan["hold_reuse"] = bool(eval_res.get("hold_reuse"))
+        rebalance_plan["top_n"] = eval_res["top_n"]
         if regime:
             rebalance_plan["market_regime"] = dict(
                 regime=regime["regime"],
@@ -718,6 +767,11 @@ def run_pipeline(
             strategy_kind=strat["kind"],
             universe_size=eval_res["universe_size"],
             top_n=eval_res["top_n"],
+            top_n_source=eval_res.get("top_n_source"),
+            hold_days=strategy_eval.hold_days(strat),
+            hold_reuse=bool(eval_res.get("hold_reuse")),
+            strategy_version_id=strat.get("latest_version_id") or strat.get("version_id"),
+            strategy_ordinal=strat.get("latest_ordinal"),
             signals=eval_res["signals"],
             added=added,
             dropped=dropped,
@@ -831,6 +885,12 @@ def execute_rebalance_on_paper(
     raw_orders = [o for o in (plan.get("orders") or []) if isinstance(o, dict)]
 
     acct = paper.read(db, space, user, account_id)
+    if acct.get("synthetic") is False:
+        paper.assert_live_signal_account(
+            acct,
+            digest.get("as_of"),
+            [str(o.get("instrument_id") or "") for o in raw_orders],
+        )
     slip = float(price_slippage_pct) / 100.0
 
     # Submit SELL orders first so freed capacity / sell reserves are registered before BUY orders

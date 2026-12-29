@@ -8,6 +8,7 @@ import portfolio_risk
 import strategy_dsl
 import worker
 from test_identity import client, engine, sign_in
+from test_paper import advance as advance_paper
 
 
 def _post(c, path, body, key=None):
@@ -162,7 +163,21 @@ def test_dsl_strategy_pit_backtest_and_real_portfolio_risk_api(client):
     risk = risk_res.json()["data"]
     assert risk["synthetic"] is False
     assert risk["weight_source"] == "target"
-    assert risk["sessions"] == 40
+    assert risk["price_basis"] == "raw"
+    assert risk["as_of"] == acc["as_of"]
+    assert risk["sessions"] == 1
+    assert risk["window_end"] == acc["as_of"]
+    assert client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=risk_parity").status_code == 409
+
+    for _ in range(35):
+        acc, _ = advance_paper(client, acc)
+
+    risk_res = client.get(f"/api/v1/portfolios/{port['id']}/risk")
+    assert risk_res.status_code == 200, risk_res.text
+    risk = risk_res.json()["data"]
+    assert risk["as_of"] == acc["as_of"]
+    assert risk["sessions"] == 36
+    assert risk["window_end"] == acc["as_of"]
     assert set(risk["symbols"]) == {"CN:SZ:000001", "CN:SH:600519", "CN:SZ:300750"}
     assert risk["metrics"]["annual_volatility"] is not None and risk["metrics"]["annual_volatility"] > 0
     assert risk["metrics"]["var_95_1d"] is not None
@@ -192,6 +207,9 @@ def test_dsl_strategy_pit_backtest_and_real_portfolio_risk_api(client):
     assert attr["brinson"] is None
     assert attr["brinson_status"] == "BENCHMARK_SECTOR_DATA_NOT_SYNCED"
     assert attr["benchmark_sector_mode"] == "NOT_AVAILABLE"
+    assert attr["as_of"] == acc["as_of"]
+    assert attr["window"]["end"] == acc["as_of"]
+    assert attr["price_basis"] == "raw"
     assert client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=bogus").status_code == 422
     too_tight = client.get(f"/api/v1/portfolios/{port['id']}/optimize?method=min_variance&max_weight=0.3")
     assert too_tight.status_code == 422, too_tight.text

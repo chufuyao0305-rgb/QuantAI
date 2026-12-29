@@ -27,7 +27,7 @@ def engine_timeout(output_limit):
     return 25+output_limit//32
 
 
-def run(check_live,output_limit=512,*,evidence,timeout_seconds=None):
+def run(check_live,output_limit=512,*,evidence,timeout_seconds=None,language=None,blind_eval=False):
     timeout_seconds=timeout_seconds or engine_timeout(output_limit)
     if not 0<timeout_seconds<=engine_timeout(4096):
         raise ValueError('ENGINE_INVALID_LIMIT')
@@ -43,8 +43,14 @@ def run(check_live,output_limit=512,*,evidence,timeout_seconds=None):
     directory=tempfile.TemporaryDirectory(prefix='quantai-engine-evidence-')
     path=Path(directory.name)/'evidence.json'
     path.write_text(json.dumps(evidence,sort_keys=True,separators=(',',':'),allow_nan=False),encoding='utf-8')
+    cmd=['node',str(script),str(output_limit),str(path)]
+    # NOTE: 通过独立命令行参数传递语言偏好与双盲开关，避免修改 evidence.json 导致 evidence_sha256 与回放键漂移
+    if language in ('zh','en') or blind_eval:
+        cmd.append(language if language in ('zh','en') else '')
+        if blind_eval:
+            cmd.append('blind')
     try:
-        process=subprocess.Popen(['node',str(script),str(output_limit),str(path)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+        process=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                                  env=env,creationflags=flags)
     except BaseException:
         directory.cleanup()

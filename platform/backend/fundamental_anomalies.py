@@ -192,12 +192,35 @@ def detect_anomalies_from_rows(
     )
 
 
+def _quarter_end_iso(path) -> str | None:
+    """Parse `_q_YYYYQ#.parquet` into its report period end date (YYYY-MM-DD)."""
+    stem = path.stem
+    if not stem.startswith("_q_") or len(stem) != 9 or stem[7] != "Q":
+        return None
+    year_s, q_s = stem[3:7], stem[8]
+    if not (year_s.isdigit() and q_s in ("1", "2", "3", "4")):
+        return None
+    ends = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}
+    return f"{year_s}-{ends[q_s]}"
+
+
 def _load_recent_quarter_rows(as_of_iso: str, instruments: set[str] | None = None) -> dict[str, list[dict]]:
     """Read quarterly PIT Parquet partitions up to `as_of_iso` and group by instrument_id."""
     fdir = pit_fundamentals_lake.fundamentals_dir()
     if not fdir.exists():
         return {}
-    files = sorted(fdir.glob("_q_*.parquet"), reverse=True)[:8]
+    # NOTE: 必须先按报告期结束日 <= as_of_iso 过滤再截取最近 8 个季度分区，
+    # 否则查询历史 as_of 时会只读到磁盘最新分区而静默丢失历史季报。
+    eligible: list[tuple[str, object]] = []
+    other: list = []
+    for p in fdir.glob("_q_*.parquet"):
+        q_end = _quarter_end_iso(p)
+        if q_end is None:
+            other.append(p)
+        elif q_end <= as_of_iso:
+            eligible.append((q_end, p))
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    files = [p for _, p in eligible[:8]] + other
     grouped: dict[str, list[dict]] = defaultdict(list)
     for p in files:
         try:

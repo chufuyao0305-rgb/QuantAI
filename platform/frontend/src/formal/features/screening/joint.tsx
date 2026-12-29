@@ -36,8 +36,8 @@ export function JointScreensPage() {
           message={
             c.mode === 'deepseek_live'
               ? c.language === 'zh'
-                ? '入选候选的 PIT 日线与量化研究上下文将发送给 DeepSeek，共用上海自然月 20 元共享预算。'
-                : 'Selected candidates’ PIT bars and quant research context are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).'
+                ? '入选候选的 PIT 证据包将发送给 DeepSeek，共用上海自然月 20 元共享预算。'
+                : 'Selected candidates’ PIT evidence bundles are sent to DeepSeek under the shared CNY 20 monthly budget (Asia/Shanghai).'
               : t('jointHint')
           }
         />
@@ -69,6 +69,10 @@ export function JointScreensPage() {
             lakeTaskId={c.lakeTaskId}
             setLakeTaskId={c.setLakeTaskId}
             selectedLakeSource={c.selectedLakeSource}
+            screenSources={c.screenSources}
+            screenTaskId={c.screenTaskId}
+            setScreenTaskId={c.setScreenTaskId}
+            selectedScreenSource={c.selectedScreenSource}
             predictions={c.predictions}
             maps={c.maps}
             models={c.models}
@@ -82,6 +86,10 @@ export function JointScreensPage() {
             setLimit={c.setLimit}
             language={c.language}
             setLanguage={c.setLanguage}
+            evidenceProfile={c.evidenceProfile}
+            setEvidenceProfile={c.setEvidenceProfile}
+            blindEval={c.blindEval}
+            setBlindEval={c.setBlindEval}
             mode={c.mode}
             asOf={c.asOf}
             busy={c.busy}
@@ -98,6 +106,14 @@ export function JointScreensPage() {
             setName={c.setName}
             weight={c.weight}
             setWeight={c.setWeight}
+            fusionMode={c.fusionMode}
+            setFusionMode={c.setFusionMode}
+            vetoAiThreshold={c.vetoAiThreshold}
+            setVetoAiThreshold={c.setVetoAiThreshold}
+            vetoPenalty={c.vetoPenalty}
+            setVetoPenalty={c.setVetoPenalty}
+            confidenceGating={c.confidenceGating}
+            setConfidenceGating={c.setConfidenceGating}
             up={c.up}
             setUp={c.setUp}
             down={c.down}

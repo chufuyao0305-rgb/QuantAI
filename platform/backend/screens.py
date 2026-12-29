@@ -3,10 +3,11 @@
 Modes:
 - `rule` (default): backward-compatible deterministic single-snapshot or synthetic universe screen.
 - `cross_section`: real A-share multi-condition & multi-factor cross-sectional screen powered by
-  `pit_lake_engine` (DuckDB + Polars over local PIT Parquet lake or a frozen `pit_dataset_id`).
+  `pit_lake_engine` (DuckDB + Polars over local PIT Parquet lake or a frozen `pit_dataset`).
 """
 from __future__ import annotations
 
+from collections import Counter
 from hashlib import sha256
 import json
 import math
@@ -44,6 +45,7 @@ class Screen(BaseModel, extra="forbid"):
     industries: list[str] | None = None
     exclude_st: bool = True
     exclude_suspended: bool = True
+    require_positive_valuation: bool = False
 
     pe_ttm_min: float | None = None
     pe_ttm_max: float | None = None
@@ -70,6 +72,9 @@ class Screen(BaseModel, extra="forbid"):
 
     factor_weights: dict[str, float] | None = None
     standardize: Literal["rank", "zscore"] = "rank"
+    winsorize: Literal["none", "mad", "percentile"] = "mad"
+    industry_neutral: bool = False
+    max_per_industry: int | None = Field(default=None, ge=1, le=50)
     top_n: int = Field(default=30, ge=1, le=500)
 
     @field_validator("factor_weights")
@@ -102,26 +107,54 @@ def _in_range(val: float | None, low: float | None, high: float | None) -> bool:
     return True
 
 
-def _standardize_values(items: list[dict], factor: str, method: str) -> dict[str, float]:
-    """Cross-sectional rank percentile [0, 1] or z-score standardization."""
-    pairs = [
-        (r["instrument_id"], float(r[factor]))
-        for r in items
-        if r.get(factor) is not None and math.isfinite(float(r[factor]))
-    ]
+def _median(vals: list[float]) -> float:
+    s = sorted(vals)
+    n = len(s)
+    mid = n // 2
+    if n % 2 == 1:
+        return s[mid]
+    return (s[mid - 1] + s[mid]) / 2.0
+
+
+def _winsorize_pairs(pairs: list[tuple[str, float]], method: str) -> list[tuple[str, float]]:
+    """Clip extreme cross-sectional outliers before standardization."""
+    if method == "none" or len(pairs) < 5:
+        return pairs
+    vals = [v for _, v in pairs]
+    if method == "mad":
+        med = _median(vals)
+        abs_dev = [abs(v - med) for v in vals]
+        mad = _median(abs_dev)
+        if mad <= 1e-12:
+            return pairs
+        bound = 3.0 * 1.4826 * mad
+        lo, hi = med - bound, med + bound
+        return [(inst, min(max(v, lo), hi)) for inst, v in pairs]
+    if method == "percentile":
+        s = sorted(vals)
+        n = len(s)
+        lo_idx = max(0, int(n * 0.025))
+        hi_idx = min(n - 1, int(math.ceil(n * 0.975)) - 1)
+        lo, hi = s[lo_idx], s[hi_idx]
+        return [(inst, min(max(v, lo), hi)) for inst, v in pairs]
+    return pairs
+
+
+def _standardize_pairs(pairs: list[tuple[str, float]], method: str, winsorize: str) -> dict[str, float]:
     if not pairs:
         return {}
+    clipped = _winsorize_pairs(pairs, winsorize)
     if method == "zscore":
-        vals = [v for _, v in pairs]
+        vals = [v for _, v in clipped]
         mean = sum(vals) / len(vals)
         var = sum((v - mean) ** 2 for v in vals) / max(len(vals) - 1, 1)
         std = math.sqrt(var)
         if std <= 1e-12:
-            return {inst: 0.0 for inst, _ in pairs}
-        return {inst: (v - mean) / std for inst, v in pairs}
+            return {inst: 0.0 for inst, _ in clipped}
+        return {inst: (v - mean) / std for inst, v in clipped}
 
     # Rank percentile in [0, 1] (average rank on ties)
-    indexed = sorted(pairs, key=lambda kv: kv[1])
+    indexed = sorted(clipped, key=lambda kv: kv[1])
     n = len(indexed)
     if n == 1:
         return {indexed[0][0]: 0.5}
@@ -139,12 +172,45 @@ def _standardize_values(items: list[dict], factor: str, method: str) -> dict[str
     return out
 
 
+def _standardize_values(
+    items: list[dict],
+    factor: str,
+    method: str,
+    winsorize: str = "mad",
+    industry_neutral: bool = False,
+) -> dict[str, float]:
+    """Cross-sectional (or within-industry) rank percentile / z-score standardization."""
+    pairs = [
+        (r["instrument_id"], float(r[factor]))
+        for r in items
+        if r.get(factor) is not None and math.isfinite(float(r[factor]))
+    ]
+    if not pairs:
+        return {}
+    if not industry_neutral:
+        return _standardize_pairs(pairs, method, winsorize)
+
+    # Industry neutralization: standardize within each industry having >= 3 valid peers,
+    # otherwise fall back to full cross-section standardized scores to avoid degenerate ties.
+    full_scores = _standardize_pairs(pairs, method, winsorize)
+    ind_map = {r["instrument_id"]: (r.get("industry") or "UNKNOWN") for r in items}
+    buckets: dict[str, list[tuple[str, float]]] = {}
+    for inst, v in pairs:
+        buckets.setdefault(ind_map.get(inst, "UNKNOWN"), []).append((inst, v))
+    out: dict[str, float] = dict(full_scores)
+    for ind, grp in buckets.items():
+        if ind != "UNKNOWN" and len(grp) >= 3:
+            out.update(_standardize_pairs(grp, method, winsorize))
+    return out
+
+
 def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], int]:
-    """Apply multi-condition filters and multi-factor composite scoring to cross-section rows."""
+    """Apply multi-condition filters, winsorization, optional industry neutralization, and scoring."""
     exchanges = set(rules.get("exchanges") or [])
     industries = set(rules.get("industries") or [])
     exclude_st = bool(rules.get("exclude_st", True))
     exclude_suspended = bool(rules.get("exclude_suspended", True))
+    require_pos_val = bool(rules.get("require_positive_valuation", False))
     min_vol = float(rules.get("min_volume") or 0)
 
     filtered: list[dict] = []
@@ -157,6 +223,13 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
             continue
         if industries and row.get("industry") not in industries:
             continue
+        if require_pos_val:
+            pe = row.get("pe_ttm")
+            pb = row.get("pb_mrq")
+            if (pe is not None and (not math.isfinite(float(pe)) or float(pe) <= 0)):
+                continue
+            if (pb is not None and (not math.isfinite(float(pb)) or float(pb) <= 0)):
+                continue
         if min_vol > 0 and (row.get("volume") is None or float(row["volume"]) < min_vol):
             continue
         if not _in_range(row.get("pe_ttm"), rules.get("pe_ttm_min"), rules.get("pe_ttm_max")):
@@ -195,7 +268,12 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
 
     weights: dict[str, float] = rules.get("factor_weights") or {"return_20": 1.0}
     method = rules.get("standardize") or "rank"
-    std_tables = {f: _standardize_values(filtered, f, method) for f in weights}
+    winsorize = rules.get("winsorize") or "mad"
+    industry_neutral = bool(rules.get("industry_neutral", False))
+    std_tables = {
+        f: _standardize_values(filtered, f, method, winsorize=winsorize, industry_neutral=industry_neutral)
+        for f in weights
+    }
     weight_abs_sum = sum(abs(float(w)) for w in weights.values()) or 1.0
 
     scored: list[dict] = []
@@ -220,7 +298,95 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
 
     scored.sort(key=lambda r: (-r["composite_score"], r["instrument_id"]))
     top_n = int(rules.get("top_n") or 30)
+    max_per_ind = rules.get("max_per_industry")
+    if max_per_ind is not None and int(max_per_ind) > 0:
+        cap = int(max_per_ind)
+        counts: Counter[str] = Counter()
+        picked: list[dict] = []
+        for r in scored:
+            ind = str(r.get("industry") or "UNKNOWN")
+            if counts[ind] >= cap:
+                continue
+            counts[ind] += 1
+            picked.append(r)
+            if len(picked) >= top_n:
+                break
+        return picked, matched_count
     return scored[:top_n], matched_count
+
+
+def industry_distribution(candidates: list[dict]) -> list[dict]:
+    """Summarize industry counts across selected candidates."""
+    counts = Counter(str(c.get("industry") or "UNKNOWN") for c in candidates)
+    return [dict(industry=ind, count=cnt) for ind, cnt in counts.most_common()]
+
+
+def lake_meta(as_of: str | None = None) -> dict:
+    """Return available industries and latest date from local PIT lake."""
+    import market_overview
+    panel = pit_lake_engine.query_lake_cross_section(
+        as_of=as_of,
+        industry_lookup=market_overview._get_sw_lookup(),
+        include_fundamentals=False,
+    )
+    inds = sorted({
+        str(r["industry"])
+        for r in panel["items"]
+        if r.get("industry") and str(r["industry"]).upper() != "UNKNOWN"
+    })
+    return dict(
+        engine=panel["engine"],
+        as_of=panel["as_of"],
+        total_scanned=panel["total_scanned"],
+        industries=inds,
+    )
+
+
+def preview(db, space, body: Screen) -> dict:
+    """Dry-run cross-section screening without creating an async task."""
+    if body.mode != "cross_section":
+        raise ValueError("PREVIEW_CROSS_SECTION_ONLY")
+    rules = body.model_dump(mode="json")
+    source = rules.get("source") or "pit_lake"
+    as_of = rules.get("as_of")
+    if source == "pit_dataset":
+        if body.pit_dataset_id is None:
+            raise ValueError("PIT_DATASET_REQUIRED")
+        import pit_backtest
+        import pit_lake
+        ds = pit_backtest.load(db, space, str(rules["pit_dataset_id"]))
+        adj_df = pit_lake_engine._load_adj_events_polars(pit_lake.lake_root())
+        panel = pit_lake_engine.cross_section_from_rows(
+            ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of, adj_events_df=adj_df
+        )
+    else:
+        import market_overview
+        panel = pit_lake_engine.query_lake_cross_section(
+            as_of=as_of,
+            industry_lookup=market_overview._get_sw_lookup(),
+        )
+    candidates, matched = execute_cross_section(panel["items"], rules)
+    return dict(
+        engine=panel["engine"],
+        source=source,
+        as_of=panel["as_of"],
+        total_scanned=panel["total_scanned"],
+        matched_count=matched,
+        total=len(candidates),
+        industry_distribution=industry_distribution(candidates),
+        top_preview=[
+            dict(
+                instrument_id=c["instrument_id"],
+                name=c.get("name") or "",
+                industry=c.get("industry") or "UNKNOWN",
+                composite_score=c.get("composite_score"),
+                factor_coverage=c.get("factor_coverage"),
+                pe_ttm=c.get("pe_ttm"),
+                roe=c.get("roe"),
+            )
+            for c in candidates[:5]
+        ],
+    )
 
 
 def submit(db, space, user, key, body: Screen):
@@ -258,9 +424,11 @@ def result(db, task):
         as_of = rules.get("as_of")
         if source == "pit_dataset":
             import pit_backtest
+            import pit_lake
             ds = pit_backtest.load(db, space, str(rules["pit_dataset_id"]))
+            adj_df = pit_lake_engine._load_adj_events_polars(pit_lake.lake_root())
             panel = pit_lake_engine.cross_section_from_rows(
-                ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of
+                ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of, adj_events_df=adj_df
             )
         else:
             import market_overview
@@ -281,6 +449,7 @@ def result(db, task):
             total_scanned=panel["total_scanned"],
             matched_count=matched,
             total=len(candidates),
+            industry_distribution=industry_distribution(candidates),
             candidates=candidates,
             external_calls=0,
             risks=["NOT_INVESTMENT_ADVICE"],

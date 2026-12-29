@@ -157,6 +157,8 @@ export type Strategy = {
   created_at: string
   version_id: string
   provenance: { report_id?: string; [key: string]: unknown }
+  latest_version_id?: string | null
+  latest_ordinal?: number
 }
 
 export type PaperOrder = {

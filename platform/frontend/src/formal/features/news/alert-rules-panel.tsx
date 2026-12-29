@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { Alert, Button, Checkbox, Input, InputNumber, Select, Tag } from 'antd'
 import { Panel, useLoad } from '../../kit'
 import { AlertsController } from './alerts-controller'
@@ -70,6 +72,18 @@ export function AlertRulesPanel({ ctrl }: Props) {
   const held = new Map((current?.positions ?? []).map((p) => [p.instrument, p.quantity]))
   const closes = new Map((current?.bars ?? []).map((b) => [b.instrument_id, Number(b.close)]))
   const instruments = [...closes.keys()].sort((a, b) => (held.get(b) ?? 0) - (held.get(a) ?? 0) || a.localeCompare(b))
+  const [search] = useSearchParams()
+  const requested = search.get('instrument') ?? ''
+  const requestedMatch = requested
+    ? instruments.find((id) => id === requested || String(id).includes(requested.split(':').pop() ?? requested))
+    : undefined
+  useEffect(() => {
+    if (!requestedMatch || symbol) return
+    setSymbol(requestedMatch)
+    const close = closes.get(requestedMatch)
+    if (kind === 'price_close' && threshold === '' && close) setThreshold(String(close))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.id, requestedMatch])
 
   const accountLevel = ACCOUNT_LEVEL_KINDS.includes(kind)
   const ratio = RATIO_KINDS.includes(kind)
@@ -81,6 +95,14 @@ export function AlertRulesPanel({ ctrl }: Props) {
   return (
     <Panel title={t('m4cRules')} testId="alert-rules-panel">
       <p className="qa-dim formal-note">{t('m4cRuleHint')}</p>
+      {requested && (
+        <Alert
+          className="qa-mb8"
+          type={current && !requestedMatch ? 'warning' : 'info'}
+          showIcon
+          message={tf(current && !requestedMatch ? 'mkt.alertMissing' : 'mkt.alertHint', { code: requested })}
+        />
+      )}
       <div className="formal-toolbar">
         <Select
           style={{ minWidth: 220 }}

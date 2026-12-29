@@ -196,12 +196,32 @@ def lake_instrument_id(exchange: str, local_symbol: str) -> str | None:
     return f"CN:{mkt}:{sym}"
 
 
+def _inactive_keys() -> list[str]:
+    """`EXCHANGE:SYMBOL` keys the lake security master marks as delisted or code-migrated."""
+    try:
+        import pit_lake_reference
+        master = pit_lake_reference.lifecycle_map()
+    except (OSError, ValueError, KeyError):
+        return []
+    keys = []
+    for inst, info in master.items():
+        if info["status"] == "listed":
+            continue
+        parts = inst.split(":")
+        exch = _EXCHANGE_BY_MKT.get(parts[1]) if len(parts) == 3 else None
+        if exch:
+            keys.append(f"{exch}:{parts[2]}")
+    return keys
+
+
 def instruments_page(db, space, authorized, query="", market=None, include_delisted=False,
                      include_synthetic=False, day=None, page=1, page_size=20):
     params = dict(space=space, authorized=authorized, market=market, include=include_delisted,
-                  include_synthetic=include_synthetic, day=day, q=query)
+                  include_synthetic=include_synthetic, day=day, q=query,
+                  inactive=[] if include_delisted or day else _inactive_keys())
     where_clause = """
         WHERE i.workspace_id=:space
+        AND NOT ((i.exchange || ':' || i.local_symbol) = ANY(CAST(:inactive AS text[])))
         AND (a.provider IN ('fixture','catalog','tencent','lake') OR :authorized)
         AND (:include_synthetic OR i.exchange!='SYNTH')
         AND (CAST(:market AS text) IS NULL OR i.exchange=:market)
@@ -260,6 +280,13 @@ def instruments_page(db, space, authorized, query="", market=None, include_delis
         item["mappings"].append(dict(alias_id=str(row.alias_id), provider=row.provider,
             provider_symbol=row.provider_symbol, valid_from=row.valid_from.isoformat(), valid_to=row.valid_to.isoformat()))
     ordered = [items[iid] for iid in page_ids if iid in items]
+    if include_delisted:
+        import pit_lake_reference
+        master = pit_lake_reference.lifecycle_map()
+        for item in ordered:
+            info = master.get(lake_instrument_id(item["market"], item["local_symbol"]) or "")
+            if info and info["status"] != "listed":
+                item["status"] = info["status"]
     return dict(items=ordered, total=total, page=page, page_size=page_size, markets=markets)
 
 
@@ -324,8 +351,8 @@ def _catalog_from_tencent() -> list[dict]:
     import pit_lake
     rows = astock_market.market_snapshot("all")
     out = []
-    quotes_cache: dict[str, dict] = {}
-    today_iso = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today_iso = now_cn.date().isoformat()
     for r in rows:
         code = str(r.get("code") or "")
         parts = code.split(".")
@@ -342,44 +369,14 @@ def _catalog_from_tencent() -> list[dict]:
             name=str(r.get("name") or "").strip(),
             industry="",
         ))
-        price = r.get("price")
-        if price is not None and price > 0:
-            chg = r.get("change")
-            prev = round(price - chg, 4) if chg is not None else price
-            vol_lot = r.get("volume_lot") or 0
-            amt_wan = r.get("amount_wan") or 0
-            quotes_cache[f"CN:{mkt}:{sym}"] = dict(
-                trade_date=today_iso,
-                open=f"{price:.2f}",
-                high=f"{price:.2f}",
-                low=f"{price:.2f}",
-                close=f"{price:.2f}",
-                previous_close=f"{prev:.2f}",
-                volume_shares=str(int(round(float(vol_lot) * 100))),
-                turnover_amount=f"{float(amt_wan) * 10000:.2f}",
-                source_id="tencent_snapshot",
-                currency="CNY",
-            )
-    if quotes_cache:
-        try:
-            cache_path = pit_lake.lake_root() / "meta" / "_latest_quotes.json"
-            pit_lake._atomic_write_bytes(
-                cache_path,
-                json.dumps(quotes_cache, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-            )
-        except OSError:
-            pass
+    # Catalog sync owns master data only. Live valuations may be recorded solely for
+    # today's already-published session, never backdated onto an earlier trade date.
     try:
         import pit_lake_engine
         val_date = pit_lake_engine._latest_tdx_day(pit_lake.lake_root() / "bars")
-        if val_date is None or val_date.isoformat() < today_iso:
-            now_cn = datetime.now(ZoneInfo("Asia/Shanghai"))
-            if (now_cn.hour, now_cn.minute) >= (15, 30) and now_cn.weekday() < 5:
-                val_date = now_cn.date()
-            elif val_date is None:
-                val_date = now_cn.date()
-        pit_lake_engine.save_snapshot_valuations(rows, val_date)
-    except Exception:
+        if val_date is not None and val_date.isoformat() == today_iso:
+            pit_lake_engine.save_snapshot_valuations(rows, val_date, overwrite=False)
+    except OSError:
         pass
     return out
 

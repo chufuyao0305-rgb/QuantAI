@@ -32,14 +32,9 @@ def test_gap13_strategy_deployment_drives_paper_orders_and_pause(client):
         name='GAP13 Rule', fee_rate='0.0003', minimum_fee='5', participation='0.2',
     )).json()['data']
     acc = _post(client, 'paper-accounts', dict(
-        name='GAP13 Paper Account', rule_id=rule['id'], initial_cash='200000', pit_dataset_id=pit_id,
+        name='GAP13 Paper Account', rule_id=rule['id'], initial_cash='200000', pit_dataset_id=pit_id, mode='forward',
     )).json()['data']
-
-    # Advance 2 sessions so causal return_1/history bars are available at as_of
-    import worker
-    for sess in (0, 1):
-        step_task = _post(client, f"paper-accounts/{acc['id']}/steps", dict(expected_session=sess)).json()['data']['task_id']
-        worker.execute.run(step_task, 1)
+    assert acc['mode'] == 'forward' and acc['session'] > 0
 
     # 2. Deploy strategy to paper account
     dep_res = client.post('/api/v1/strategy-deployments', json=dict(
@@ -67,6 +62,10 @@ def test_gap13_strategy_deployment_drives_paper_orders_and_pause(client):
     # Verify run history is persisted
     runs = client.get(f"/api/v1/strategy-deployments/{dep['id']}/runs").json()['data']['items']
     assert len(runs) == 1 and runs[0]['id'] == run['id']
+
+    again = _post(client, f"strategy-deployments/{dep['id']}/run", {}).json()['data']
+    assert again['hold_reuse'] is True and again['orders_submitted'] == []
+    assert [s['instrument'] for s in again['signals']] == [s['instrument'] for s in run['signals']]
 
     # 4. Pause deployment -> subsequent run rejected with 409 DEPLOYMENT_PAUSED
     pause_res = client.patch(f"/api/v1/strategy-deployments/{dep['id']}/status", json=dict(status='paused'))

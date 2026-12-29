@@ -25,10 +25,10 @@ def test_gap19_market_read_migration_and_route_guards():
     routes_src = (Path(__file__).resolve().parent / "routers" / "market_routes.py").read_text(encoding="utf-8")
     assert '"/api/v1/market/quotes/stream"' in routes_src
     assert 'permission="market.read"' in routes_src
-    # Write mutations on watchlists must still require snapshots.manage
-    assert 'task_handler=create, permission="snapshots.manage"' in routes_src
-    assert 'task_handler=rename, permission="snapshots.manage"' in routes_src
-    assert 'task_handler=remove, permission="snapshots.manage"' in routes_src
+    # Write mutations on watchlists require the personal watchlist permission
+    assert 'task_handler=create, permission="watchlists.manage"' in routes_src
+    assert 'task_handler=rename, permission="watchlists.manage"' in routes_src
+    assert 'task_handler=remove, permission="watchlists.manage"' in routes_src
 
 
 def test_news_events_classification_and_cninfo_batch():

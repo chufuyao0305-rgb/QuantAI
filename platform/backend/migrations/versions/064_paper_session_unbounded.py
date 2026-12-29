@@ -24,6 +24,11 @@ def upgrade():
 
 def downgrade():
     op.execute("""
+        DO $$ BEGIN
+          IF EXISTS (SELECT 1 FROM paper_accounts WHERE session > 47) THEN
+            RAISE EXCEPTION 'Paper sessions beyond 47 exist: restore the pre-064 backup to preserve history';
+          END IF;
+        END $$;
         ALTER TABLE paper_accounts DROP CONSTRAINT IF EXISTS paper_accounts_session_check;
         ALTER TABLE paper_accounts ADD CONSTRAINT paper_accounts_session_check CHECK (session BETWEEN 0 AND 47);
     """)

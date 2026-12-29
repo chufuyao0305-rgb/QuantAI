@@ -32,6 +32,10 @@ export function PaperAccountsPage() {
         pitDatasets={c.pitDatasets}
         pitDatasetId={c.pitDatasetId}
         setPitDatasetId={c.setPitDatasetId}
+        mode={c.mode}
+        setMode={c.setMode}
+        useSynthetic={c.useSynthetic}
+        setUseSynthetic={c.setUseSynthetic}
         ruleName={c.ruleName}
         setRuleName={c.setRuleName}
         rate={c.rate}
@@ -106,6 +110,7 @@ export function PaperAccountsPage() {
               onDownload={c.download}
               onCancelPendingTask={c.cancelPendingTask}
               onSubmitOrder={c.submit}
+              performance={c.performance}
             />
             <PaperAccountDetailTables
               account={c.account}

@@ -203,7 +203,7 @@ export function PortfolioTargetEditor({
           </Checkbox>
         </>
       )}
-      <p className="qa-dim formal-note formal-inner-note">{t('portfolioNoIndustry')}</p>
+      <p className="qa-dim formal-note formal-inner-note">{t('portfolioConstraintHint')}</p>
       {hasIntegrityError && <Alert type="error" showIcon message={t('portfolioIntegrity')} />}
     </>
   )

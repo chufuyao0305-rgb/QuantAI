@@ -4,9 +4,11 @@ import { useFormal } from '../../context'
 import { useLoad, Loadable, KpiRow, KpiCard, Panel } from '../../kit'
 import { useEffect, useState } from 'react'
 import { FormalPage, Guard } from '../../components'
-import { Button, Alert, Table, Space, Input, Radio, Tag, Descriptions } from 'antd'
+import { Button, Alert, Table, Space, Input, Radio, Tag, Descriptions, Tabs } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
 import { BackLink, short, term } from '../shared'
+import { PerformanceCurves } from './performance-curves'
+import { engineOf, metric, metricSet, formatValue, initialCash, retestQuery, type ResearchResult, type RunConfig } from './research-model'
 
 function useLabels() {
   const { t: tn } = useTranslation('translation')
@@ -18,42 +20,14 @@ function useLabels() {
 /* ------------------------------------------------------------------ */
 /* 回测详情                                                            */
 /* ------------------------------------------------------------------ */
-type BacktestResult = {
-  kind?: string
-  mode?: string
-  synthetic?: boolean
-  input_evidence?: {
-    dataset_version_id?: string
-    dataset_sha256?: string
-    as_of?: string
-    pit_dataset_id?: string
-    instrument_count?: number
-    valuation_source?: string | null
-  }
-  risks?: string[]
-  uncertainties?: string[]
-  execution?: Record<string, unknown>
-  metrics?: {
-    orders: number
-    sessions: number
-    final_cash: number
-    return_rate: number
-    final_equity?: number
-    benchmark_total_return?: number | null
-    excess_return?: number | null
-  }
-  universe_rule?: string | null
-  reconciliation?: { passed: boolean; equity_max_rel_diff: number; lot_violations: number; fills: number } | null
-  orders?: { side: string; instrument_id: string; date: string; price: number; shares: number; fee: number }[]
-  equity?: { date: string; cash: number; equity?: number }[]
-  strategy?: Record<string, unknown>
-}
-
 type BacktestDetail = {
   run_id: string
   kind: string
   status: string
-  result: BacktestResult | null
+  result: ResearchResult | null
+  config?: RunConfig
+  strategy_id?: string
+  strategy_name?: string
   result_sha256: string | null
   reproducible: boolean
   reason: string | null
@@ -69,6 +43,18 @@ export function BacktestDetailPage() {
   const detail = useLoad<BacktestDetail>(backtestId ? 'backtests/' + backtestId : null)
   const view = detail.data?.result
   const m = view?.metrics
+  const [tab, setTab] = useState('overview')
+  const standardized = metricSet(view)
+  const schema = standardized?.schema ?? view?.manifest?.metric_schema
+  const formatMetric = (key: string, unit: 'ratio' | 'number' = 'ratio') => {
+    const value = metric(view, key)
+    return value == null ? tf('bt.missingMetric', { reason: term(t, standardized?.values[key]?.reason ?? 'MISSING_EQUITY') }) : formatValue(value, i18n.language, unit)
+  }
+  const benchmarkReturn = view?.benchmark?.total_return ?? m?.benchmark_total_return
+  const totalReturn = metric(view, 'total_return')
+  const excess = totalReturn != null && benchmarkReturn != null ? totalReturn - benchmarkReturn : null
+  const benchmarkName = view?.benchmark?.name ?? view?.manifest?.benchmark
+  const benchmarkLabel = benchmarkName === 'equal_weight_pit_universe' ? tf('bt.equalWeight') : benchmarkName === 'synthetic_zero_return_series' ? tf('bt.zeroBenchmark') : benchmarkName ?? tf('bt.missing')
   const [diagBusy, setDiagBusy] = useState(false)
   const [diagMode, setDiagMode] = useState<'rules' | 'live'>('rules')
   const [diagGoal, setDiagGoal] = useState('')
@@ -120,13 +106,21 @@ export function BacktestDetailPage() {
     setDiagBusy(true)
     setDiagError('')
     try {
-      const saved = (await api('strategies', {
-        name: diag.suggested_draft.name,
-        kind: diag.suggested_draft.kind,
-        params: diag.suggested_draft.params,
-      })) as { id: string }
-      if (saved?.id) {
-        navigate('/backtests/new?strategy=' + saved.id + '&engine=pit')
+      const familyId = detail.data?.strategy_id
+      if (familyId && view?.strategy?.kind === 'dsl_rules' && diag.suggested_draft.kind === 'dsl_rules') {
+        const saved = (await api(`strategies/${familyId}/versions`, {
+          params: diag.suggested_draft.params,
+        }, crypto.randomUUID(), 'POST')) as { id: string; family_id?: string }
+        navigate(retestQuery(familyId, { ...detail.data?.config, strategy_version_id: saved.id }, view))
+      } else {
+        const saved = (await api('strategies', {
+          name: diag.suggested_draft.name,
+          kind: diag.suggested_draft.kind,
+          params: diag.suggested_draft.params,
+        })) as { id: string }
+        if (saved?.id) {
+          navigate(retestQuery(saved.id, { ...detail.data?.config, strategy_version_id: undefined }, view))
+        }
       }
     } catch (reason) {
       if (reason === 'expired') onExpired()
@@ -160,7 +154,15 @@ export function BacktestDetailPage() {
       `- **Status**: ${detail.data.status}`,
       `- **Mode**: ${view.mode ?? 'baseline'}`,
       `- **Result SHA-256**: \`${detail.data.result_sha256 ?? 'N/A'}\``,
-      `- **Return Rate**: ${m?.return_rate ?? 'N/A'}`,
+      `- **Return Rate (ratio)**: ${metric(view, 'total_return') ?? 'N/A'}`,
+      `- **Benchmark**: ${benchmarkLabel}`,
+      `- **Benchmark Return (ratio)**: ${benchmarkReturn ?? 'N/A'}`,
+      `- **Reproducible**: ${detail.data.reproducible}`,
+      '',
+      '## Metrics and execution evidence',
+      '```json',
+      JSON.stringify({ metrics: standardized, execution: view.execution, manifest: view.manifest, input_evidence: view.input_evidence, config: detail.data.config, risks: view.risks, uncertainties: view.uncertainties }, null, 2),
+      '```',
       `- **Final Equity**: ${m?.final_equity ?? 'N/A'}`,
       `- **Final Cash**: ${m?.final_cash ?? 'N/A'}`,
       `- **Orders**: ${m?.orders ?? 0} | **Sessions**: ${m?.sessions ?? 0}`,
@@ -173,7 +175,7 @@ export function BacktestDetailPage() {
       '## Orders',
       '| Date | Instrument | Side | Price | Shares | Fee |',
       '| --- | --- | --- | ---: | ---: | ---: |',
-      ...(view.orders ?? []).slice(0, 100).map(
+      ...(view.orders ?? []).map(
         (o) => `| ${o.date} | ${o.instrument_id} | ${o.side} | ${o.price} | ${o.shares} | ${o.fee} |`,
       ),
     ]
@@ -202,13 +204,14 @@ export function BacktestDetailPage() {
                 {t('backtestExport')}
               </Button>
               <Button size="small" onClick={exportMarkdown}>
-                Export Markdown
+                {tf('bt.exportMd')}
               </Button>
             </>
           )}
+          {view && detail.data?.strategy_id && <Button size="small" onClick={() => navigate(retestQuery(detail.data!.strategy_id!, detail.data?.config, view))}>{tf('bt.retest')}</Button>}
           {view && detail.data?.status === 'succeeded' && (
-            <Button size="small" type="primary" disabled={diagBusy} onClick={() => void runDiagnose()}>
-              AI 诊断与优化建议
+            <Button size="small" type="primary" disabled={diagBusy} onClick={() => setTab('ai')}>
+              {tf('bt.ai')}
             </Button>
           )}
         </>
@@ -218,23 +221,18 @@ export function BacktestDetailPage() {
         <Loadable loading={detail.loading} error={detail.error} reload={detail.reload}>
           {detail.data && (
             <>
+              <Space wrap style={{ marginBottom: 12 }}>
+                <Tag>{term(t, detail.data.status)}</Tag>
+                <span>{view?.strategy?.name ?? detail.data.strategy_name ?? '—'}</span>
+                <span className="qa-mono qa-small qa-dim">{short(detail.data.run_id)}</span>
+              </Space>
               <KpiRow>
-                <KpiCard
-                  label={tf('ui.status')}
-                  value={term(t, detail.data.status)}
-                  foot={<span className="qa-mono qa-small">{short(detail.data.run_id)}</span>}
-                />
-                <KpiCard label={t('backtestReturn')} value={m ? m.return_rate : '—'} />
-                <KpiCard label={t('backtestFinalEquity')} value={m ? (m.final_equity ?? '—') : '—'} />
-                <KpiCard label={t('backtestFinalCash')} value={m ? m.final_cash : '—'} />
-                <KpiCard label={t('backtestOrders')} value={m ? m.orders : '—'} />
-                <KpiCard label={t('backtestSessions')} value={m ? m.sessions : '—'} />
-                {m?.benchmark_total_return != null && (
-                  <KpiCard label={isZh ? '基准累计收益' : 'Benchmark return'} value={m.benchmark_total_return} />
-                )}
-                {m?.excess_return != null && (
-                  <KpiCard label={isZh ? '相对基准超额' : 'Excess return'} value={m.excess_return} />
-                )}
+                <KpiCard label={tf('bt.return')} value={formatMetric('total_return')} />
+                <KpiCard label={tf('bt.annual')} value={formatMetric('annual_return')} />
+                <KpiCard label={tf('bt.drawdown')} value={formatMetric('max_drawdown')} />
+                <KpiCard label={tf('bt.sharpe')} value={formatMetric('sharpe', 'number')} />
+                <KpiCard label={tf('bt.benchmark')} value={formatValue(benchmarkReturn, i18n.language, 'ratio')} foot={benchmarkLabel} />
+                <KpiCard label={tf('bt.excess')} value={formatValue(excess, i18n.language, 'pp')} />
               </KpiRow>
               {view?.reconciliation && (
                 <Alert
@@ -256,16 +254,34 @@ export function BacktestDetailPage() {
                   <Alert
                     type="warning"
                     showIcon
-                    message={view.mode === 'point_in_time' ? t('backtestPitScope') : t('backtestExploratory')}
+                    message={view.mode === 'point_in_time' ? tf('bt.pitNote') : t('backtestExploratory')}
                   />
                   {[...(view.risks ?? []), ...(view.uncertainties ?? [])].length > 0 && (
                     <p className="qa-dim formal-note">
                       {[...(view.risks ?? []), ...(view.uncertainties ?? [])].map((r) => term(t, r)).join(' · ')}
                     </p>
                   )}
+                  <Tabs activeKey={tab} onChange={setTab} items={['overview', 'trades', 'execution', 'evidence', 'ai'].map(key => ({ key, label: tf('bt.' + key) }))} />
+                  {tab === 'overview' && <Panel title={tf('bt.overview')}>
+                    <p className="qa-dim formal-note">{benchmarkLabel} · {tf('bt.benchmarkDifference')}</p>
+                    <PerformanceCurves result={view} />
+                    <KpiRow>
+                      <KpiCard label={tf('bt.volatility')} value={formatMetric('volatility')} />
+                      <KpiCard label={tf('bt.turnover')} value={formatMetric('turnover_mean')} />
+                      <KpiCard label={tf('bt.fees')} value={formatMetric('total_fees', 'number')} />
+                      <KpiCard label={t('backtestFinalEquity')} value={formatValue(m?.final_equity, i18n.language)} />
+                    </KpiRow>
+                    <p className="qa-dim formal-note">{tf('bt.schemaNote')}</p>
+                    <Descriptions size="small" column={2} bordered>
+                      <Descriptions.Item label={tf('bt.annualSessions')}>{String(schema?.annual_sessions ?? '—')}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.riskFree')}>{formatValue(schema?.risk_free_annual, i18n.language, 'ratio')}</Descriptions.Item>
+                    </Descriptions>
+                  </Panel>}
+                  {tab === 'trades' && <>
+                  <Alert type="info" showIcon message={tf('bt.noHoldings')} />
                   <div className="formal-grid-2">
                     <Panel title={t('backtestEquity')} flush testId="backtest-equity">
-                      <Table<NonNullable<BacktestResult['equity']>[number]>
+                      <Table<NonNullable<ResearchResult['equity']>[number]>
                         className="qa-table"
                         rowKey="date"
                         size="small"
@@ -280,7 +296,7 @@ export function BacktestDetailPage() {
                       />
                     </Panel>
                     <Panel title={t('backtestOrders')} flush testId="backtest-orders">
-                      <Table<NonNullable<BacktestResult['orders']>[number]>
+                      <Table<NonNullable<ResearchResult['orders']>[number]>
                         className="qa-table"
                         rowKey={(r, i) => `${r.date}-${r.instrument_id}-${i}`}
                         size="small"
@@ -291,13 +307,45 @@ export function BacktestDetailPage() {
                           { title: t('ui.orderInstrument'), dataIndex: 'instrument_id' },
                           { title: t('ui.orderSide'), dataIndex: 'side', render: (v: string) => term(t, v) },
                           { title: tf('ui.tradeDate'), dataIndex: 'date' },
-                          { title: t('backtestMetrics'), dataIndex: 'price', align: 'right' },
+                          { title: tf('bt.price'), dataIndex: 'price', align: 'right' },
                           { title: t('paperFilled'), dataIndex: 'shares', align: 'right' },
+                          { title: tf('bt.fee'), dataIndex: 'fee', align: 'right', render: v => formatValue(v, i18n.language) },
                         ]}
                       />
                     </Panel>
                   </div>
-                  <Panel title={t('backtestEvidence')}>
+                  {view.blocked_orders?.length ? <Panel title={tf('bt.blocked')}>
+                    <Table size="small" rowKey={(_r, i) => String(i)} dataSource={view.blocked_orders} scroll={{ x: true }} pagination={{ pageSize: 10 }} columns={[
+                      { title: tf('ui.tradeDate'), dataIndex: 'date' }, { title: t('ui.orderInstrument'), dataIndex: 'instrument_id' },
+                      { title: tf('bt.reason'), dataIndex: 'reason', render: v => term(t, v ?? '—') },
+                    ]} />
+                  </Panel> : null}
+                  </>}
+                  {tab === 'execution' && <Panel title={tf('bt.execution')}>
+                    <KpiRow>
+                      <KpiCard label={tf('bt.initial')} value={formatValue(initialCash(view), i18n.language)} />
+                      <KpiCard label={tf('bt.fees')} value={formatMetric('total_fees', 'number')} />
+                      <KpiCard label={t('backtestOrders')} value={m?.orders ?? '—'} />
+                      <KpiCard label={t('backtestSessions')} value={m?.sessions ?? '—'} />
+                    </KpiRow>
+                    <p className="qa-dim">{tf('bt.fixedRules')}</p>
+                    <Descriptions size="small" bordered column={2}>
+                      {(['open_cost', 'close_cost', 'min_cost', 'trade_unit', 'tax_model', 'slippage_model', 'price_limit_model', 'signal'] as const).map((key, i) => <Descriptions.Item key={key} label={tf(['bt.commissionBuy', 'bt.commissionSell', 'bt.minimumFee', 'bt.lot', 'bt.tax', 'bt.slippage', 'bt.limits', 'bt.signal'][i])}>
+                        {i < 2 ? formatValue(view.execution?.[key], i18n.language, 'ratio') : String(view.execution?.[key] ?? '—')}
+                      </Descriptions.Item>)}
+                    </Descriptions>
+                    <details><summary>{tf('bt.executionRules')}</summary><pre className="formal-pre">{JSON.stringify(view.execution ?? {}, null, 2)}</pre></details>
+                  </Panel>}
+                  {tab === 'evidence' && <Panel title={t('backtestEvidence')}>
+                    <Alert type="info" showIcon message={tf('bt.pitNote')} />
+                    <Descriptions column={2} bordered size="small" style={{ marginTop: 12 }}>
+                      <Descriptions.Item label={tf('bt.source')}>{view.input_evidence?.source ?? (view.synthetic ? tf('bt.synthetic') : tf('bt.missing'))}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.engine')}>{engineOf(view, detail.data.config) || '—'}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.dataTiming')}>{view.mode === 'point_in_time' ? 'PIT' : view.mode ?? '—'}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.priceBasis')}>{String(view.manifest?.price_basis ?? view.execution?.price_basis ?? '—')}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.reconciliation')}>{view.reconciliation ? tf(view.reconciliation.passed ? 'bt.yes' : 'bt.no') : tf('bt.notChecked')}</Descriptions.Item>
+                      <Descriptions.Item label={tf('bt.reproducible')}>{tf(detail.data.reproducible ? 'bt.yes' : 'bt.no')} {detail.data.reason ? term(t, detail.data.reason) : ''}</Descriptions.Item>
+                    </Descriptions>
                     {view.input_evidence?.pit_dataset_id && (
                       <p className="qa-dim formal-note">
                         {t('backtestPitEvidence')}:{' '}
@@ -318,17 +366,19 @@ export function BacktestDetailPage() {
                     )}
                     {typeof view.strategy?.id === 'string' && (
                       <p className="formal-note">
-                        <Link to={'/strategies/' + view.strategy.id} className="qa-link">
+                        <Link to={'/strategies/' + (detail.data.strategy_id ?? view.strategy.id)} className="qa-link">
                           {t('backtestOpenStrategy')}
                         </Link>
                       </p>
                     )}
                     <pre className="formal-pre">{JSON.stringify({ result_sha256: detail.data?.result_sha256, reproducible: detail.data?.reproducible, reason: detail.data?.reason, strategy: view.strategy }, null, 2)}</pre>
-                  </Panel>
-                  <Panel
+                    <details><summary>{tf('bt.snapshot')} / {tf('bt.metricSchema')}</summary><pre className="formal-pre">{JSON.stringify({ manifest: view.manifest, input_evidence: view.input_evidence, config: detail.data.config, metric_schema: schema }, null, 2)}</pre></details>
+                  </Panel>}
+                  {tab === 'ai' && <Panel
                     title={isZh ? 'AI 回测复盘诊断与策略优化草稿（闭环 B · 人工确认落库）' : 'AI Backtest Diagnosis & Draft'}
                     testId="backtest-ai-diagnose-panel"
                   >
+                    <Alert type="info" showIcon message={tf('bt.retestNote')} style={{ marginBottom: 12 }} />
                     <Space wrap style={{ marginBottom: 12 }}>
                       <Radio.Group
                         size="small"
@@ -412,7 +462,7 @@ export function BacktestDetailPage() {
                         {can('strategies.manage') && (
                           <Space>
                             <Button type="primary" disabled={diagBusy} onClick={() => void confirmOptimizedDraft()}>
-                              {isZh ? '确认保存优化策略并重新回测' : 'Confirm & Save Optimized Strategy'}
+                              {isZh ? '确认发布为新版本并重新回测' : 'Publish as new version and retest'}
                             </Button>
                             <Button disabled={diagBusy} onClick={() => setDiag(null)}>
                               {isZh ? '放弃建议' : 'Discard'}
@@ -421,7 +471,7 @@ export function BacktestDetailPage() {
                         )}
                       </>
                     )}
-                  </Panel>
+                  </Panel>}
                 </>
               )}
             </>

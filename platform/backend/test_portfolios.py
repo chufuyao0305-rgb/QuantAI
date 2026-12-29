@@ -10,7 +10,7 @@ from test_joint_screens import real_training  # noqa: F401  (module-scoped pytes
 
 def setup(c,minimum='1',cash='100000'):
     space,_=sign_in(c)
-    rule=post(c,'paper-rules',dict(name='Portfolio rules',minimum_fee=minimum)).json()['data']
+    rule=post(c,'paper-rules',dict(name='Portfolio rules',fee_rate='0.001',minimum_fee=minimum,participation='0.5')).json()['data']
     a=post(c,'paper-accounts',dict(name='Portfolio virtual account',rule_id=rule['id'],initial_cash=cash)).json()['data']
     p=post(c,'portfolios',dict(name='Research allocation',account_id=a['id']))
     assert p.status_code==201,p.text
@@ -243,7 +243,7 @@ def test_actual_research_draft_mapping_cutoff_and_source_integrity(client,monkey
     with engine.begin() as db:
         pit_id,_=real_bars.pit_dataset(db,space,[s for s in real_bars.load()['instruments'] if s!=unsupported],
                                        start=date.fromisoformat(draft['as_of'])-timedelta(days=30))
-    rule=post(client,'paper-rules',dict(name='Portfolio rules',minimum_fee='1')).json()['data']
+    rule=post(client,'paper-rules',dict(name='Portfolio rules',fee_rate='0.001',minimum_fee='1')).json()['data']
     a=post(client,'paper-accounts',dict(name='Portfolio PIT account',rule_id=rule['id'],initial_cash='2000000',pit_dataset_id=pit_id)).json()['data']
     p=post(client,'portfolios',dict(name='Research allocation',account_id=a['id'])).json()['data']
     body=dict(weights={s:'.1' for s in draft['instruments'] if s!=unsupported},source_draft_id=draft['id'],excluded_instruments=[unsupported])
@@ -286,3 +286,86 @@ def test_stale_expected_state_rejects_proposal_and_target_source_fields(client):
     for extra in (dict(prices={}),dict(as_of='2099-01-01')):
         assert post(client,'portfolios/'+p['id']+'/plans',dict(target_version_id=v['id'],expected_session=0,expected_ledger_sha256=a['ledger_sha256'],**extra)).status_code==422
     assert post(client,'portfolios/'+p['id']+'/targets',dict(parent_version_id=v['id'],weights={},acknowledge_cross_dataset=True)).status_code==422
+
+
+def _bar(account,symbol):
+    return next(b for b in account['bars'] if b['instrument_id']==symbol)
+
+
+def _capacity(account,symbol):
+    bar=_bar(account,symbol)
+    return int(D(bar['volume'])*D(account['rule']['config']['participation'])//100)*100
+
+
+def _weight_for_qty(account,symbol,qty):
+    price=D(str(_bar(account,symbol)['close']))
+    weight=(D(qty)*price/D(account['equity'])).quantize(D('0.000001'))
+    while int((D(account['equity'])*weight/price/100).to_integral_value(rounding='ROUND_FLOOR'))*100<qty and weight<1:
+        weight+=D('0.000001')
+    return format(weight,'f')
+
+
+def test_risk_uses_account_as_of_and_holdings_after_fill(client):
+    _,a,p=setup(client)
+    v=version(client,p,weights={'SYNTH_0':'0.5'})
+    fresh=client.get('/api/v1/portfolios/'+p['id']+'/risk').json()['data']
+    assert fresh['as_of']==a['as_of'] and fresh['sessions']==1 and fresh['weight_source']=='target'
+    assert fresh['price_basis']=='synthetic'
+    assert fresh['window_end']==a['as_of']
+    r=plan(client,p,a,v)
+    assert r['can_confirm'] and confirm(client,r).status_code==201
+    filled,_=advance(client,a)
+    held=client.get('/api/v1/portfolios/'+p['id']+'/risk').json()['data']
+    assert held['as_of']==filled['as_of'] and held['sessions']==2
+    assert held['weight_source']=='holdings'
+    assert held['holding_weights']['SYNTH_0']>0
+    assert held['book']['cash_weight']<1
+    listed=client.get('/api/v1/portfolios').json()['data']['items']
+    row=next(item for item in listed if item['id']==p['id'])
+    assert row['as_of']==filled['as_of'] and row['holdings_count']>=1
+
+
+def test_capacity_limit_blocks_oversized_rebalance(client):
+    _,a,p=setup(client)
+    a=account_read(client,a)
+    qty=_capacity(a,'SYNTH_0')+100
+    v=version(client,p,weights={'SYNTH_0':_weight_for_qty(a,'SYNTH_0',qty)},max_weight='1')
+    r=plan(client,p,a,v)
+    assert 'PORTFOLIO_CAPACITY_LIMIT' in r['report']['violations']
+    assert confirm(client,r).status_code==409
+
+
+def test_rebalance_cash_ignores_unfilled_sale_proceeds(client):
+    _,a,p=setup(client,cash='100000')
+    a=account_read(client,a)
+    qty=_capacity(a,'SYNTH_0')
+    first=version(client,p,weights={'SYNTH_0':_weight_for_qty(a,'SYNTH_0',qty)},max_weight='1')
+    filled_plan=plan(client,p,a,first)
+    assert filled_plan['can_confirm']
+    assert confirm(client,filled_plan).status_code==201
+    after,_=advance(client,a)
+    second=version(client,p,parent_version_id=first['id'],weights={'SYNTH_1':'0.9'},max_weight='1')
+    rotated=plan(client,p,after,second)
+    assert rotated['report']['orders']
+    assert any(o['side']=='sell' for o in rotated['report']['orders'])
+    assert any(o['side']=='buy' for o in rotated['report']['orders'])
+    assert D(rotated['report']['available_cash'])<D(rotated['report']['buy_reserve'])
+    assert 'PORTFOLIO_CASH_SHORTFALL' in rotated['report']['violations']
+    assert D(rotated['report']['sell_proceeds_pending'])>0
+    assert confirm(client,rotated).status_code==409
+    assert rotated['report']['algorithm']==portfolios.ALGORITHM_V2
+
+
+def test_legacy_frozen_plan_remains_readable(client):
+    from strategy_versions import digest,encoded
+    _,a,p=setup(client);v=version(client,p);r=plan(client,p,a,v)
+    with engine.begin() as db:
+        inputs=db.scalar(text('SELECT inputs FROM rebalance_plans WHERE id=:id'),dict(id=r['id']))
+        legacy=portfolios.build(inputs,legacy=True)
+        db.execute(text('UPDATE rebalance_plans SET report=CAST(:r AS jsonb), sha256=:h WHERE id=:id'),
+                   dict(r=encoded(legacy),h=digest(legacy),id=r['id']))
+    loaded=client.get('/api/v1/rebalance-plans/'+r['id'])
+    assert loaded.status_code==200,loaded.text
+    assert loaded.json()['data']['report']==legacy
+    listed=client.get('/api/v1/portfolios/'+p['id']+'/plans').json()['data']['items']
+    assert listed[0]['integrity_valid'] is True and listed[0]['status']!='invalid'

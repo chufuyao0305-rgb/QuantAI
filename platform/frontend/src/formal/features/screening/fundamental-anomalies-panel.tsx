@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Alert, Button, Input, Space, Switch, Table, Tag } from 'antd'
+import { Alert, Button, Input, Popconfirm, Space, Switch, Table, Tag } from 'antd'
 import { SafetyCertificateOutlined, SwapOutlined } from '@ant-design/icons'
 import { useFormal } from '../../context'
 import { Panel } from '../../kit'
@@ -235,15 +235,33 @@ export function FundamentalAnomaliesPanel() {
             <Switch size="small" checked={includeAi} onChange={setIncludeAi} />
             <span className="qa-small">含 DeepSeek 点评</span>
           </Space>
-          <Button
-            type="primary"
-            size="small"
-            icon={<SwapOutlined />}
-            loading={comparing}
-            onClick={() => void runCompare()}
-          >
-            横向对比
-          </Button>
+          {includeAi ? (
+            <Popconfirm
+              title="将调用 DeepSeek 生成财报对比点评，并计入工作区月度共享预算，确认继续？"
+              okText="确认调用"
+              cancelText="取消"
+              onConfirm={() => void runCompare()}
+            >
+              <Button
+                type="primary"
+                size="small"
+                icon={<SwapOutlined />}
+                loading={comparing}
+              >
+                横向对比
+              </Button>
+            </Popconfirm>
+          ) : (
+            <Button
+              type="primary"
+              size="small"
+              icon={<SwapOutlined />}
+              loading={comparing}
+              onClick={() => void runCompare()}
+            >
+              横向对比
+            </Button>
+          )}
         </div>
         {compareError && <Alert type="error" showIcon message={compareError} style={{ marginBottom: 10 }} />}
         {compareData?.ai_summary && (

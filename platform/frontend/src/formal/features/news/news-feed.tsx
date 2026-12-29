@@ -308,7 +308,7 @@ export function NewsFeedPanel({ revision, onChanged }: { revision: number; onCha
                     )}
                   </div>
                   {n.content.summary[lang] && n.content.summary[lang] !== n.content.title[lang] && (
-                    <div className="qa-dim qa-small" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                    <div className="qa-dim qa-small" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
                       {n.content.summary[lang]}
                     </div>
                   )}

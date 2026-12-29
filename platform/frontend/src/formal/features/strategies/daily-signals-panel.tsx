@@ -78,6 +78,10 @@ type SignalDigest = {
   strategy_kind: string
   universe_size: number
   top_n: number
+  strategy_ordinal?: number | null
+  top_n_source?: string | null
+  hold_days?: number | null
+  hold_reuse?: boolean | null
   signals: SignalItem[]
   added: string[]
   dropped: string[]
@@ -149,7 +153,6 @@ export function DailySignalsPanel() {
       const res = await api<{ count: number; digests: SignalDigest[] }>(
         'signals/daily/run',
         {
-          top_n: 10,
           universe_size: 200,
           run_deployments: true,
           push_webhook: true,
@@ -320,6 +323,20 @@ export function DailySignalsPanel() {
             }}
             columns={[
               { title: '基准收盘日', dataIndex: 'as_of', width: 110 },
+              {
+                title: '口径',
+                width: 150,
+                render: (_, r) => (
+                  <Space size={4} wrap>
+                    <Tag color={r.top_n_source === 'override' ? 'orange' : undefined}>
+                      top {r.top_n}{r.top_n_source === 'override' ? ' · 覆盖' : ''}
+                    </Tag>
+                    {r.strategy_ordinal != null && <Tag>v{r.strategy_ordinal}</Tag>}
+                    {r.hold_days != null && <Tag>hold {r.hold_days}</Tag>}
+                    {r.hold_reuse ? <Tag color="gold">持有期沿用</Tag> : null}
+                  </Space>
+                ),
+              },
               {
                 title: '策略名称',
                 render: (_, r) => {

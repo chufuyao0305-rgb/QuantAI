@@ -205,6 +205,13 @@ def _lake_history(db, space, instrument, basis, start, end, allow_fetch=True):
             source_id = "pit_lake" if basis == "raw" else "tencent_hfq"
     if not raw_rows:
         return None
+    if basis == "br" and source_id == "pit_lake":
+        import pit_lake_reference
+        if not (pit_lake_reference.reference_dir() / "adj_events.parquet").exists():
+            return None
+        raw_rows = pit_lake_reference.adjust_rows(
+            lake_id, raw_rows, "hfq", fields=("open", "high", "low", "close", "prev_close", "previous_close"))
+        source_id = "pit_lake_hfq"
     s_iso = start.isoformat() if start else None
     e_iso = end.isoformat() if end else None
     items = []
@@ -245,27 +252,18 @@ def _lake_history(db, space, instrument, basis, start, end, allow_fetch=True):
     )
 
 
-_QUOTES_CACHE: tuple[str, float, dict] = ("", 0.0, {})
+def latest_lake_item(lake_id: str) -> dict | None:
+    """Latest closed daily bar for a lake key, using the same session source as the cross-section."""
+    import market_data
 
-
-def _cached_snapshot_quote(lake_id: str) -> dict | None:
-    global _QUOTES_CACHE
-    path = pit_lake.lake_root() / "meta" / "_latest_quotes.json"
-    if not path.exists():
+    rec = market_data.latest_bar(lake_id)
+    if not rec:
         return None
-    try:
-        mtime = path.stat().st_mtime
-        if _QUOTES_CACHE[0] != str(path) or _QUOTES_CACHE[1] != mtime:
-            import json
-            data = json.loads(path.read_text(encoding="utf-8"))
-            _QUOTES_CACHE = (str(path), mtime, data if isinstance(data, dict) else {})
-        return _QUOTES_CACHE[2].get(lake_id)
-    except (OSError, ValueError):
-        return None
+    return _row_to_lake_item(rec, rec.get("prior_close"))
 
 
 def latest_quote(db, space, authorized, instrument):
-    """Return latest daily quote for one instrument, combining snapshot, PIT lake, and latest snapshot cache."""
+    """Return latest daily quote for one instrument, preferring the newer of snapshot and PIT lake."""
     best = None
     try:
         snap = history(db, space, authorized, instrument, None, "raw", None, None, allow_fetch=False)
@@ -275,20 +273,26 @@ def latest_quote(db, space, authorized, instrument):
         latest = max(snap["items"], key=lambda r: r["trade_date"])
         best = dict(latest, source_id=snap["source_id"], currency=snap["currency"])
     try:
-        row, lake_id, raw_rows = _lake_rows_for_instrument(db, space, instrument)
+        row = db.execute(text("SELECT exchange, local_symbol, currency FROM instruments "
+                              "WHERE workspace_id=:space AND id=:instrument"),
+                         dict(space=space, instrument=instrument)).first()
+        lake_id = market_reference.lake_instrument_id(row.exchange, row.local_symbol) if row else None
+        lake_item = latest_lake_item(lake_id) if lake_id else None
     except (OSError, ValueError, KeyError):
-        row, lake_id, raw_rows = None, None, []
-    if row and raw_rows:
-        prev_close = raw_rows[-2].get("close") if len(raw_rows) >= 2 else None
-        lake_item = _row_to_lake_item(raw_rows[-1], prev_close)
+        lake_item = None
+    if lake_item:
         lake_quote = dict(lake_item, source_id="pit_lake", currency=row.currency or "CNY")
         if best is None or lake_quote["trade_date"] >= best["trade_date"]:
             best = lake_quote
-    if lake_id:
-        cached = _cached_snapshot_quote(lake_id)
-        if cached and (best is None or cached["trade_date"] >= best["trade_date"]):
-            best = dict(cached)
     return best
+
+
+def has_snapshot(db, space, authorized, instrument) -> bool:
+    query = snapshots.QUERY + """
+        AND alias.instrument_id=:instrument AND (s.source_id='fixture' OR :authorized)
+        AND h.snapshot_id=s.id LIMIT 1
+    """
+    return db.execute(text(query), dict(space=space, authorized=authorized, instrument=instrument)).first() is not None
 
 
 def history(db, space, authorized, instrument, snapshot, basis, start, end, allow_fetch=True):

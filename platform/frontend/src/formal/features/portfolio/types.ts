@@ -30,6 +30,7 @@ export type RebalanceDetail = {
     available_cash: string
     cash_weight: string
     buy_reserve: string
+    sell_proceeds_pending?: string
     turnover_ratio: string
     violations: string[]
     orders: unknown[]

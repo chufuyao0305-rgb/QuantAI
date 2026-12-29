@@ -44,7 +44,7 @@ def test_eastmoney_unwraps_jsonp_and_upgrades_http(monkeypatch):
     rows = public_news.fetch("eastmoney", "000001.SZ", 5)
     assert len(rows) == 1
     assert rows[0]["url"] == "https://finance.eastmoney.com/a/1.html"
-    assert rows[0]["title"] == "平安银行000001业绩预增" and len(rows[0]["summary"]) == public_news.SUMMARY_CHARS
+    assert rows[0]["title"] == "平安银行000001业绩预增" and rows[0]["summary"] == "x" * 300
     assert rows[0]["published_at"] == "2026-12-16T09:30:00+08:00" and rows[0]["instruments"] == ["CN:SZ:000001"]
 
 
@@ -61,6 +61,12 @@ def test_market_wide_sources_have_no_instruments(monkeypatch):
     assert cls_rows[0]["title"] == "【快讯】某公司中标重大项目" and cls_rows[0]["instruments"] == []
     assert wscn_rows[0]["url"] == "https://wallstreetcn.com/livenews/7" and wscn_rows[0]["instruments"] == []
     assert "sign=" in calls[0] and "rn=3" in calls[0]
+    long_flash = "行云科技" + "合作内容" * 80
+    fake(monkeypatch, {"https://www.cls.cn/v1/roll/get_roll_list": {"errno": 0, "data": {"roll_data": [
+        {"id": 10, "title": "行云科技合作", "content": long_flash, "shareurl": "https://api3.cls.cn/share/article/10",
+         "ctime": 1797000000}]}}})
+    assert public_news.fetch("cls", None, 1)[0]["summary"] == long_flash
+    assert len(long_flash) > 200
 
 
 @pytest.mark.parametrize("source,code,limit", [("cninfo", None, 5), ("cls", "000001.SZ", 5), ("other", None, 5),

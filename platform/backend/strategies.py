@@ -49,9 +49,11 @@ class Strategy(BaseModel, extra='forbid'):
             import strategy_dsl
             return strategy_dsl.validate_params(value)
         if 'topk' in value or 'n_drop' in value:
-            from strategy_versions import Version
-            Version(params=value)
-            return dict(topk=value.get('topk', 2), n_drop=value.get('n_drop', 1))
+            if set(value)-{'topk','n_drop'}: raise ValueError('unsupported strategy parameter')
+            topk,drop=value.get('topk',2),value.get('n_drop',1)
+            if type(topk) is not int or type(drop) is not int or not 1<=topk<=20 or not 0<=drop<=topk:
+                raise ValueError('invalid topk/n_drop')
+            return dict(topk=topk, n_drop=drop)
         if 'field' in value or 'top_n' in value or 'hold_days' in value:
             return valuation_params(value)
         if set(value) - {'window'}:
@@ -95,10 +97,32 @@ class Strategy(BaseModel, extra='forbid'):
         return self
 
 
-def serialize(row):
-    return dict(id=str(row.id), name=row.name, kind=row.kind, params=row.params,
-                input_hash=row.input_hash, created_at=row.created_at.isoformat(),
-                version_id=str(row.id), provenance=row.provenance)
+def serialize(row, latest=None):
+    payload = dict(id=str(row.id), name=row.name, kind=row.kind, params=row.params,
+                   input_hash=row.input_hash, created_at=row.created_at.isoformat(),
+                   version_id=str(row.id), provenance=row.provenance,
+                   latest_version_id=None, latest_ordinal=1)
+    if latest:
+        config = latest.get('config') or {}
+        payload['params'] = config.get('params', payload['params'])
+        payload['kind'] = config.get('kind', payload['kind'])
+        payload['latest_version_id'] = latest['id']
+        payload['latest_ordinal'] = latest['ordinal']
+        payload['provenance'] = config.get('provenance', payload['provenance'])
+    return payload
+
+
+def _latest_map(db, space, family_ids):
+    if not family_ids:
+        return {}
+    import strategy_versions
+    rows = db.execute(text("""
+        SELECT DISTINCT ON (family_id) *
+        FROM strategy_versions
+        WHERE workspace_id=:space AND family_id = ANY(CAST(:ids AS uuid[]))
+        ORDER BY family_id, ordinal DESC
+    """), dict(space=space, ids=[str(i) for i in family_ids])).all()
+    return {str(row.family_id): strategy_versions.serialize(row) for row in rows}
 
 
 def create(db, space, user, body):
@@ -132,16 +156,41 @@ def create(db, space, user, body):
                          params).one()
     import strategy_versions
     version_id=strategy_versions.base(db,space,user,row.id,dict(name=row.name,kind=row.kind,params=row.params,provenance=row.provenance))
-    return dict(serialize(row),strategy_version_id=version_id), created
+    latest = _latest_map(db, space, [row.id]).get(str(row.id))
+    return dict(serialize(row, latest),strategy_version_id=version_id), created
 
 
 def read(db, space):
-    return [serialize(row) for row in db.execute(text(
+    rows = db.execute(text(
         'SELECT * FROM strategies WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
-        dict(space=space))]
+        dict(space=space)).all()
+    latest = _latest_map(db, space, [row.id for row in rows])
+    return [serialize(row, latest.get(str(row.id))) for row in rows]
 
 
 def get(db, space, strategy_id):
     row = db.execute(text('SELECT * FROM strategies WHERE workspace_id=:space AND id=:id'),
                      dict(space=space, id=strategy_id)).first()
-    return serialize(row) if row else None
+    if row is None:
+        return None
+    latest = _latest_map(db, space, [row.id]).get(str(row.id))
+    return serialize(row, latest)
+
+
+def copy_strategy(db, space, user, strategy_id, name=None):
+    source = get(db, space, strategy_id)
+    if source is None:
+        raise ValueError('STRATEGY_MISSING')
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError('STRATEGY_PARAMETERS_INVALID')
+    try:
+        body = Strategy(
+            name=(name or f"{source['name'][:77]} 副本")[:80],
+            kind=source['kind'],
+            params=source['params'],
+            prediction_id=source.get('provenance', {}).get('prediction_id'),
+            source_report_id=source.get('provenance', {}).get('report_id'),
+        )
+    except ValueError as error:
+        raise ValueError('STRATEGY_PARAMETERS_INVALID') from error
+    return create(db, space, user, body)

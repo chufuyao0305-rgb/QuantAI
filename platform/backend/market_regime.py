@@ -9,7 +9,8 @@ Two clearly separated layers:
      with weekly rebalance, 4/4 positive IS & OOS, broad parameter plateau).
    - Combines 5 slow trend indicators (MA120/200/250 + MOM120/240) with 5-year rolling
      PE_TTM valuation guardrails (cheap <25% -> >=60% floor; expensive >75% -> <=70% cap),
-     weekly anchor to keep turnover ~3.3x/yr, and hard [25%, 95%] equity position bounds.
+     weekly anchor to keep turnover ~3.3x/yr, and hard [0%, 95%] equity position bounds
+     (no forced equity floor; 5% cash buffer at the cap).
 """
 from __future__ import annotations
 
@@ -271,7 +272,7 @@ def compute_slow_timing(
     root: str | Path | None = None,
     weekly_anchor: bool = True,
 ) -> dict | None:
-    """Compute composite HS300+CSI500 slow-variable timing signal with [25%, 95%] equity bounds."""
+    """Compute composite HS300+CSI500 slow-variable timing signal with [0%, 95%] equity bounds."""
     import official_market_data as omd
 
     per_index: list[dict] = []
@@ -291,7 +292,7 @@ def compute_slow_timing(
     effective_pos = max(TIMING_MIN_EQUITY_POS, min(TIMING_MAX_EQUITY_POS, avg_anchored))
     cash_buf = round(1.0 - effective_pos, 4)
 
-    floor_triggered = avg_anchored < TIMING_MIN_EQUITY_POS
+    floor_triggered = TIMING_MIN_EQUITY_POS > 0.0 and avg_anchored < TIMING_MIN_EQUITY_POS
     cap_triggered = avg_anchored > TIMING_MAX_EQUITY_POS
     if avg_pe_pct < PE_CHEAP_PCT * 100.0:
         val_zone, val_lbl = "cheap", "低估托底区"
@@ -328,6 +329,7 @@ def compute_slow_timing(
         max_cap_pct=round(TIMING_MAX_EQUITY_POS * 100.0, 1),
         floor_triggered=floor_triggered,
         cap_triggered=cap_triggered,
+        bound_note=bound_note,
         slow_trend_pct=round(avg_trend, 1),
         pe_5y_pct=round(avg_pe_pct, 1),
         valuation_zone=val_zone,

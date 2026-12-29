@@ -571,3 +571,19 @@ def get_benchmark_daily(index_code: str, start_date: str, end_date: str, *,
             merged[r["date"]] = r
         save_benchmark_daily(index_code, list(merged.values()), root=root)
     return fetched
+
+
+def refresh_benchmark_daily(index_code: str, start_date: str, end_date: str, *,
+                            root: str | Path | None = None) -> list[dict]:
+    """Extend the cached benchmark history up to `end_date` and return the requested window."""
+    cached = load_benchmark_daily(index_code, root=root)
+    latest = max((r["date"] for r in cached), default=None)
+    if latest is None or latest < end_date:
+        begin = (datetime.strptime(latest, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d") if latest else start_date
+        fetched = fetch_csi_index_daily(index_code, begin, end_date)
+        if fetched:
+            merged = {r["date"]: r for r in cached}
+            merged.update({r["date"]: r for r in fetched})
+            cached = sorted(merged.values(), key=lambda r: r["date"])
+            save_benchmark_daily(index_code, cached, root=root)
+    return [r for r in cached if start_date <= r["date"] <= end_date]

@@ -1,3 +1,4 @@
+import type { ResearchResult, RunConfig } from './research-model'
 /* ------------------------------------------------------------------ */
 /* 策略版本与回测比较 - 类型与工具函数                                  */
 /* ------------------------------------------------------------------ */
@@ -35,12 +36,14 @@ export type CompareRun = {
   kind: CompareRef['kind']
   status: string
   can_cancel: boolean
-  result?: {
+  strategy_name?: string
+  strategy_ordinal?: number
+  config?: RunConfig
+  result?: ResearchResult & {
     manifest?: Manifest
     standard_metrics?: Metrics
     strategy_version_id?: string
     reproduced_from?: string | null
-    orders?: unknown[]
   }
 }
 

@@ -180,3 +180,101 @@ def test_validate_intraday_monitor_schedule_params():
     for bad in ({"trailing_stop_pct": 0.5}, {"trailing_stop_pct": 8, "trailing_lookback_days": 2}, {"trailing_stop_pct": True}):
         with pytest.raises(ValueError, match="SCHEDULE_PARAMS_INVALID"):
             task_schedules.validate_params("intraday_monitor", dict(interval_minutes=15, **bad), enabled=True)
+
+
+def test_paper_cost_basis_requires_live_comparable_prices():
+    assert not intraday_monitor.paper_prices_comparable_to_live(
+        dict(synthetic=False, price_basis="hfq", hfq_base="first_session_nominal")
+    )
+    assert not intraday_monitor.paper_prices_comparable_to_live(dict(synthetic=False, price_basis="raw"))
+    assert intraday_monitor.paper_prices_comparable_to_live(
+        dict(synthetic=False, mode="forward", price_basis="raw")
+    )
+    assert not intraday_monitor.paper_prices_comparable_to_live(
+        dict(synthetic=False, mode="forward", price_basis="hfq", hfq_base=None)
+    )
+    assert not intraday_monitor.paper_prices_comparable_to_live(dict(synthetic=False, mode="forward", price_basis="qfq"))
+    assert not intraday_monitor.paper_prices_comparable_to_live(dict(synthetic=True, mode="forward", price_basis="raw"))
+
+
+def test_paper_book_covers_live_session_skips_stale_replay():
+    snap = dict(dates=["2026-09-01", "2026-09-02", "2026-09-08", "2026-12-28", "2026-12-29"])
+    assert intraday_monitor.paper_book_covers_live_session(snap, 4, "2026-12-29")
+    assert intraday_monitor.paper_book_covers_live_session(snap, 3, "2026-12-29")
+    assert not intraday_monitor.paper_book_covers_live_session(snap, 2, "2026-12-29")
+    ended = dict(dates=["2026-09-01", "2026-09-02", "2026-09-08", "2026-12-18"])
+    assert not intraday_monitor.paper_book_covers_live_session(ended, 3, "2026-12-29")
+    assert not intraday_monitor.paper_book_covers_live_session(ended, 2, "2026-12-29")
+
+
+def test_cost_basis_from_ledger_does_not_need_other_accounts():
+    rows = [
+        dict(instrument="CN:SH:600036", quantity_delta=1000, cash_delta="-40900.86"),
+        dict(instrument="CN:SH:601318", quantity_delta=700, cash_delta="-40016.977"),
+        dict(instrument="CN:SZ:300750", quantity_delta=100, cash_delta="-35633.598"),
+    ]
+    basis = intraday_monitor.cost_basis_from_ledger(rows)
+    assert basis["CN:SH:600036"]["avg_cost"] == pytest.approx(40.9009)
+    assert basis["CN:SH:601318"]["avg_cost"] == pytest.approx(57.1671)
+    # 8% cost stop on the rebased fill stays below the 2026-12-29 live prices for the banks.
+    assert round(basis["CN:SH:600036"]["avg_cost"] * 0.92, 4) < 44.45
+    assert round(basis["CN:SH:601318"]["avg_cost"] * 0.92, 4) < 55.12
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def all(self):
+        return self._rows
+
+
+class _Acct:
+    def __init__(self, acct_id, session, snapshot):
+        self.id = acct_id
+        self.session = session
+        self.snapshot = snapshot
+
+
+class _Ledger:
+    def __init__(self, payload):
+        self.payload = payload
+
+
+class _FakeDb:
+    def __init__(self, accounts, ledgers):
+        self.accounts = accounts
+        self.ledgers = ledgers
+
+    def execute(self, stmt, params=None):
+        sql = str(stmt)
+        if "FROM paper_accounts" in sql:
+            return _Result(self.accounts)
+        return _Result(self.ledgers.get(params["id"], []))
+
+
+def test_resolve_paper_cost_basis_skips_unrebased_hfq_and_stale_books():
+    live_dates = ["2026-12-28", "2026-12-29"]
+    stale = _Acct("stale", 0, dict(
+        synthetic=False, price_basis="hfq", hfq_base="first_session_nominal",
+        dates=["2026-09-01", "2026-09-02"],
+    ))
+    unrebased = _Acct("old", 1, dict(
+        synthetic=False, price_basis="hfq", dates=live_dates,
+    ))
+    current = _Acct("live", 1, dict(
+        synthetic=False, mode="forward", price_basis="raw",
+        dates=live_dates,
+    ))
+    db = _FakeDb(
+        [unrebased, stale, current],
+        {
+            "old": [_Ledger(dict(instrument="CN:SH:600036", quantity_delta=100, cash_delta="-27576.54"))],
+            "stale": [_Ledger(dict(instrument="CN:SZ:300750", quantity_delta=100, cash_delta="-35633.60"))],
+            "live": [_Ledger(dict(instrument="CN:SH:600036", quantity_delta=1000, cash_delta="-40900.86"))],
+        },
+    )
+    basis = intraday_monitor.resolve_paper_cost_basis(db, "space", "user", trade_date="2026-12-29")
+    assert list(basis) == ["CN:SH:600036"]
+    assert basis["CN:SH:600036"]["avg_cost"] == pytest.approx(40.9009)
+    assert basis["CN:SH:600036"]["quantity"] == 1000

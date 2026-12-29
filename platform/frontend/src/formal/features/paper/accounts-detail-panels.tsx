@@ -24,6 +24,7 @@ type PaperAccountDetailPanelsProps = {
   onDownload: () => Promise<void>
   onCancelPendingTask: () => Promise<void>
   onSubmitOrder: () => Promise<void>
+  performance?: { risk?: { drawdown?: string; equity?: string }; fill_count?: number }
 }
 
 export function PaperAccountDetailPanels({
@@ -46,6 +47,7 @@ export function PaperAccountDetailPanels({
   onDownload,
   onCancelPendingTask,
   onSubmitOrder,
+  performance,
 }: PaperAccountDetailPanelsProps) {
   const { tf, t } = useLabels()
 
@@ -62,6 +64,8 @@ export function PaperAccountDetailPanels({
         <KpiCard label={t('paperReserved')} value={fmt(account.reserved_cash)} />
         <KpiCard label={t('paperAvailable')} value={fmt(account.available_cash)} />
         <KpiCard label={t('paperEquity')} value={fmt(account.equity)} />
+        <KpiCard label={t('paperDrawdown')} value={performance?.risk?.drawdown ? fmt(performance.risk.drawdown) : '—'} foot={`${account.mode || 'replay'} · ${account.price_basis || ''}`} />
+        <KpiCard label={t('paperFills')} value={performance?.fill_count ?? '—'} />
       </KpiRow>
       <Panel
         title={t('paperRule')}
@@ -125,7 +129,7 @@ export function PaperAccountDetailPanels({
             rowKey="instrument"
             size="small"
             pagination={false}
-            dataSource={account.positions}
+            dataSource={(account.holdings ?? account.positions.filter((p) => p.quantity > 0))}
             locale={{ emptyText: tf('ui.empty') }}
             columns={[
               { title: t('paperSymbol'), dataIndex: 'instrument' },
@@ -179,7 +183,7 @@ export function PaperAccountDetailPanels({
               addonBefore={t('paperPrice')}
               type="number"
               min="0.0001"
-              max="10000"
+              max="100000"
               step="0.0001"
               disabled={busy || !!account.pending_task_id || !account.can_advance}
               value={price}

@@ -73,7 +73,7 @@ def catalog():
     return [
         dict(kind="market_lake_sync", days=0, params=dict(lookback_days=5, refresh_meta=True)),
         dict(kind="benchmark_sync", days=0, params=dict(index_codes=["000300", "000905", "000016", "000852"])),
-        dict(kind="daily_signal_push", days=0, params=dict(strategy_ids=[], top_n=10, universe_size=300, run_deployments=True, push_webhook=True)),
+        dict(kind="daily_signal_push", days=0, params=dict(strategy_ids=[], universe_size=300, run_deployments=True, push_webhook=True)),
         dict(kind="news_stream", days=0, params=dict(sources=list(STREAM_SOURCES), interval_minutes=10, limit=50, only_a_share=False)),
         dict(kind="news_import", days=0, params=news_import_params({})),
         dict(kind="alert_evaluate", days=0, params={}),
@@ -188,25 +188,27 @@ def validate_params(kind, params, *, enabled, days=None):
                 cleaned_sids.append(str(UUID(str(s))))
             except (ValueError, TypeError, AttributeError):
                 raise ValueError("SCHEDULE_PARAMS_INVALID")
-        top_n = params.get("top_n", 10)
+        top_n = params.get("top_n")
         usize = params.get("universe_size", 300)
         run_dep = params.get("run_deployments", True)
         push_wh = params.get("push_webhook", True)
         inc_ai = params.get("include_ai_brief", False)
-        if type(top_n) is not int or not 1 <= top_n <= 50:
+        if top_n is not None and (type(top_n) is not int or not 1 <= top_n <= 50):
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         if type(usize) is not int or not 30 <= usize <= 1500:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
         if type(run_dep) is not bool or type(push_wh) is not bool or type(inc_ai) is not bool:
             raise ValueError("SCHEDULE_PARAMS_INVALID")
-        return dict(
+        cleaned = dict(
             strategy_ids=list(dict.fromkeys(cleaned_sids)),
-            top_n=top_n,
             universe_size=usize,
             run_deployments=run_dep,
             push_webhook=push_wh,
             include_ai_brief=inc_ai,
-        ), 0
+        )
+        if top_n is not None:
+            cleaned["top_n"] = top_n
+        return cleaned, 0
     if kind == "intraday_monitor":
         allowed_keys = {"interval_minutes", "drop_pct", "surge_pct", "push_webhook", "stop_loss_prices", "take_profit_prices",
                         "auto_cost_stop_loss_pct", "trailing_stop_pct", "trailing_lookback_days"}
@@ -501,6 +503,25 @@ def _enqueue_online(db, space, user, key, provider_code):
 EXTERNAL_SYNC_KINDS = frozenset({"market_lake_sync", "benchmark_sync", "daily_signal_push", "intraday_monitor", "weekly_review"})
 
 
+def _sync_market_extras(end):
+    """Best-effort daily refresh of benchmark index bars and margin-trading balances."""
+    import official_market_data as omd
+    import pit_moneyflow_lake
+
+    start_iso, end_iso = (end - timedelta(days=120)).isoformat(), end.isoformat()
+    idx_ok = 0
+    for idx in omd.SUPPORTED_BENCHMARKS:
+        try:
+            idx_ok += bool(omd.refresh_benchmark_daily(idx, start_iso, end_iso))
+        except Exception:  # noqa: BLE001 - supporting feeds never fail the lake sync
+            pass
+    try:
+        margin_n = int(pit_moneyflow_lake.sync_margin_data().get("rows_written") or 0)
+    except Exception:  # noqa: BLE001
+        margin_n = 0
+    return f":idx={idx_ok}:margin={margin_n}"
+
+
 def _run_external_sync(kind, params):
     """Run external market/benchmark sync outside any database transaction."""
     from datetime import datetime
@@ -535,6 +556,11 @@ def _run_external_sync(kind, params):
                 except Exception as exc:
                     last_outcome += f":ref_failed={str(exc)[:60]}"
                     ran_ok = False
+            mf_n = int(res.get("moneyflow_written") or 0)
+            if mf_n:
+                last_outcome += f":mf={mf_n}"
+            if params.get("refresh_meta", True) and res.get("latest_trade_date"):
+                last_outcome += _sync_market_extras(end)
             return ran_ok, last_outcome[:180]
         except Exception as exc:
             return False, f"failed:{str(exc)[:120]}"
@@ -560,7 +586,7 @@ def _run_external_sync(kind, params):
                     if merged:
                         omd.save_benchmark_daily(idx, list(merged.values()))
                 else:
-                    omd.get_benchmark_daily(idx, start_iso, end_iso, allow_fetch=True)
+                    omd.refresh_benchmark_daily(idx, start_iso, end_iso)
                 r = oc.sync_benchmark_sector_inputs(idx, end_date=end_iso, sleep_seconds=0.05, prefer_lake=True)
                 parts.append(f"{idx}:{r['with_closes']}/{r['constituents']}")
                 if r["failed_codes"]:
@@ -666,7 +692,7 @@ def _dispatch_rows(db, *, defer_external: bool = False):
                 out = daily_signals.run_pipeline(
                     db, space, user,
                     strategy_ids=sids,
-                    top_n=int(params.get("top_n", 10)),
+                    top_n=params.get("top_n"),
                     universe_size=int(params.get("universe_size", 300)),
                     run_deployments=bool(params.get("run_deployments", True)),
                     push_webhook=bool(params.get("push_webhook", True)),
@@ -768,7 +794,7 @@ def dispatch_due_nonblocking(db_engine):
                     out = daily_signals.run_pipeline(
                         db, space, user,
                         strategy_ids=sids,
-                        top_n=int(params.get("top_n", 10)),
+                        top_n=params.get("top_n"),
                         universe_size=int(params.get("universe_size", 300)),
                         run_deployments=bool(params.get("run_deployments", True)),
                         push_webhook=bool(params.get("push_webhook", True)),

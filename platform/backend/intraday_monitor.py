@@ -141,6 +141,12 @@ def parse_tencent_qt_payload(raw_text: str) -> list[dict]:
             limit_down=_to_float(parts[48]) if len(parts) > 48 else None,
             quote_time=stamp,
             quote_at=quote_at,
+            open=_to_float(parts[5]),
+            volume_shares=(_to_float(parts[6]) or 0.0) * (1 if inst_id.startswith("CN:SH:68") else 100),
+            turnover_pct=_to_float(parts[38]) if len(parts) > 38 else None,
+            pe_ttm=_to_float(parts[39]) if len(parts) > 39 else None,
+            mcap_yi=_to_float(parts[45]) if len(parts) > 45 else None,
+            pb=_to_float(parts[46]) if len(parts) > 46 else None,
         ))
     return quotes
 
@@ -273,47 +279,103 @@ def _normalize_price_map(raw: dict[str, float] | None) -> dict[str, float]:
     return out
 
 
-def resolve_paper_cost_basis(db, workspace_id, owner_id) -> dict[str, dict]:
-    """Compute weighted-average cost basis across the user's paper accounts for active holdings."""
+LIVE_COMPARABLE_HFQ_BASE = "first_session_nominal"
+
+
+def paper_prices_comparable_to_live(snapshot: dict | None) -> bool:
+    """True when paper marks can be compared with live unadjusted quotes."""
+    snap = snapshot or {}
+    if snap.get("synthetic", True):
+        return False
+    if (snap.get("mode") or "replay") != "forward":
+        return False
+    basis = str(snap.get("price_basis") or "raw")
+    if basis == "raw":
+        return True
+    return basis == "hfq" and snap.get("hfq_base") == LIVE_COMPARABLE_HFQ_BASE
+
+
+def paper_book_as_of(snapshot: dict | None, session: int) -> str | None:
+    dates = (snapshot or {}).get("dates") or []
+    if not isinstance(session, int) or session < 0 or session >= len(dates):
+        return None
+    return str(dates[session])[:10]
+
+
+def paper_book_covers_live_session(snapshot: dict | None, session: int, trade_date: str) -> bool:
+    """Replay books only count when the session is today or the prior snapshot session."""
+    dates = [str(d)[:10] for d in ((snapshot or {}).get("dates") or [])]
+    as_of = paper_book_as_of(snapshot, session)
+    day = str(trade_date or "")[:10]
+    if not as_of or not day:
+        return False
+    if as_of == day:
+        return True
+    if day in dates:
+        idx = dates.index(day)
+        return idx > 0 and as_of == dates[idx - 1]
+    return False
+
+
+def cost_basis_from_ledger(rows) -> dict[str, dict]:
+    """Weighted-average cost of remaining holdings from one account's ledger rows."""
     from collections import defaultdict
     from decimal import Decimal as D
 
+    held: dict[str, int] = defaultdict(int)
+    avg: dict[str, D] = {}
+    for r in rows:
+        p = (r.payload if hasattr(r, "payload") else r) or {}
+        inst = p.get("instrument")
+        q_delta = int(p.get("quantity_delta") or 0)
+        c_delta = D(str(p.get("cash_delta") or 0))
+        if not inst or q_delta == 0:
+            continue
+        prev_q = held[inst]
+        new_q = prev_q + q_delta
+        if q_delta > 0 and new_q > 0:
+            avg[inst] = (avg.get(inst, D(0)) * prev_q + abs(c_delta)) / D(new_q)
+        held[inst] = new_q
+        if new_q <= 0:
+            avg.pop(inst, None)
+    out: dict[str, dict] = {}
+    for inst, q in held.items():
+        if q > 0 and avg.get(inst, D(0)) > 0:
+            out[inst] = dict(instrument_id=inst, quantity=q, avg_cost=round(float(avg[inst]), 4))
+    return out
+
+
+def resolve_paper_cost_basis(db, workspace_id, owner_id, trade_date: str | None = None) -> dict[str, dict]:
+    """Cost basis from the newest paper account whose prices match live quotes and cover this session.
+
+    Unrebased HFQ, synthetic books, and historical replay sessions are ignored so a
+    September fill price is never compared with today's unadjusted quote. Accounts
+    are not blended: mixed price bases previously inflated average cost.
+    """
+    day = str(trade_date or datetime.now(SH_TZ).date().isoformat())[:10]
     accts = db.execute(
-        text("SELECT id, name FROM paper_accounts WHERE workspace_id=:s AND owner_id=:u ORDER BY created_at DESC LIMIT 20"),
+        text("""
+            SELECT id, name, session, snapshot
+            FROM paper_accounts
+            WHERE workspace_id=:s AND owner_id=:u
+            ORDER BY created_at DESC
+        """),
         dict(s=workspace_id, u=owner_id),
     ).all()
-    qty_sum: dict[str, int] = defaultdict(int)
-    cost_val: dict[str, D] = defaultdict(lambda: D(0))
     for acct in accts:
+        snapshot = acct.snapshot or {}
+        if isinstance(snapshot, str):
+            snapshot = json.loads(snapshot)
+        if not paper_prices_comparable_to_live(snapshot):
+            continue
+        if not paper_book_covers_live_session(snapshot, int(acct.session or 0), day):
+            continue
         rows = db.execute(
             text("SELECT payload FROM paper_ledger WHERE account_id=:id ORDER BY seq"),
             dict(id=acct.id),
         ).all()
-        held: dict[str, int] = defaultdict(int)
-        avg: dict[str, D] = {}
-        for r in rows:
-            p = r.payload or {}
-            inst = p.get("instrument")
-            q_delta = int(p.get("quantity_delta") or 0)
-            c_delta = D(str(p.get("cash_delta") or 0))
-            if not inst or q_delta == 0:
-                continue
-            prev_q = held[inst]
-            new_q = prev_q + q_delta
-            if q_delta > 0 and new_q > 0:
-                avg[inst] = (avg.get(inst, D(0)) * prev_q + abs(c_delta)) / D(new_q)
-            held[inst] = new_q
-            if new_q <= 0:
-                avg.pop(inst, None)
-        for inst, q in held.items():
-            if q > 0 and avg.get(inst, D(0)) > 0:
-                qty_sum[inst] += q
-                cost_val[inst] += avg[inst] * D(q)
-    out: dict[str, dict] = {}
-    for inst, q in qty_sum.items():
-        if q > 0:
-            out[inst] = dict(instrument_id=inst, quantity=q, avg_cost=round(float(cost_val[inst] / D(q)), 4))
-    return out
+        return cost_basis_from_ledger(rows)
+    return {}
 
 
 def list_intraday_logs(db, workspace_id, limit: int = 50) -> list[dict]:
@@ -489,11 +551,12 @@ def run_scan(
             webhook_results=[],
         )
 
+    today = dt_cn.date().isoformat()
     merged_sl = _normalize_price_map(stop_loss_prices)
     cost_basis: dict[str, dict] = {}
     if (auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0) or trailing_stop_pct:
         try:
-            cost_basis = resolve_paper_cost_basis(db, space, user)
+            cost_basis = resolve_paper_cost_basis(db, space, user, trade_date=today)
         except Exception as exc:  # noqa: BLE001
             LOG.warning("Paper cost basis unavailable: %s", exc)
     if auto_cost_stop_loss_pct and float(auto_cost_stop_loss_pct) > 0:
@@ -531,7 +594,6 @@ def run_scan(
         fetched, dt_cn, max_age_minutes=QUOTE_MAX_AGE_MINUTES if in_session else None
     )
     stale_codes = [q["instrument_id"] for q in stale]
-    today = dt_cn.date().isoformat()
     if fetched and not any((q.get("quote_at") or "")[:10] == today for q in fetched):
         return dict(
             status="market_closed",

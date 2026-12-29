@@ -88,3 +88,15 @@ def paper_step(req:Request,account_id:UUID,body:paper.Step,idempotency_key:UUID=
         task,created=paper.submit_step(db,s,u,account_id,idempotency_key,body)
         return dict(task_id=task),202 if created else 200
     return paper_response(req,save,write=True)
+
+@router.post('/api/v1/paper-accounts/{account_id}/sync')
+def paper_sync(req:Request,account_id:UUID):
+    return paper_response(req,lambda db,s,u:(paper.sync_forward(db,s,u,account_id),200),write=True)
+
+@router.get('/api/v1/paper-accounts/{account_id}/performance')
+def paper_performance(req:Request,account_id:UUID):
+    return paper_response(req,lambda db,s,u:(paper.performance(db,s,u,account_id),200))
+
+@router.get('/api/v1/paper-accounts/{account_id}/risk')
+def paper_risk(req:Request,account_id:UUID):
+    return paper_response(req,lambda db,s,u:(paper.risk_metrics(db,s,u,account_id),200))
