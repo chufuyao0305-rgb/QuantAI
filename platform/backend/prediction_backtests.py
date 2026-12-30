@@ -6,11 +6,11 @@ from sqlalchemy import text
 import trainings
 
 STRATEGY = dict(kind='prediction_topk_dropout', version=1, topk=2, n_drop=1,
-                signal='frozen_prediction', execution='next_session_open', mode='exploratory')
+                signal='frozen_prediction', execution='next_session_open', mode='point_in_time')
 
 
 def submit(db, space, user, key, prediction_id):
-    row = db.execute(text("SELECT id FROM predictions WHERE workspace_id=:space AND id=:id"),
+    row = db.execute(text("SELECT id FROM quant_pit_predictions WHERE workspace_id=:space AND id=:id"),
                      dict(space=space, id=prediction_id)).first()
     if row is None:
         raise ValueError('PREDICTION_MISSING')
@@ -46,10 +46,10 @@ def evidence(db, space, prediction_id):
                m.training_task_id, m.lineage, m.artifact_sha256 AS model_sha256,
                m.workspace_id, d.config AS dataset_config,
                tr.config AS training_config
-        FROM predictions p
-        JOIN models m ON m.id=p.model_id
+        FROM quant_pit_predictions p
+        JOIN quant_pit_models m ON m.id=p.model_id
         JOIN trainings tr ON tr.task_id=m.training_task_id
-        JOIN datasets d ON d.id=CAST(m.lineage->>'dataset_version_id' AS uuid)
+        JOIN quant_pit_datasets d ON d.id=CAST(m.lineage->>'dataset_version_id' AS uuid)
         WHERE p.id=:id AND p.workspace_id=:space
           AND m.workspace_id=:space AND d.workspace_id=:space"""), dict(id=prediction_id,space=space)).first()
     if row is None: raise ValueError('PREDICTION_MISSING')
@@ -77,7 +77,7 @@ def evidence(db, space, prediction_id):
     if not snapshot or sha256(json.dumps(snapshot,sort_keys=True,separators=(',', ':')).encode()).hexdigest() != lineage.get('input_snapshot_sha256'):
         raise ValueError('PREDICTION_SNAPSHOT_INTEGRITY_FAILED')
     segments = row.training_config['segments'][window_index]
-    config = dict(securities=row.dataset_config['securities'],
+    config = dict(verified_pit=True, securities=row.dataset_config['securities'],
                   sessions=row.dataset_config['sessions'],
                   seed=row.dataset_config['seed'],
                   predictions=predictions,
@@ -100,21 +100,22 @@ def result(db, task, engine_result):
                    date=o['executed_at'], price=o['price'], shares=o['filled'], fee=o['cost'],
                    signal_available_at=o['signal_available_at']) for o in engine_result['orders']]
     final = engine_result['equity'][-1]
-    is_synth = bool(engine_result.get('synthetic', True))
-    return dict(kind='prediction_backtest', schema_version=1, synthetic=is_synth, external_calls=0,
+    if engine_result.get('synthetic') is not False or engine_result.get('mode') != 'point_in_time':
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+    return dict(kind='prediction_backtest', schema_version=1, synthetic=False, external_calls=0,
                 report_id=str(task),
-                mode=engine_result.get('mode', 'exploratory'), prediction_id=str(row.prediction_id),
+                mode=engine_result['mode'], prediction_id=str(row.prediction_id),
                 prediction_sha256=engine_result['prediction_sha256'],
                 strategy=row.config.get('strategy', STRATEGY),
                 snapshot_version=engine_result['snapshot_version'],
                 feature_version=engine_result['feature_version'],
                 model_sha256=engine_result['model_sha256'],
-                execution=engine_result['execution'], replay_runs=engine_result['replay_runs'],
+                execution=engine_result['execution'], benchmark_return=engine_result['benchmark_return'], replay_runs=engine_result['replay_runs'],
                 source_bars=engine_result['source_bars'],
                 input_evidence=engine_result['input_evidence'],
                 metrics=dict(orders=len(orders), sessions=engine_result['sessions'],
                              final_cash=final['cash'], final_equity=final['equity'],
                              return_rate=final['equity'] / 100000.0 - 1),
                 orders=orders, equity=engine_result['equity'],
-                risks=['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'] if is_synth else ['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'],
+                risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'],
                 uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])

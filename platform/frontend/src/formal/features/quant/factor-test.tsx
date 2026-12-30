@@ -42,7 +42,6 @@ export function FactorTest({datasets}:{datasets:{id:string; name:string; kind:st
   const [size, setSize] = useState(false)
   const [file, setFile] = useState<File>()
   const active = Object.fromEntries(Object.entries(weights).filter(([,v])=>v !== 0))
-  const synthetic = datasets.find(d=>d.id===id)?.kind === 'synthetic_multi'
   const [report, setReport] = useState<Report>()
   async function evaluate() {
     setBusy(true)
@@ -78,7 +77,7 @@ export function FactorTest({datasets}:{datasets:{id:string; name:string; kind:st
         <Button disabled={busy} onClick={()=>setWeights({})}>{zh?'重置权重':'Reset weights'}</Button>
       </Space>
       <p><Space wrap>
-        <Checkbox disabled={busy || synthetic} checked={industry} onChange={e=>setIndustry(e.target.checked)}>{zh?'申万一级行业中性':'SW industry neutral'}</Checkbox>
+        <Checkbox disabled={busy} checked={industry} onChange={e=>setIndustry(e.target.checked)}>{zh?'申万一级行业中性':'SW industry neutral'}</Checkbox>
         <Checkbox disabled={busy} checked={size} onChange={e=>setSize(e.target.checked)}>{zh?'对数总市值中性':'Log market cap neutral'}</Checkbox>
       </Space></p>
       {size && <div>
@@ -90,7 +89,7 @@ export function FactorTest({datasets}:{datasets:{id:string; name:string; kind:st
     <Space wrap>
       <Select style={{minWidth:240}} placeholder={t('ui.factorEvalDataset')} disabled={busy}
         value={id || undefined} onChange={v=>{choose(v); setIndustry(false); setSize(false); setFile(undefined); setReport(undefined)}} options={datasets.map(d=>({value:d.id,
-          label:d.name+' · '+(d.kind==='pit_real'?'PIT':zh?'合成测试':'Synthetic')}))}/>
+          label:d.name+' · PIT'}))}/>
       {t('ui.factorEvalHorizon')}
       <Select disabled={busy} value={horizon} onChange={setHorizon} options={[1,3,5,10,20].map(value=>({value,label:value+'d'}))}/>
       {t('ui.factorEvalQuantiles')}
@@ -100,13 +99,12 @@ export function FactorTest({datasets}:{datasets:{id:string; name:string; kind:st
     {Object.keys(active).length===1 && <Alert type="warning" message={zh?'请再选择一个因子或清零权重。':'Add another factor or reset weights.'}/>}
     {error && <Alert type="error" description={error} message={error==='INSUFFICIENT_EXPOSURES' ? (zh?'可用暴露或剩余样本不足，未降级为原始因子。':'Insufficient exposures or residual samples.') : error==='CAP_FILE' ? (zh?'请检查市值文件格式和大小。':'Check cap file format and size.') : zh?'检验失败，请检查数据覆盖后重试。':'Evaluation failed. Check coverage and retry.'}/>}
     {report && <>
-      <h4>{report.dataset_name} · {report.synthetic ? zh?'合成测试':'Synthetic' : 'PIT'} · {report.horizon}d · {report.quantiles} {zh?'层':'groups'}</h4>
+      <h4>{report.dataset_name} · PIT · {report.horizon}d · {report.quantiles} {zh?'层':'groups'}</h4>
       {can('trainings.submit') && report.factors.some(r=>r.name==='composite' && r.observations>0) &&
         <Space wrap style={{marginBottom:10}}>
-          <Button type="primary" disabled={report.synthetic && report.size} onClick={()=>transfer(report)}>
+          <Button type="primary" onClick={()=>transfer(report)}>
             {zh?'用该组合新建实验':'Train with this composite'}
           </Button>
-          {report.synthetic && report.size && <span>{zh?'中性组合训练仅支持真实 PIT 数据。':'Neutralized training requires PIT data.'}</span>}
           <span>{zh?'全样本检验仅供探索，请另留独立测试期。':'Exploratory results. Reserve an independent holdout.'}</span>
         </Space>}
       {report.industry && <Tag>{zh?'行业中性':'Industry neutral'}</Tag>}

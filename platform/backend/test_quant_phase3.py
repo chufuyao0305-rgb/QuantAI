@@ -19,8 +19,8 @@ def execute(c, response):
 
 def test_mining_tuning_and_replay(client):
     sign_in(client)
-    ds = post(client, 'datasets', dict(name='Controls', kind='synthetic_multi',
-              config=dict(securities=8, sessions=60, seed=23))).json()['data']
+    from test_trainings import make_dataset
+    ds = make_dataset(client,'Controls').json()['data']
     assert client.put('/api/v1/budgets', json=dict(monthly_limit='50', concurrency=2, expected_version=0)).status_code == 200
     proposals = post(client,'factor-discovery',dict(mode='live', goal='volume'))
     assert proposals.status_code == 200, proposals.text
@@ -41,7 +41,7 @@ def test_mining_tuning_and_replay(client):
     assert report['feature_version'] == result['lineage']['feature_version']
 
 
-def test_frozen_pit_monitor(client, monkeypatch):
+def test_frozen_pit_monitor(client):
     import real_bars
     import model_monitors
     from sqlalchemy import text
@@ -49,20 +49,13 @@ def test_frozen_pit_monitor(client, monkeypatch):
     data = real_bars.load()
     symbols = list(data['instruments'])[:4]
 
-    def register(name):
+    def register(name, sessions=None):
         with engine.begin() as db:
-            pit, _ = real_bars.pit_dataset(db, space, symbols)
+            pit, _ = real_bars.pit_dataset(db, space, symbols, sessions=sessions)
         return post(client,'datasets',dict(name=name,kind='pit_real',
                    config=dict(pit_dataset_id=pit,prefer_adjust='raw'))).json()['data']['id']
 
-    import copy
-    short = copy.deepcopy(data)
-    for entry in short['instruments'].values():
-        entry['bars'] = entry['bars'][:60]
-    short['end'] = short['instruments'][symbols[0]]['bars'][-1]['date']
-    with monkeypatch.context() as m:
-        m.setattr(real_bars,'load',lambda:short)
-        base = register('Baseline')
+    base = register('Baseline', sessions=60)
     result = execute(client,post(client,'trainings',dict(dataset_id=base,
         segments=dict(train=[3,29],valid=[30,39],test=[40,55]), model_type='lightgbm',
         params=dict(num_boost_round=10,min_data_in_leaf=2,num_leaves=5),optimize=True)))

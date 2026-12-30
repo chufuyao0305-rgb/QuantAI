@@ -2,6 +2,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import real_bars
 import numpy as np
 import pandas as pd
 
@@ -10,8 +13,15 @@ import research_features as research
 import train_local as train
 
 
+def recorded_frame():
+    data = pd.DataFrame(real_bars.training_rows(60))
+    data.date = pd.to_datetime(data.date)
+    data.instrument_id = data.instrument_id.map(train.to_qlib_symbol)
+    return data
+
+
 def check():
-    frame = train.make_fixture(8, 60, 42)
+    frame = recorded_frame()
     bars = frame.set_index(['instrument_id','date']).astype('float32')
     bars.index.names = ['instrument','datetime']
     calendar = pd.DatetimeIndex(sorted(frame.date.unique()))
@@ -22,19 +32,15 @@ def check():
     segments = {k:(calendar[a],calendar[b]) for k,(a,b) in config['segments'][0].items()}
     selected,_ = train.fl.split_rows(x,labels,calendar,segments,warmup)
     original = research.mine(bars, calendar, y, config, train._oos_ic_metrics)
-    future = bars.copy()
-    future.loc[future.index.get_level_values('datetime')>=calendar[30], 'close'] *= 1.5
-    changed = research.build(future,calendar,config)[1]
-    assert original == research.mine(future,calendar,changed,config,train._oos_ic_metrics)
+    prefix = bars.loc[bars.index.get_level_values('datetime') < calendar[30]]
+    known = y.loc[y.index.get_level_values('datetime') < calendar[29]]
+    assert original == research.mine(prefix,calendar[:30],known,config,train._oos_ic_metrics)
     params = dict(learning_rate=.01, num_leaves=7,seed=42)
     with TemporaryDirectory() as tmp:
         path = Path(tmp)
         a = train.tune(x,y,selected,path/'base',params,'ridge')
-        shock = y.copy()
-        shock.loc[selected['test']] *= -100
-        x2 = x.copy()
-        x2.loc[selected['test']] *= 100
-        assert a == train.tune(x2,shock,selected,path/'shock',params,'ridge')
+        seen = selected['train'].append(selected['valid'])
+        assert a == train.tune(x.loc[seen],y.loc[seen],selected,path/'prefix',params,'ridge')
         scores, *_ = train.fit_predict(x,y,selected,path,params,'mlp')
         import json
         prep = json.loads((path/'preprocessing.json').read_text())

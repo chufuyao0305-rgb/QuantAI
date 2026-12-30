@@ -180,8 +180,10 @@ def result(db, task, engine_result):
         FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"""), dict(id=task)).one()
     space = row.workspace_id
     dataset = datasets.get(db, space, row.dataset_id)
-    lineage = dict(study=row.config.get('study'), project=row.config.get('project'), model_type=engine_result.get('model_type'), feature_set=engine_result.get('feature_set'),
-                   dataset_name=dataset['name'], synthetic=engine_result.get('synthetic', True),
+    if not dataset or engine_result.get('synthetic') is not False or engine_result.get('mode') != 'point_in_time':
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+    lineage = dict(price_source=dataset['config'].get('price_source'), study=row.config.get('study'), project=row.config.get('project'), model_type=engine_result.get('model_type'), feature_set=engine_result.get('feature_set'),
+                   dataset_name=dataset['name'], synthetic=engine_result['synthetic'],
                    dataset_version_id=str(row.dataset_id), snapshot_version=engine_result['snapshot_version'],
                    input_snapshot_sha256=sha256(json.dumps(engine_result['input_snapshot'], sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                    factor_version=row.config.get('factor_version'), factor_spec=row.config.get('factor_spec'),
@@ -226,9 +228,8 @@ def result(db, task, engine_result):
                                          requested_boost_rounds=engine_result['model'].get('num_boost_round'),
                                          actual_boost_rounds=w['attempts'][0].get('actual_boost_rounds'))))
     first = windows[0]
-    is_synth = bool(engine_result.get('synthetic', True))
-    return dict(kind='training_run', schema_version=1, synthetic=is_synth, external_calls=0,
-                mode=engine_result.get('mode', 'exploratory'), dataset=dataset, lineage=lineage, num_windows=len(windows),
+    return dict(kind='training_run', schema_version=1, synthetic=False, external_calls=0,
+                mode=engine_result['mode'], dataset=dataset, lineage=lineage, num_windows=len(windows),
                 input_snapshot=engine_result['input_snapshot'],
                 model_id=first['model_id'], model_sha256=first['model_sha256'],
                 prediction_id=first['prediction_id'], prediction_sha256=first['prediction_sha256'],
@@ -256,7 +257,7 @@ def _window_artifacts(training, lineage):
 def list_models(db, space):
     import model_research
     import model_monitors
-    rows = db.execute(text('SELECT * FROM models WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
+    rows = db.execute(text('SELECT * FROM quant_pit_models WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
                       dict(space=space))
     items = []
     for r in rows:
@@ -281,7 +282,7 @@ def prediction_scores(db, space, prediction_id):
     import artifact_store
     row = db.execute(text("""
         SELECT p.artifact_sha256, m.lineage, r.payload
-        FROM predictions p JOIN models m ON m.id=p.model_id AND m.workspace_id=p.workspace_id
+        FROM quant_pit_predictions p JOIN quant_pit_models m ON m.id=p.model_id AND m.workspace_id=p.workspace_id
         JOIN task_results r ON r.task_id=m.training_task_id
         WHERE p.workspace_id=:space AND p.id=:prediction_id
     """), dict(space=space, prediction_id=prediction_id)).first()
@@ -295,7 +296,7 @@ def prediction_scores(db, space, prediction_id):
 
 
 def list_predictions(db, space):
-    rows = db.execute(text("""SELECT p.*,m.training_task_id,m.lineage FROM predictions p JOIN models m ON m.id=p.model_id
+    rows = db.execute(text("""SELECT p.*,m.training_task_id,m.lineage FROM quant_pit_predictions p JOIN quant_pit_models m ON m.id=p.model_id
         WHERE p.workspace_id=:space ORDER BY p.created_at DESC,p.id LIMIT 50"""), dict(space=space))
     items = []
     for r in rows:

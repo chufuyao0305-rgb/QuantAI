@@ -67,8 +67,8 @@ export function QuantModelsPage({signals=false}:{signals?:boolean}) {
   const rows = scores.data?.prediction_id === id ? scores.data.items : []
   const dates = [...new Set(rows.map(row=>row.date))].sort().reverse()
   const date = dates.includes(day) ? day : dates[0]
-  const source = (v?:boolean) => v === true ? (zh?'合成测试':'Synthetic') : v === false ? 'PIT' : '—'
-  const warning = zh?'分数仅用于历史截面排序。合成样本仅供测试。':'Scores rank historical observations. Synthetic samples are for testing only.'
+  const source = (v?:boolean) => v === false ? 'PIT' : '—'
+  const warning = zh?'分数用于真实历史样本的截面排序，不代表收益概率。':'Scores rank historical observations and do not represent return probabilities.'
   const { api, onExpired, can } = useFormal()
   const { tn, tf, t } = useLabels()
   const models = useLoad<{ items: RegisteredModel[] }>(signals ? null : 'models','ml_models.read')

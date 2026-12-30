@@ -210,7 +210,7 @@ export function QuantExperimentsPage() {
           {query.has('recipe') && !incoming && <Alert type="warning" message={zh?'组合草稿已失效，请从因子检验重新导入。':'Draft expired. Import it again from factor research.'}/>}
           {datasets.error && <Alert type="error" message={datasets.error}/>}
           {datasets.data?.items.length === 0 && <Link to="/quant/datasets">{zh?'先创建研究数据集':'Create a dataset first'}</Link>}
-          <p className="qa-dim formal-note">{zh ? '选择真实 PIT 数据或合成测试样本，再配置训练和验证区间。' : 'Choose a PIT or synthetic dataset and configure the splits.'}</p>
+          <p className="qa-dim formal-note">{zh ? '选择已核验的 A 股 PIT 数据，再配置训练和验证区间。' : 'Select a verified A-share PIT dataset and configure the splits.'}</p>
           <div className="formal-toolbar">
             <Select
               style={{ minWidth: 260 }}
@@ -219,7 +219,7 @@ export function QuantExperimentsPage() {
               value={datasetId || undefined}
               onChange={pickDataset}
               disabled={busy}
-              options={(datasets.data?.items ?? []).map((d) => ({ value: d.id, label: d.name + ' · ' + (d.kind === 'pit_real' ? 'PIT' : zh ? '合成测试' : 'Synthetic') }))}
+              options={(datasets.data?.items ?? []).map((d) => ({ value: d.id, label: d.name + ' · PIT' }))}
             />
             <Select
               style={{ width: 190 }}
@@ -418,7 +418,7 @@ export function QuantExperimentsPage() {
                   filters:[...new Set(items.map(r=>r.result?.lineage?.project).filter((v):v is string=>!!v))].map(value=>({value,text:value})),
                   onFilter:(v,r)=>r.result?.lineage?.project===v},
                 {title:zh?'模型':'Model',render:(_,r)=>r.result?.lineage?.model_type ?? '—'},
-                {title:tn('nav.quantData'),render:(_,r)=>r.result ? <>{r.result.dataset?.name} <Tag>{r.result.synthetic ? (zh?'合成':'Synthetic') : r.result.synthetic === false ? 'PIT' : '—'}</Tag></> : '—'},
+                {title:tn('nav.quantData'),render:(_,r)=>r.result ? <>{r.result.dataset?.name} <Tag>{'PIT'}</Tag></> : '—'},
                 {title:'Rank IC',render:(_,r)=>overall(r.result)?.rank_ic_mean ?? '—'},
                 { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
                 {

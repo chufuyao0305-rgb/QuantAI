@@ -154,9 +154,16 @@ def dump_qlib(frame: pd.DataFrame, pending: Path, dump_script: Path, fields: lis
 
 def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path, *, allow_cn: bool = False) -> Path:
     frame = validate_frame(frame, CONFIG['volume_unit'], allow_cn=allow_cn)
+    config = CONFIG
+    if allow_cn:
+        if not frame.instrument_id.str.fullmatch(r'(SH|SZ|BJ)[0-9]{6}').all():
+            raise ValueError('REAL_A_SHARE_REQUIRED')
+        config = dict(CONFIG, mode='point_in_time', data_kind='pit_real_ohlcv',
+                      price_basis='registered_pit', signal='frozen_model_score', benchmark='equal_weight_universe_close_to_close',
+                      restrictions=['point_in_time_bounded','not_investment_advice'])
     identity = {
         'input_sha256': hashlib.sha256(frame.to_csv(index=False, float_format='%.10g').encode()).hexdigest(),
-        'dump_script_sha256': sha256(dump_script), 'config': CONFIG,
+        'dump_script_sha256': sha256(dump_script), 'config': config,
         'pyqlib': importlib.metadata.version('pyqlib'),
     }
     version = hashlib.sha256(encoded(identity)).hexdigest()
@@ -182,6 +189,8 @@ def publish_snapshot(frame: pd.DataFrame, output: Path, dump_script: Path, *, al
 
 def load_snapshot(output: Path, experiment_name: str, frame=None, *, allow_cn: bool = False):
     dump_script = ROOT.parent / 'references' / 'qlib' / 'scripts' / 'dump_bin.py'
+    if allow_cn and (frame is None or frame.empty):
+        raise ValueError('REAL_PIT_BARS_REQUIRED')
     snapshot = publish_snapshot(make_fixture() if frame is None else frame, output, dump_script, allow_cn=allow_cn)
     manifest = verify_snapshot(snapshot)
     import qlib
@@ -206,11 +215,18 @@ def load_snapshot(output: Path, experiment_name: str, frame=None, *, allow_cn: b
     return snapshot, manifest, actual, dates
 
 
-def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, end, *, repeats=1, strategy_params=None):
+def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, end, *, repeats=1, strategy_params=None, pit=False):
     from qlib.backtest import backtest
     from qlib.contrib.strategy.signal_strategy import TopkDropoutStrategy
 
     dates = pd.DatetimeIndex(dates)
+    if pit:
+        closes = actual['close'].unstack('instrument').sort_index()
+        benchmark = closes.pct_change(fill_method=None).mean(axis=1, skipna=False).loc[start:end]
+        if not benchmark.index.equals(dates[(dates >= start) & (dates <= end)]) or not np.isfinite(benchmark).all():
+            raise ValueError('INCOMPLETE_PIT_BENCHMARK')
+    else:
+        benchmark = pd.Series(0.0, index=dates)
     symbols = sorted(actual.index.get_level_values('instrument').unique())
 
     class AuditedTopk(TopkDropoutStrategy):
@@ -239,7 +255,7 @@ def run_backtest(signal, actual: pd.DataFrame, dates: pd.DatetimeIndex, start, e
     for _ in range(repeats):
         strategy = AuditedTopk()
         portfolio, _ = backtest(
-            start_time=start, end_time=end, account=CONFIG['account'], benchmark=pd.Series(0.0, index=dates),
+            start_time=start, end_time=end, account=CONFIG['account'], benchmark=benchmark,
             strategy=strategy,
             executor={'class': 'SimulatorExecutor', 'module_path': 'qlib.backtest.executor',
                       'kwargs': {'time_per_step': 'day', 'generate_portfolio_metrics': True}},
@@ -321,7 +337,7 @@ def replay_scores(path, bars, sessions, *, expected_version, expected_features, 
     signal_days = score.index.get_level_values('datetime').unique()
     trade_days = sessions[sessions.get_indexer(signal_days) + 1]
     signal = AuditedSignal()
-    curve, orders, positions = run_backtest(signal, bars, sessions, trade_days[0], trade_days[-1])
+    curve, orders, positions = run_backtest(signal, bars, sessions, trade_days[0], trade_days[-1], pit=True)
     pd.testing.assert_index_equal(pd.DatetimeIndex(signal.reads, name='datetime'), signal_days)
     pd.testing.assert_index_equal(curve.index, trade_days, check_names=False)
     fills = 0

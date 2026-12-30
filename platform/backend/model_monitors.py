@@ -32,7 +32,7 @@ def status(db, model):
 
 
 def configure(db, space, user, model, enabled):
-    lineage = db.scalar(text('SELECT lineage FROM models WHERE workspace_id=:space AND id=:id FOR UPDATE'),
+    lineage = db.scalar(text('SELECT lineage FROM models WHERE workspace_id=:space AND id=:id AND id IN (SELECT id FROM quant_pit_models) FOR UPDATE'),
                         dict(space=space, id=model))
     if not lineage:
         raise ValueError('MODEL_MISSING')
@@ -53,21 +53,25 @@ def configure(db, space, user, model, enabled):
 
 
 def prepare(db, model, space, previous):
-    prediction = db.scalar(text('SELECT id FROM predictions WHERE workspace_id=:space AND model_id=:id'),
+    prediction = db.scalar(text('SELECT id FROM quant_pit_predictions WHERE workspace_id=:space AND model_id=:id'),
                            dict(space=space, id=model))
     config, row = prediction_backtests.evidence(db, space, prediction)
     old = config.pop('input_snapshot')['bars']
     cutoff = max(b['date'] for b in old)
     minimum = (previous or {}).get('end', cutoff)
     baseline = {(b['instrument_id'],b['date']):b for b in old}
-    candidates = db.execute(text('''SELECT * FROM datasets WHERE workspace_id=:space AND kind='pit_real'
+    candidates = db.execute(text('''SELECT * FROM quant_pit_datasets WHERE workspace_id=:space AND kind='pit_real'
         AND (config->>'securities')::int=:n AND (config->>'sessions')::int>:sessions
         AND config->>'price_basis'=:basis ORDER BY (config->>'sessions')::int DESC,created_at DESC'''),
         dict(space=space, n=config['securities'], sessions=config['sessions']+(previous or {}).get('sessions',0),
              basis=row.dataset_config['price_basis']))
     for ds in candidates:
         raw = datasets.pit_backtest.load(db, space, ds.config['pit_dataset_id'])
-        bars, symbols, dates, basis = datasets._dense_pit_bars(raw, prefer_adjust=ds.config['prefer_adjust'])
+        try:
+            datasets._price_source(raw)
+            bars, symbols, dates, basis = datasets._dense_pit_bars(raw, prefer_adjust=ds.config['prefer_adjust'])
+        except ValueError:
+            continue
         if dates[-1] <= minimum or basis != row.dataset_config['price_basis']:
             continue
         prefix = {(b['instrument_id'],b['date']):b for b in bars if b['date'] <= cutoff}
@@ -100,7 +104,7 @@ def check_one(engine):
     token = uuid4()
     with engine.begin() as db:
         row = db.execute(text('''SELECT w.model_id,m.workspace_id,w.report FROM model_monitors w
-            JOIN models m ON m.id=w.model_id WHERE w.enabled AND w.next_check<=now()
+            JOIN quant_pit_models m ON m.id=w.model_id WHERE w.enabled AND w.next_check<=now()
             ORDER BY w.next_check LIMIT 1 FOR UPDATE OF w SKIP LOCKED''')).first()
         if not row:
             return False

@@ -20,9 +20,10 @@ def _make_business_dates(n: int, start: date = date(2025, 1, 2)) -> list[str]:
 
 
 def test_factor_decay_monitor_detects_statuses():
-    bars = factor_eval._synthetic_bars(securities=12, sessions=80, seed=42)
+    import real_bars
+    bars = real_bars.training_rows(80)
     report = factor_eval.compute_factor_decay(bars, horizon=3, recent_window=15, min_history=25)
-    assert report["securities"] == 12
+    assert report["securities"] == 5
     assert report["sessions"] == 80
     assert report["as_of"] is not None
     assert len(report["factors"]) == len(factor_eval.EVAL_FACTORS)

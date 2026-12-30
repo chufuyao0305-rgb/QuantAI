@@ -7,9 +7,13 @@ import worker
 from test_identity import client, sign_in, engine
 
 
-def make_dataset(client):
-    return client.post('/api/v1/datasets', json=dict(name='Training dataset', kind='synthetic_multi',
-                        config=dict(securities=5, sessions=60, seed=42)))
+def make_dataset(client, name='Training dataset'):
+    import real_bars
+    space = client.get('/api/v1/auth/me').json()['data']['workspace_id']
+    with engine.begin() as db:
+        pit_id, _ = real_bars.pit_dataset(db, space, sessions=60)
+    return client.post('/api/v1/datasets', json=dict(name=name, kind='pit_real',
+                        config=dict(pit_dataset_id=pit_id,prefer_adjust='raw')))
 
 
 def test_dataset_crud_and_permissions(client):
@@ -18,14 +22,17 @@ def test_dataset_crud_and_permissions(client):
     created = make_dataset(client)
     assert created.status_code == 201
     ds = created.json()['data']
-    assert ds['config'] == dict(securities=5, sessions=60, seed=42)
+    assert ds['config']['securities']==5 and ds['config']['sessions']==60
+    assert ds['config']['price_source']=='recorded_tencent'
+    for payload in [dict(name='missing'),dict(name='reject',kind='synthetic_multi',config={})]:
+        assert client.post('/api/v1/datasets',json=payload).status_code==422
     assert ds['fields'] == ['open', 'high', 'low', 'close', 'volume', 'factor']
-    assert ds['restrictions'] == ['synthetic_only', 'not_market_evidence']
+    assert ds['restrictions'] == ['point_in_time_bounded', 'not_investment_advice']
     assert make_dataset(client).json()['data']['id'] == ds['id']  # immutable version reuse
     with engine.begin() as db:
         db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space"), dict(space=space))
     assert client.get('/api/v1/datasets').status_code == 200
-    assert client.post('/api/v1/datasets', json=dict(name='x')).status_code == 403
+    assert client.post('/api/v1/datasets', json=dict(name='x',kind='pit_real',config=dict(pit_dataset_id=ds['config']['pit_dataset_id']))).status_code == 403
 
 
 def test_training_admission_rejects_invalid_segments(client):
@@ -52,7 +59,7 @@ def test_training_run_and_registration(client):
     detail = client.get('/api/v1/tasks/' + task).json()['data']
     assert detail['status'] == 'succeeded', detail
     result = detail['result']
-    assert result['kind'] == 'training_run' and result['synthetic'] is True
+    assert result['kind'] == 'training_run' and result['synthetic'] is False
     assert result['model_id'] and result['prediction_id']
     assert result['metrics']['train_rows'] > 0 and result['metrics']['test_rows'] > 0
     assert result['metrics']['orders'] > 0 and result['metrics']['fills'] > 0
@@ -131,6 +138,8 @@ def test_prediction_backtest_run(client):
     worker.execute.run(bt_task, 1)
     result = client.get('/api/v1/tasks/' + bt_task).json()['data']['result']
     assert result['kind'] == 'prediction_backtest'
+    assert result['execution']['data_kind'] == 'pit_real_ohlcv'
+    assert result['execution']['benchmark'] == 'equal_weight_universe_close_to_close'
     assert result['prediction_id'] == prediction_id
     assert result['metrics']['orders'] > 0 and result['metrics']['sessions'] > 0
     # Reconcile outside Qlib using only the frozen platform report inputs/fills.
@@ -324,7 +333,8 @@ def test_training_timeout_and_inactive_lease_cleanup(monkeypatch):
         assert not any('KEY' in k or 'DATABASE' in k for k in kwargs['env'])
         process=popen(*args,**kwargs);processes.append(process);return process
     monkeypatch.setattr(train_process.subprocess,'Popen',spawn)
-    config=dict(securities=5,sessions=60,seed=42,params=trainings.DEFAULT_PARAMS,
+    import real_bars
+    config=dict(securities=5,sessions=60,seed=0,params=trainings.DEFAULT_PARAMS,bars_rows=real_bars.training_rows(60),
                 segments=[dict(train=[3,29],valid=[30,39],test=[40,58])])
     with pytest.raises(ValueError,match='TRAIN_STOPPED'): train_process.run(lambda:False,config)
     assert not processes

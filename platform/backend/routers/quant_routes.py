@@ -377,7 +377,7 @@ def list_trainings(req: Request, compact: bool = False):
 @router.post('/api/v1/trainings/{task_id}/cancel')
 def cancel_training(req: Request, task_id: UUID, body: Cancel):
     def cancel(db, space, user):
-        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='train'"),
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='train' AND id IN (SELECT task_id FROM quant_pit_trainings)"),
                         dict(id=task_id, space=space, user=user))
         if not row:
             return reply(req, status=404, code='missing')
@@ -554,7 +554,7 @@ def list_prediction_backtests(req: Request):
 @router.post('/api/v1/prediction-backtests/{task_id}/cancel')
 def cancel_prediction_backtest(req: Request, task_id: UUID, body: Cancel):
     def cancel(db, space, user):
-        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='predict_backtest'"),
+        row = db.scalar(text("SELECT id FROM tasks WHERE id=:id AND workspace_id=:space AND owner_id=:user AND operation='predict_backtest' AND id IN (SELECT pb.task_id FROM prediction_backtests pb JOIN quant_pit_predictions p ON p.id=pb.prediction_id)"),
                         dict(id=task_id, space=space, user=user))
         if not row:
             return reply(req, status=404, code='missing')

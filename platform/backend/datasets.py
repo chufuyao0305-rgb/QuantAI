@@ -1,7 +1,8 @@
-"""Immutable multi-security dataset definitions (synthetic fixtures and real PIT A-share datasets)."""
-from collections import defaultdict
+"""Immutable multi-security dataset definitions (verified real PIT A-share datasets)."""
 from hashlib import sha256
 import json
+import math
+import re
 from typing import Literal
 from uuid import UUID
 
@@ -15,8 +16,8 @@ FIELDS = ['open', 'high', 'low', 'close', 'volume', 'factor']
 
 class Dataset(BaseModel, extra='forbid'):
     name: str = Field(min_length=1, max_length=80)
-    kind: Literal['synthetic_multi', 'pit_real'] = 'synthetic_multi'
-    config: dict = Field(default_factory=lambda: {'securities': 5, 'sessions': 60, 'seed': 42})
+    kind: Literal['pit_real']
+    config: dict
 
     @field_validator('name')
     @classmethod
@@ -29,58 +30,63 @@ class Dataset(BaseModel, extra='forbid'):
     @model_validator(mode='after')
     def clean_config(self):
         value = self.config
-        if self.kind == 'pit_real':
-            raw_id = value.get('pit_dataset_id')
-            try:
-                pit_id = str(UUID(str(raw_id)))
-            except (ValueError, TypeError) as error:
-                raise ValueError('pit_dataset_id must be a valid UUID') from error
-            prefer = value.get('prefer_adjust', 'hfq')
-            if prefer not in ('hfq', 'qfq', 'raw'):
-                raise ValueError('prefer_adjust must be hfq, qfq or raw')
-            self.config = dict(pit_dataset_id=pit_id, prefer_adjust=prefer)
-            return self
-        securities = value.get('securities', 5)
-        sessions = value.get('sessions', 60)
-        seed = value.get('seed', 42)
-        if type(securities) is not int or not 3 <= securities <= 20:
-            raise ValueError('securities must be an integer between 3 and 20')
-        if type(sessions) is not int or not 20 <= sessions <= 120:
-            raise ValueError('sessions must be an integer between 20 and 120')
-        if type(seed) is not int or not 0 <= seed < 2**31:
-            raise ValueError('seed must be an integer in 0..2^31-1')
-        self.config = dict(securities=securities, sessions=sessions, seed=seed)
+        if set(value) - {'pit_dataset_id', 'prefer_adjust'}:
+            raise ValueError('Unexpected PIT configuration')
+        raw_id = value.get('pit_dataset_id')
+        try:
+            pit_id = str(UUID(str(raw_id)))
+        except (ValueError, TypeError) as error:
+            raise ValueError('pit_dataset_id must be a valid UUID') from error
+        prefer = value.get('prefer_adjust', 'hfq')
+        if prefer not in ('hfq', 'qfq', 'raw'):
+            raise ValueError('prefer_adjust must be hfq, qfq or raw')
+        self.config = dict(pit_dataset_id=pit_id, prefer_adjust=prefer)
         return self
+
+def _price_source(dataset):
+    manifest = dataset['manifest']
+    capture = manifest.get('provenance', {}).get('capture', {})
+    if (manifest.get('price_source') != 'tencent_public_scraped' or not manifest.get('backtest_allowed')
+            or manifest.get('synthetic') or not dataset['bars']):
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+    if capture.get('requests_used', 0) > 0:
+        return 'tencent_public_scraped'
+    if capture.get('cache_hits', 0) > 0:
+        return 'tencent_cache'
+    # Zero-request recordings must match the locally archived exchange dates and OHLCV.
+    import real_bars
+    archive = real_bars.load()
+    saved = {(r['instrument'],r['date']):r for item in archive['instruments'].values() for r in item['bars']}
+    for bar in dataset['bars']:
+        recorded = saved.get((bar['instrument'],bar['date']))
+        if not recorded or any(float(bar[k]) != float(recorded[k]) for k in ('open','high','low','close','volume_shares')):
+            raise ValueError('UNVERIFIED_OFFLINE_BARS')
+    if manifest.get('adjust_factors') != {k:archive['instruments'][k]['factors'] for k in dataset['universe'] if k in archive['instruments']}:
+        raise ValueError('UNVERIFIED_OFFLINE_ADJUSTMENTS')
+    return 'recorded_tencent'
 
 
 def _dense_pit_bars(dataset, prefer_adjust='hfq'):
     """Build dense, survivorship-filtered, causally adjusted OHLCV rows for Qlib training."""
     adj_bars, price_basis = pit_backtest.prepare_bars(dataset, prefer_adjust=prefer_adjust)
     dates = sorted({str(b['date'])[:10] for b in adj_bars})
-    by_inst = defaultdict(dict)
-    for b in adj_bars:
-        if float(b.get('close', 0)) > 0 and float(b.get('open', 0)) > 0:
-            by_inst[b['instrument_id']][str(b['date'])[:10]] = b
-    symbols = sorted(by_inst.keys())
+    symbols = sorted(dataset['universe'])
+    if not symbols or any(not re.fullmatch(r'CN:(SH|SZ|BJ):[0-9]{6}', s) for s in symbols):
+        raise ValueError('REAL_A_SHARE_REQUIRED')
     rows = []
-    for sym in symbols:
-        inst_map = by_inst[sym]
-        first_day = min(inst_map.keys())
-        prev_close = round(float(inst_map[first_day]['close']), 4)
-        for day in dates:
-            bar = inst_map.get(day)
-            if bar is not None:
-                o = round(float(bar['open']), 4)
-                h = round(float(bar['high']), 4)
-                l = round(float(bar['low']), 4)
-                c = round(float(bar['close']), 4)
-                vol = max(100, int(bar.get('volume') or bar.get('volume_shares') or 0))
-                rows.append(dict(instrument_id=sym, date=day, open=o, high=h, low=l, close=c, volume=vol, factor=1.0))
-                prev_close = c
-            else:
-                # Suspended or pre-listing day: flat Mark-to-Last bar keeps panel dense without NaN labels.
-                rows.append(dict(instrument_id=sym, date=day, open=prev_close, high=prev_close,
-                                 low=prev_close, close=prev_close, volume=100, factor=1.0))
+    seen = set()
+    for bar in adj_bars:
+        key = (bar['instrument_id'], str(bar['date'])[:10])
+        prices = {k:float(bar[k]) for k in ('open','high','low','close')}
+        volume = float(bar.get('volume') or 0)
+        if (key in seen or key[0] not in dataset['universe'] or not volume.is_integer() or volume <= 0
+                or any(not math.isfinite(v) or v <= 0 for v in prices.values())):
+            raise ValueError('PIT_BAR_INVALID')
+        seen.add(key)
+        rows.append(dict(instrument_id=key[0], date=key[1], **prices, volume=int(volume), factor=1.0))
+    if len(seen) != len(symbols)*len(dates):
+        raise ValueError('INCOMPLETE_PIT_PANEL')
+    rows.sort(key=lambda b:(b['instrument_id'],b['date']))
     return rows, symbols, dates, price_basis
 
 
@@ -88,20 +94,26 @@ def load_pit_bars_for_training(db, space, dataset):
     """Load dense adjusted OHLCV rows for a registered `pit_real` dataset."""
     cfg = dataset['config']
     raw = pit_backtest.load(db, space, cfg['pit_dataset_id'])
+    _price_source(raw)
     rows, _, _, _ = _dense_pit_bars(raw, prefer_adjust=cfg.get('prefer_adjust', 'hfq'))
     return rows
 
 
 def serialize(row):
-    is_pit = row.kind == 'pit_real'
+    if row.kind != 'pit_real':
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+    spec = row.factor_spec
+    # Older PIT datasets shared a factor name with the retired generator.
+    # Only upgrade provenance labels when the entire calculation is unchanged.
+    if dict(spec, name=FACTOR_SPEC['name'], source=FACTOR_SPEC['source']) == FACTOR_SPEC:
+        spec = FACTOR_SPEC
     return dict(id=str(row.id), name=row.name, kind=row.kind, config=row.config,
                 fields=FIELDS, volume_unit='shares', currency='CNY',
-                synthetic=not is_pit,
-                restrictions=['point_in_time_bounded', 'not_investment_advice'] if is_pit
-                             else ['synthetic_only', 'not_market_evidence'],
+                synthetic=False,
+                restrictions=['point_in_time_bounded', 'not_investment_advice'],
                 input_hash=row.input_hash, created_at=row.created_at.isoformat(),
-                version_id=str(row.id), factor_spec=row.factor_spec,
-                factor_version=sha256(json.dumps(row.factor_spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
+                version_id=str(row.id), factor_spec=spec,
+                factor_version=sha256(json.dumps(spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest())
 
 
 def create(db, space, user, body):
@@ -110,11 +122,12 @@ def create(db, space, user, body):
         pit_id = values['config']['pit_dataset_id']
         prefer = values['config'].get('prefer_adjust', 'hfq')
         raw = pit_backtest.load(db, space, pit_id)
+        source = _price_source(raw)
         _, symbols, dates, price_basis = _dense_pit_bars(raw, prefer_adjust=prefer)
         if len(symbols) < 2 or len(dates) < 20:
             raise ValueError('PIT_DATASET_TOO_SMALL')
         values['config'] = dict(
-            pit_dataset_id=pit_id,
+            pit_dataset_id=pit_id, price_source=source, start_date=dates[0], end_date=dates[-1],
             prefer_adjust=prefer,
             price_basis=price_basis,
             securities=len(symbols),
@@ -137,11 +150,11 @@ def create(db, space, user, body):
 
 def read(db, space):
     return [serialize(row) for row in db.execute(text(
-        'SELECT * FROM datasets WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
+        'SELECT * FROM quant_pit_datasets WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
         dict(space=space))]
 
 
 def get(db, space, dataset_id):
-    row = db.execute(text('SELECT * FROM datasets WHERE workspace_id=:space AND id=:id'),
+    row = db.execute(text('SELECT * FROM quant_pit_datasets WHERE workspace_id=:space AND id=:id'),
                      dict(space=space, id=dataset_id)).first()
     return serialize(row) if row else None

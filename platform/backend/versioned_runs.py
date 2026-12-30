@@ -152,14 +152,23 @@ def execute(row,check_live):
                   strategy=config,seed=src.get('inputs',{}).get('seed',0),
                   input_sha256=row.input_sha256,signal_available='source available_at; next allowed session open',
                   restrictions=['SYNTHETIC_ONLY','STRICT_UNAVAILABLE'])
-    metrics=backtest_metrics.compute(curve,result['orders'],100000.0)
-    return dict(result,synthetic=True,external_calls=0,mode='exploratory',
+    prediction = src['kind']=='prediction'
+    if prediction:
+        if result.get('synthetic') is not False or result.get('mode') != 'point_in_time':
+            raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+        manifest.update(mode=result['mode'], benchmark=execution['benchmark'],
+                        price_basis=execution['price_basis'], restrictions=execution['restrictions'])
+    metrics=backtest_metrics.compute(curve,result['orders'],100000.0,benchmark=manifest['benchmark'])
+    if prediction:
+        relative = metrics['values']['total_return']['value'] - result['benchmark_return']
+        metrics['values']['relative_return'] = backtest_metrics.value(relative)
+    return dict(result,synthetic=not prediction,external_calls=0,mode=manifest['mode'],
                 strategy=dict(id=str(row.version_id),**config),strategy_version_id=str(row.version_id),
                 reproduced_from=str(row.reproduced_from) if row.reproduced_from else None,
                 manifest=manifest,manifest_sha256=digest(manifest),standard_metrics=metrics,
                 metrics=dict(orders=len(result['orders']),sessions=len(curve),final_cash=curve[-1]['cash'],
                              final_equity=curve[-1]['equity'],return_rate=metrics['values']['total_return']['value']),
-                risks=['SYNTHETIC_ONLY','STRICT_UNAVAILABLE'])
+                risks=manifest['restrictions'])
 
 
 def read(db,space,user,task,kind=None):
@@ -167,6 +176,12 @@ def read(db,space,user,task,kind=None):
     expected={'backtest':'backtest','prediction_backtest':'predict_backtest'}
     if row is None or row.operation not in ('backtest','predict_backtest') or (kind and row.operation!=expected[kind]):
         raise ValueError('RUN_MISSING')
+    if row.operation == 'predict_backtest':
+        linked = db.scalar(text('''SELECT pb.task_id FROM prediction_backtests pb
+            JOIN quant_pit_predictions p ON p.id=pb.prediction_id
+            WHERE pb.task_id=:id AND p.workspace_id=:space'''),dict(id=task,space=space))
+        if not linked or (row.payload is not None and row.payload.get('synthetic') is not False):
+            raise ValueError('RUN_MISSING')
     if row.payload is not None:
         if digest(row.payload)!=row.sha256: raise ValueError('RUN_RESULT_INTEGRITY_FAILED')
         if row.payload.get('manifest') and digest(row.payload['manifest'])!=row.payload.get('manifest_sha256'):

@@ -72,6 +72,11 @@ def read(db, space, owner, task=None, batch=None, status=None, operation=None, b
             FROM tasks WHERE batch_id=t.batch_id
         ) b ON t.batch_id IS NOT NULL
         WHERE t.workspace_id=:space AND t.owner_id=:owner AND (CAST(:id AS uuid) IS NULL OR t.id=:id)
+        AND (t.operation <> 'train' OR EXISTS (
+            SELECT 1 FROM quant_pit_trainings tr WHERE tr.task_id=t.id AND tr.workspace_id=t.workspace_id))
+        AND (t.operation <> 'predict_backtest' OR EXISTS (
+            SELECT 1 FROM prediction_backtests pb JOIN quant_pit_predictions p ON p.id=pb.prediction_id
+            WHERE pb.task_id=t.id AND p.workspace_id=t.workspace_id AND (r.task_id IS NULL OR r.payload->>'synthetic'='false')))
         AND (CAST(:batch AS uuid) IS NULL OR t.batch_id=:batch)
         AND (CAST(:status AS text) IS NULL OR t.status=:status)
         AND (CAST(:operation AS text) IS NULL OR t.operation=:operation)

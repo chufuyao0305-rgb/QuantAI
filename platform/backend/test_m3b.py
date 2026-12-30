@@ -223,6 +223,9 @@ def test_real_prediction_versions_comparable_reports_and_evidence_failure(client
     assert first['result']['actual_strategy']==dict(topk=1,n_drop=0)
     assert second['result']['actual_strategy']==dict(topk=3,n_drop=1)
     for result,cap in ((first['result'],1),(second['result'],3)):
+        assert result['synthetic'] is False and result['mode'] == 'point_in_time'
+        assert result['manifest']['benchmark'] == 'equal_weight_universe_close_to_close'
+        assert result['standard_metrics']['values']['relative_return']['value'] is not None
         assert max(sum(q>0 for q in row['quantities'].values()) for row in result['equity'])<=cap
     assert first['result']['orders']!=second['result']['orders']
     replay=post(client,'prediction-backtests/'+a['run_id']+'/reproductions',{}).json()['data']['task_id']

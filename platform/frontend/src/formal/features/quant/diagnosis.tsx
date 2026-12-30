@@ -4,7 +4,6 @@ import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 
 const flags = {
-  synthetic:['合成样本仅供流程测试。','Synthetic data is for testing only.'],
   limited:['有效窗口不足，无法充分评估跨期稳定性。','Insufficient windows for stability assessment.'],
   unstable:['窗口间 Rank IC 出现正负方向变化。','Rank IC changes direction across windows.'],
   nonpositive:['各有效窗口的 Rank IC 均未超过零。','No valid window has positive Rank IC.'],

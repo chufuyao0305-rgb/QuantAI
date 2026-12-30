@@ -33,7 +33,7 @@ def history(db, model):
 
 
 def review(db, space, user, model, body):
-    if not db.scalar(text('SELECT id FROM models WHERE id=:id AND workspace_id=:space FOR UPDATE'),
+    if not db.scalar(text('SELECT id FROM models WHERE id=:id AND workspace_id=:space AND id IN (SELECT id FROM quant_pit_models) FOR UPDATE'),
                      dict(id=model, space=space)):
         raise ValueError('MODEL_MISSING')
     state = history(db, model)
@@ -83,7 +83,7 @@ def drift(evaluation):
 def diagnose(db, space, user, task, mode):
     row = db.execute(text('''SELECT t.status, r.payload FROM tasks t
         LEFT JOIN task_results r ON r.task_id=t.id
-        WHERE t.workspace_id=:space AND t.owner_id=:user AND t.id=:task AND t.operation='train'
+        WHERE t.workspace_id=:space AND t.owner_id=:user AND t.id=:task AND t.operation='train' AND t.id IN (SELECT task_id FROM quant_pit_trainings)
     '''), dict(space=space, user=user, task=task)).first()
     if not row or row.status != 'succeeded' or not row.payload:
         raise ValueError('TRAINING_NOT_READY')
@@ -94,8 +94,8 @@ def diagnose(db, space, user, task, mode):
                     windows=metrics, drift=[drift(w.get('artifacts', {}).get('evaluation')) for w in windows])
     values = [m['rank_ic_mean'] for m in metrics if m.get('rank_ic_mean') is not None]
     flags = []
-    if observed['synthetic']:
-        flags.append('synthetic')
+    if observed['synthetic'] is not False:
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
     if len(values) < 2 or len(values) < len(metrics):
         flags.append('limited')
     if values and min(values) <= 0 < max(values):
@@ -109,7 +109,7 @@ def diagnose(db, space, user, task, mode):
     if mode == 'live':
         from strategy_ai_draft import _call_deepseek_json
         answer, _, cost = _call_deepseek_json(
-            '进行滚动研究诊断，基于已有样本外指标说明风险和下一步独立验证方案。合成数据仅供测试。禁止虚构数值、承诺收益或根据测试集调参。输出 JSON 字段 diagnosis_note。',
+            '进行滚动研究诊断，基于已有样本外指标说明风险和下一步独立验证方案。禁止虚构数值、承诺收益或根据测试集调参。输出 JSON 字段 diagnosis_note。',
             dict(observed_metrics=observed, flags=flags), db=db, space=space, user=user,
             source='training_diagnosis')
         if not isinstance(answer, dict) or not isinstance(answer.get('diagnosis_note'), str):

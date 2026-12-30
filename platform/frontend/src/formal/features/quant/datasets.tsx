@@ -24,7 +24,10 @@ type QuantDataset = {
   config: {
     securities?: number
     sessions?: number
-    seed?: number
+    price_source?: string
+    price_basis?: string
+    start_date?: string
+    end_date?: string
     pit_dataset_id?: string
     prefer_adjust?: string
     instrument_count?: number
@@ -50,13 +53,9 @@ export function QuantDatasetsTablePage() {
   const { data, loading, error, reload } = useLoad<{ items: QuantDataset[] }>('datasets')
   const pitList = useLoad<{ items: PitDatasetOption[] }>('pit-datasets')
   const pitItems = pitList.data?.items ?? []
-  const [kind, setKind] = useState<'pit_real' | 'synthetic_multi'>('pit_real')
   const [pitDatasetId, setPitDatasetId] = useState('')
   const [preferAdjust, setPreferAdjust] = useState<'hfq' | 'raw'>('hfq')
   const [name, setName] = useState('')
-  const [securities, setSecurities] = useState('5')
-  const [sessions, setSessions] = useState('60')
-  const [seed, setSeed] = useState('42')
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState('')
 
@@ -68,24 +67,18 @@ export function QuantDatasetsTablePage() {
     setBusy(true)
     setActionError('')
     try {
-      const payload =
-        kind === 'pit_real'
-          ? {
-              name: name.trim(),
-              kind: 'pit_real',
-              config: { pit_dataset_id: pitDatasetId, prefer_adjust: preferAdjust },
-            }
-          : {
-              name: name.trim(),
-              kind: 'synthetic_multi',
-              config: { securities: Number(securities), sessions: Number(sessions), seed: Number(seed) },
-            }
+      const payload = { name:name.trim(), kind:'pit_real',
+        config:{pit_dataset_id:pitDatasetId, prefer_adjust:preferAdjust} }
       await api('datasets', payload)
       setName('')
       reload()
     } catch (reason) {
       if (reason === 'expired') onExpired()
-      else setActionError(typeof reason === 'string' ? reason : 'unavailable')
+      else setActionError(reason==='INCOMPLETE_PIT_PANEL'||reason==='PIT_BAR_INVALID'
+        ? zh?'行情缺失或无有效成交，请选择行情完整的股票池和交易区间。':'Incomplete or invalid trading panel.'
+        : String(reason).startsWith('UNVERIFIED_') || reason==='REAL_PIT_SOURCE_REQUIRED'
+          ? zh?'无法核验行情来源，请重新准备真实 PIT 数据。':'Unverified price source. Prepare a verified PIT dataset.'
+          : typeof reason === 'string' ? reason : 'unavailable')
     } finally {
       setBusy(false)
     }
@@ -117,14 +110,11 @@ export function QuantDatasetsTablePage() {
                 { title: t('datasetName'), dataIndex: 'name' },
                 {
                   title: zh ? '数据源' : 'Source',
-                  width: 110,
-                  render: (_v, row) =>
-                    row.kind === 'pit_real' || row.synthetic === false ? (
-                      <Tag color="green">{zh ? '真实 PIT' : 'Real PIT'}</Tag>
-                    ) : (
-                      <Tag>{zh ? '合成样本' : 'Synthetic'}</Tag>
-                    ),
+                  render: (_,row) => <Tag color="green">{row.config.price_source==='recorded_tencent'
+                    ? zh?'腾讯历史存档':'Tencent archive' : row.config.price_source==='tencent_cache'
+                    ? zh?'腾讯历史缓存':'Tencent cache' : zh?'腾讯历史行情':'Tencent history'}</Tag>,
                 },
+                {title:zh?'覆盖区间':'Coverage',render:(_,r)=>[r.config.start_date,r.config.end_date].filter(Boolean).join(' – ')||'—'},
                 {
                   title: t('datasetSecurities'),
                   width: 90,
@@ -136,10 +126,8 @@ export function QuantDatasetsTablePage() {
                   render: (_v, row) => row.config.session_count ?? row.config.sessions ?? '—',
                 },
                 {
-                  title: zh ? '复权 / 种子' : 'Basis / Seed',
-                  width: 110,
-                  render: (_v, row) =>
-                    row.kind === 'pit_real' ? (row.config.prefer_adjust ?? 'hfq') : (row.config.seed ?? '—'),
+                  title: zh ? '实际复权' : 'Price basis',
+                  render: (_,row)=>row.config.price_basis??'—',
                 },
                 {
                   title: t('factorTitle'),
@@ -157,16 +145,6 @@ export function QuantDatasetsTablePage() {
         {can('datasets.manage') && (
           <Panel title={t('datasetCreate')} testId="dataset-create-panel">
             <div className="formal-toolbar">
-              <Select
-                style={{ width: 185 }}
-                value={kind}
-                onChange={setKind}
-                aria-label={zh ? '数据集类型' : 'Dataset kind'}
-                options={[
-                  { value: 'pit_real', label: zh ? '真实 A 股 PIT 数据集' : 'Real A-share PIT' },
-                  { value: 'synthetic_multi', label: zh ? '合成回归样本（测试）' : 'Synthetic (test)' },
-                ]}
-              />
               <Input
                 placeholder={t('datasetName')}
                 aria-label={t('datasetName')}
@@ -174,8 +152,6 @@ export function QuantDatasetsTablePage() {
                 onChange={(e) => setName(e.target.value)}
                 style={{ width: 200 }}
               />
-              {kind === 'pit_real' ? (
-                <>
                   <Select
                     style={{ minWidth: 280 }}
                     placeholder={zh ? '选择已准备的 PIT 数据集' : 'Select prepared PIT dataset'}
@@ -195,48 +171,15 @@ export function QuantDatasetsTablePage() {
                       { value: 'raw', label: zh ? '不复权' : 'Raw' },
                     ]}
                   />
-                </>
-              ) : (
-                <>
-                  <Input
-                    type="number"
-                    min={3}
-                    max={20}
-                    aria-label={t('datasetSecurities')}
-                    value={securities}
-                    onChange={(e) => setSecurities(e.target.value)}
-                    addonBefore={t('datasetSecurities')}
-                    style={{ width: 170 }}
-                  />
-                  <Input
-                    type="number"
-                    min={20}
-                    max={120}
-                    aria-label={t('datasetSessions')}
-                    value={sessions}
-                    onChange={(e) => setSessions(e.target.value)}
-                    addonBefore={t('datasetSessions')}
-                    style={{ width: 180 }}
-                  />
-                  <Input
-                    type="number"
-                    aria-label={t('datasetSeed')}
-                    value={seed}
-                    onChange={(e) => setSeed(e.target.value)}
-                    addonBefore={t('datasetSeed')}
-                    style={{ width: 140 }}
-                  />
-                </>
-              )}
               <Button
                 type="primary"
-                disabled={busy || !name.trim() || (kind === 'pit_real' && !pitDatasetId)}
+                disabled={busy || !name.trim() || !pitItems.some(p=>p.id===pitDatasetId)}
                 onClick={() => void create()}
               >
                 {t('datasetCreate')}
               </Button>
             </div>
-            {kind === 'pit_real' && pitItems.length === 0 && (
+            {pitItems.length === 0 && (
               <Alert
                 type="info"
                 showIcon

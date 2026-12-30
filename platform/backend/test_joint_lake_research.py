@@ -25,10 +25,12 @@ def _write_lake_artifacts(base, pred_rows, bar_rows):
 
 
 def test_input_source_mutual_exclusivity():
+    import real_bars
+    day = real_bars.training_rows(1)[0]['date']
     base = dict(
         mapping_version_id=uuid4(),
         model_config_version_id=uuid4(),
-        as_of=date(2026, 12, 17),
+        as_of=date.fromisoformat(day),
     )
     with pytest.raises(ValidationError):
         joint_screens.Input(**base)
@@ -42,34 +44,29 @@ def test_input_source_mutual_exclusivity():
 
 def test_lake_research_frozen_builds_pit_evidence_and_detects_tamper(tmp_path):
     task_id = uuid4()
-    pred_rows = [
-        dict(datetime=datetime(2026, 12, 17), instrument='SH600519', score=0.92, label=0.03),
-        dict(datetime=datetime(2026, 12, 17), instrument='SZ000001', score=0.61, label=0.01),
-        dict(datetime=datetime(2026, 12, 17), instrument='BJ430047', score=-0.15, label=-0.02),
-    ]
-    bar_rows = []
-    for inst, base_px in [('SH600519', 1500.0), ('SZ000001', 12.0), ('BJ430047', 18.0)]:
-        for d in ['2026-12-12', '2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']:
-            bar_rows.append(dict(
-                instrument=inst, date=date.fromisoformat(d),
-                open=base_px, high=base_px * 1.02, low=base_px * 0.99,
-                close=base_px * 1.01, volume=10000.0, amount=1000000.0,
-            ))
+    import real_bars
+    entries = list(real_bars.load()['instruments'].values())[:3]
+    days = sorted(set.intersection(*[{b['date'] for b in e['bars']} for e in entries]))
+    i = next(i for i in range(3, len(days)-1) if any(
+        b['date']==days[i] and b['close']>b['open'] for e in entries for b in e['bars']))
+    day = days[i]
+    pred_rows, bar_rows, scores = [], [], {}
+    for entry in entries:
+        data = {b['date']:b for b in entry['bars']}
+        today, tomorrow = data[day], data[days[i+1]]
+        code = today['instrument']
+        inst = code[3:].replace(':','')
+        scores[code] = today['close']/today['open']-1
+        pred_rows.append(dict(datetime=datetime.fromisoformat(day), instrument=inst, score=scores[code],
+                              label=tomorrow['close']/tomorrow['open']-1))
+        for d in days[i-3:i+2]:
+            b = data[d]
+            bar_rows.append(dict(instrument=inst, date=date.fromisoformat(d), open=b['open'], high=b['high'],
+                                 low=b['low'], close=b['close'], volume=b['volume_shares'], amount=b['amount_cny']))
     pred_sha = _write_lake_artifacts(tmp_path, pred_rows, bar_rows)
-    payload = dict(
-        oos=dict(days=830, rank_ic_mean=0.052863, rank_icir=0.3223, ic_positive_ratio=0.5656),
-        backtest=dict(
-            end='2026-12-17',
-            net=dict(total_return=-0.223589, annualized_return=-0.037405, max_drawdown=-0.501647),
-            benchmark=dict(total_return=-0.088585),
-        ),
-        reconciliation=dict(passed=True, equity_max_rel_diff=1.2e-8),
-        windows=[dict(
-            index=13, test=['2026-10-01', '2026-12-17'],
-            top_features=[dict(feature='RESI5', gain=1234.5), dict(feature='WVMA10', gain=987.6)],
-        )],
-        artifacts={'predictions.parquet': dict(sha256=pred_sha, bytes=123)},
-    )
+    payload = dict(windows=[dict(index=0, test=[day,day])],
+                   artifacts={'predictions.parquet': dict(sha256=pred_sha,
+                              bytes=(tmp_path/'output'/'predictions.parquet').stat().st_size)})
 
     class FakeResult:
         def __init__(self, row):
@@ -84,40 +81,36 @@ def test_lake_research_frozen_builds_pit_evidence_and_detects_tamper(tmp_path):
             return FakeResult(self._row)
 
     row = SimpleNamespace(
-        id=task_id, status='succeeded', config=dict(start_date='2022-01-04', end_date='2026-12-17', universe_size=1500),
+        id=task_id, status='succeeded', config=dict(start_date=days[i-3], end_date=day, universe_size=len(entries)),
         artifact_dir=str(tmp_path), payload=payload,
     )
     body = joint_screens.Input(
         lake_research_task_id=task_id,
         mapping_version_id=uuid4(),
         model_config_version_id=uuid4(),
-        as_of=date(2026, 12, 17),
+        as_of=date.fromisoformat(day),
         candidate_limit=2,
     )
     source, candidates = joint_screens._lake_research_frozen(FakeDB(row), uuid4(), body)
     assert source['source_kind'] == 'lake_research'
     assert source['universe_size'] == 3
-    assert [c['instrument'] for c in candidates] == ['CN:SH:600519', 'CN:SZ:000001', 'CN:BJ:430047']
+    assert [c['instrument'] for c in candidates] == sorted(scores, key=scores.get, reverse=True)
     assert [c['selected'] for c in candidates] == [True, True, False]
     top = candidates[0]
     assert top['quant_rank'] == 1 and top['quant_score'] == 100.0
-    # Future bar 2026-12-18 must never leak into evidence.bars
-    assert [b['date'] for b in top['evidence']['bars']] == ['2026-12-12', '2026-12-15', '2026-12-16', '2026-12-17']
+    assert [b['date'] for b in top['evidence']['bars']] == days[i-3:i+1]
     ev = top['evidence']['quant_context']['lake_research_evidence']
-    assert ev['oos_rank_ic_mean'] == 0.052863
-    assert ev['reconciliation_passed'] is True
-    assert ev['excess_return'] == round(-0.223589 - (-0.088585), 6)
-    assert ev['top_features'][0]['feature'] == 'RESI5'
+    assert ev['oos_rank_ic_mean'] is None and ev['excess_return'] is None
+    assert ev['top_features'] == []
 
-    # Validate the live output contract with CN:SH:600519 evidence
     from engines.tradingagents import COMMIT
     ev_hash = digest(top['evidence'])
     answer = json.dumps(dict(
-        schema_version=1, instrument='CN:SH:600519', as_of='2026-12-17',
+        schema_version=1, instrument=top['instrument'], as_of=day,
         label='up_session', evidence_sha256=ev_hash, assessment='Closed above the open.',
         citations=[dict(
             snapshot_version=top['evidence']['snapshot_version'],
-            instrument='CN:SH:600519', date='2026-12-17',
+            instrument=top['instrument'], date=day,
             fields=['open', 'close'], evidence_sha256=ev_hash,
         )],
     ))

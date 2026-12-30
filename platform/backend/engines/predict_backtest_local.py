@@ -22,7 +22,8 @@ def run(output, config):
     rows = config['predictions']
     if digest(json.dumps(rows, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest() != config['prediction_sha256']:
         raise ValueError('PREDICTION_INTEGRITY_FAILED')
-    is_synth = all(str(r.get('instrument', '')).startswith('SYNTH_') for r in rows)
+    if not rows or any(not str(r.get('instrument','')).startswith('CN:') for r in rows):
+        raise ValueError('REAL_A_SHARE_REQUIRED')
     qlib_rows = [dict(r, instrument=train_local.to_qlib_symbol(r['instrument'])) for r in rows]
     index = pd.MultiIndex.from_tuples(
         [(pd.Timestamp(r['datetime']), r['instrument']) for r in qlib_rows],
@@ -31,7 +32,12 @@ def run(output, config):
     frame = pd.DataFrame(config['input_snapshot']['bars'])
     frame['instrument_id'] = frame['instrument_id'].map(train_local.to_qlib_symbol)
     frame['date'] = pd.to_datetime(frame['date'])
-    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-predict-backtest', frame, allow_cn=not is_synth)
+    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-predict-backtest', frame, allow_cn=True)
+    # Prior PIT runs used the shared adapter's old config in the snapshot identity.
+    original = config['input_snapshot']['manifest']
+    if original['config'] == pipeline.CONFIG and config.get('verified_pit') is True:
+        identity = {k:manifest[k] for k in ('input_sha256','dump_script_sha256','pyqlib')}
+        manifest['version'] = digest(encoded(dict(identity, config=original['config']))).hexdigest()
     if manifest['version'] != config['snapshot_version']:
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
     if manifest['input_sha256'] != config['input_snapshot']['manifest']['input_sha256']:
@@ -62,24 +68,27 @@ def run(output, config):
     topk, drop = strategy.get('topk'), strategy.get('n_drop')
     if type(topk) is not int or type(drop) is not int or not 1 <= topk <= len(bars.index.get_level_values('instrument').unique()) or not 0 <= drop <= topk:
         raise ValueError('STRATEGY_PARAMETERS_INVALID')
-    curve, orders, equity = pipeline.run_backtest(SignalWCache(score), bars, cal, trade_days[0], trade_days[-1], repeats=2, strategy_params=strategy)
+    curve, orders, equity = pipeline.run_backtest(SignalWCache(score), bars, cal, trade_days[0], trade_days[-1], repeats=2, strategy_params=strategy, pit=True)
     pipeline.verify_snapshot(snapshot)
     orders = [dict(o, instrument=train_local.from_qlib_symbol(o['instrument'])) for o in orders]
+    for day in equity:
+        day['quantities'] = {train_local.from_qlib_symbol(k):v for k,v in day['quantities'].items()}
     source = bars.reset_index()
     source['instrument'] = source['instrument'].map(train_local.from_qlib_symbol)
     source['datetime'] = source['datetime'].dt.strftime('%Y-%m-%d')
-    result = dict(engine='Qlib', mode='exploratory' if is_synth else 'point_in_time',
-                  synthetic=is_synth, external_calls=0,
+    result = dict(engine='Qlib', mode='point_in_time',
+                  synthetic=False, external_calls=0,
                   kind='prediction_backtest', prediction_sha256=config['prediction_sha256'],
                   snapshot_version=manifest['version'], feature_version=config['feature_version'],
                   model_sha256=config['model_sha256'],
+                  benchmark_return=float((1 + curve['bench']).prod() - 1),
                   actual_strategy=dict(topk=topk, n_drop=drop),
                   replay_runs=2, orders=orders, equity=equity, sessions=len(curve),
                   source_bars=json.loads(source.to_json(orient='records')),
                   input_evidence=dict(snapshot_version=manifest['version'],
                                       prediction_sha256=config['prediction_sha256']),
-                  execution={**pipeline.CONFIG, 'signal': 'frozen prediction ranking; next session open',
-                             'restrictions': [r for r in pipeline.RESTRICTIONS if r != 'rule_based_signal_not_trained_model_prediction']})
+                  execution={**manifest['config'], 'topk':topk, 'n_drop':drop,
+                             'signal': 'frozen prediction ranking; next session open'})
     artifact = output / 'result.json'
     artifact.write_bytes(encoded(result))
     return dict(result_path=str(artifact), sha256=sha256(artifact))

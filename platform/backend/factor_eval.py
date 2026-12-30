@@ -1,12 +1,10 @@
 """Deterministic cross-sectional factor evaluation engine (IC, Rank IC, ICIR, quantiles, turnover).
 
-Supports both real A-share `pit_real` datasets (causally adjusted hfq bars) and
-`synthetic_multi` datasets without look-ahead bias or heavy numeric dependencies.
+Uses registered real A-share PIT bars only.
 """
 from collections import defaultdict
 from datetime import date, timedelta
 import math
-import random
 
 from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
@@ -53,37 +51,6 @@ class FactorEvalRequest(BaseModel, extra="forbid"):
         if self.size != bool(self.caps) or len({(r.date, r.instrument_id) for r in self.caps}) != len(self.caps):
             raise ValueError('INVALID_CAP_HISTORY')
         return self
-
-
-def _synthetic_bars(securities: int, sessions: int, seed: int) -> list[dict]:
-    """Deterministic multi-security synthetic OHLCV panel for regression & demo evaluation."""
-    rng = random.Random(seed)
-    day = date(2024, 1, 2)
-    dates = []
-    while len(dates) < sessions:
-        if day.weekday() < 5:
-            dates.append(day.isoformat())
-        day += timedelta(days=1)
-    rows = []
-    for j in range(securities):
-        prev = round(10.0 + j * 3.0 + rng.uniform(0.0, 5.0), 4)
-        for i, dt in enumerate(dates):
-            opening = prev
-            closing = round(max(0.5, opening * (1.0 + rng.uniform(-0.03, 0.03))), 4)
-            high = round(max(opening, closing) + rng.uniform(0.0, 0.2), 4)
-            low = round(max(0.01, min(opening, closing) - rng.uniform(0.0, 0.2)), 4)
-            volume = int(100000 + i * 1000 + rng.randint(0, 999))
-            rows.append(dict(
-                instrument_id=f"SYNTH_{j}",
-                date=dt,
-                open=opening,
-                high=high,
-                low=low,
-                close=closing,
-                volume=volume,
-            ))
-            prev = closing
-    return rows
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
@@ -435,17 +402,12 @@ def evaluate_bars(bars: list[dict], horizon: int = 1, quantiles: int = 5, *, opt
 
 
 def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: int = 5, *, options=None) -> dict:
-    """Evaluate all built-in factors on a registered workspace dataset (`pit_real` or `synthetic_multi`)."""
+    """Evaluate all built-in factors on a registered workspace dataset (real PIT only)."""
     ds = datasets_mod.get(db, space, dataset_id)
     if ds is None:
         raise ValueError("DATASET_MISSING")
-    if ds["kind"] == "pit_real":
-        bars = datasets_mod.load_pit_bars_for_training(db, space, ds)
-        price_basis = ds["config"].get("price_basis", "hfq")
-    else:
-        cfg = ds["config"]
-        bars = _synthetic_bars(int(cfg["securities"]), int(cfg["sessions"]), int(cfg["seed"]))
-        price_basis = "synthetic"
+    bars = datasets_mod.load_pit_bars_for_training(db, space, ds)
+    price_basis = ds["config"]["price_basis"]
     result = evaluate_bars(bars, horizon=horizon, quantiles=quantiles, options=options)
     return dict(
         dataset_id=ds["id"],

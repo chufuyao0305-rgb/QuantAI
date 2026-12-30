@@ -24,7 +24,7 @@ LABEL = fl.LABEL
 
 
 def to_qlib_symbol(symbol: str) -> str:
-    """Convert canonical `CN:SZ:000001` to NTFS/Qlib-safe `SZ000001` (synthetic IDs unchanged)."""
+    """Convert canonical `CN:SZ:000001` to NTFS/Qlib-safe `SZ000001`."""
     parts = str(symbol).split(':')
     if len(parts) == 3 and parts[0] == 'CN' and parts[1] in ('SH', 'SZ', 'BJ') and len(parts[2]) == 6:
         return parts[1] + parts[2]
@@ -32,7 +32,7 @@ def to_qlib_symbol(symbol: str) -> str:
 
 
 def from_qlib_symbol(symbol: str) -> str:
-    """Convert Qlib `SZ000001` back to canonical `CN:SZ:000001` (synthetic IDs unchanged)."""
+    """Convert Qlib `SZ000001` back to canonical `CN:SZ:000001`."""
     s = str(symbol)
     if len(s) == 8 and s[:2] in ('SH', 'SZ', 'BJ') and s[2:].isdigit():
         return f'CN:{s[:2]}:{s[2:]}'
@@ -226,24 +226,6 @@ def fit_predict(features, targets, selected, run_dir, params, model_type='lightg
     return scores, recorder_id, actual_rounds, importance
 
 
-def make_fixture(securities, sessions, seed):
-    rng = np.random.default_rng(seed)
-    dates = pd.bdate_range('2024-01-02', periods=sessions)
-    rows = []
-    for j in range(securities):
-        previous = round(10.0 + j * 3.0 + rng.uniform(0, 5), 4)
-        for i, day in enumerate(dates):
-            opening = previous
-            closing = round(max(0.5, opening * (1 + rng.uniform(-0.03, 0.03))), 4)
-            high = round(max(opening, closing) + rng.uniform(0, 0.2), 4)
-            low = round(min(opening, closing) - rng.uniform(0, 0.2), 4)
-            volume = int(100000 + i * 1000 + rng.integers(0, 1000))
-            rows.append(dict(instrument_id=f'SYNTH_{j}', date=day, open=opening, high=high,
-                             low=low, close=closing, volume=volume, factor=1.0))
-            previous = closing
-    return pd.DataFrame(rows)
-
-
 def tune(features, targets, selected, directory, params, model_type):
     # Restrict both dataframes to train + validation before any trial is run.
     train, valid = selected['train'], selected['valid']
@@ -358,14 +340,14 @@ def run(output, config):
         if config.get('factor_version', FACTOR_VERSION) != FACTOR_VERSION or FEATURES != CONTRACT_FEATURES:
             raise ValueError('FACTOR_VERSION_UNSUPPORTED')
     bars_rows = config.get('bars_rows')
-    is_pit_real = bool(bars_rows)
-    if is_pit_real:
-        frame = pd.DataFrame(bars_rows)
-        frame['instrument_id'] = frame['instrument_id'].map(to_qlib_symbol)
-        frame['date'] = pd.to_datetime(frame['date'])
-    else:
-        frame = make_fixture(securities, sessions, seed)
-    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame, allow_cn=is_pit_real)
+    if not bars_rows:
+        raise ValueError('REAL_PIT_BARS_REQUIRED')
+    frame = pd.DataFrame(bars_rows)
+    if not frame.instrument_id.str.fullmatch(r'CN:(SH|SZ|BJ):[0-9]{6}').all():
+        raise ValueError('REAL_A_SHARE_REQUIRED')
+    frame['instrument_id'] = frame.instrument_id.map(to_qlib_symbol)
+    frame['date'] = pd.to_datetime(frame['date'])
+    snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame, allow_cn=True)
     if config.get('candidates'):
         ordered = bars.reorder_levels(['datetime','instrument']).sort_index().astype('float64')
         returns = ordered.close / ordered.open - 1
@@ -395,11 +377,11 @@ def run(output, config):
     import importlib.metadata
     import platform
     summary = dict(regimes=regime_report(windows, bars), mining=config.get('mining'), composite=composite or None, combined_oos=_combined_oos(windows), engine='Qlib',
-                   mode='point_in_time' if is_pit_real else 'exploratory',
-                   synthetic=not is_pit_real,
+                   mode='point_in_time',
+                   synthetic=False,
                    external_calls=0,
                    schema_version=1,
-                   data_kind='pit_real_ohlcv' if is_pit_real else 'synthetic_ohlcv',
+                   data_kind='pit_real_ohlcv',
                    snapshot_version=version, snapshot_manifest_sha256=sha256(snapshot / 'manifest.json'),
                    input_snapshot=input_snapshot,
                    feature_set=feature_set,
@@ -411,14 +393,14 @@ def run(output, config):
                    preprocessing='StandardScaler fit on train',
                    score_semantics='regression output for ranking, not a probability',
                    replay_runs=2,
-                   execution=dict(signal_available='15:00 Asia/Shanghai on trading session' if is_pit_real else '15:00 Asia/Shanghai on synthetic session',
-                                  fill_at='09:30 Asia/Shanghai on next trading session' if is_pit_real else '09:30 Asia/Shanghai on next synthetic session'),
+                   execution=dict(signal_available='15:00 Asia/Shanghai on trading session',
+                                  fill_at='09:30 Asia/Shanghai on next trading session'),
                    dependency_lock_sha256=pipeline.runtime_lock_sha256(),
                    adapter_sha256=sha256(Path(__file__)),
                    packages={name: importlib.metadata.version(name) for name in
                              ('pyqlib', 'lightgbm', 'pandas', 'scikit-learn')},
                    python=platform.python_version(),
-                   risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'] if is_pit_real else ['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'],
+                   risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'],
                    uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],
                    windows=[dict(index=w['index'], tuning=w['tuning'], segments=w['segments'],
                                  rows={name: int(len(w['selected'][name])) for name in ('train', 'valid', 'test')},

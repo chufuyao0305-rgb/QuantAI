@@ -425,8 +425,9 @@ def execute(self, task_id, attempt):
             with engine.connect() as db:
                 row = db.execute(text("SELECT t.workspace_id,tr.dataset_id,tr.config FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"), dict(id=task)).one()
                 dataset = datasets.get(db, row.workspace_id, row.dataset_id)
-                bars_rows = (datasets.load_pit_bars_for_training(db, row.workspace_id, dataset)
-                             if dataset['kind'] == 'pit_real' else None)
+                if not dataset:
+                    raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+                bars_rows = datasets.load_pit_bars_for_training(db, row.workspace_id, dataset)
             from engines.train_process import run
             def check_live():
                 with engine.begin() as db:

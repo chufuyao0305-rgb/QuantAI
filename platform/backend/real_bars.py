@@ -49,7 +49,7 @@ def training_rows(sessions):
             for entry in data['instruments'].values() for bar in entry['bars'] if bar['date'] in keep]
 
 
-def pit_dataset(db, space, instruments=None, start=None):
+def pit_dataset(db, space, instruments=None, start=None, sessions=None):
     """Store the recorded bars from `start` on as a PIT dataset in `space`; returns (pit_dataset_id, session_count)."""
     import pit_data
     data = load()
@@ -57,7 +57,11 @@ def pit_dataset(db, space, instruments=None, start=None):
     chosen = {k: v for k, v in data['instruments'].items() if instruments is None or k in instruments}
     bars = [bar for entry in chosen.values() for bar in entry['bars'] if bar['date'] >= start.isoformat()]
     universe = [dict(instrument_id=k, listing_date=date.fromisoformat(v['listing_date'])) for k, v in chosen.items()]
-    prepared = pit_data.build(bars, [], universe, start, date.fromisoformat(data['end']),
+    end = date.fromisoformat(data['end'])
+    if sessions:
+        end = date.fromisoformat(sorted({bar['date'] for bar in bars})[sessions-1])
+        bars = [bar for bar in bars if bar['date'] <= end.isoformat()]
+    prepared = pit_data.build(bars, [], universe, start, end,
                               {k: v['factors'] for k, v in chosen.items()}, requests_used=0)
     sessions = len({str(bar['date'])[:10] for bar in bars})
     return pit_data.store(db, space, prepared), sessions

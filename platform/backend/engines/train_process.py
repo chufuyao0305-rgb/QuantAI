@@ -1,4 +1,4 @@
-"""Lease-aware subprocess boundary for the local synthetic Qlib/LightGBM training."""
+"""Lease-aware subprocess boundary for the local PIT Qlib/LightGBM training."""
 import hashlib
 import json
 import os
@@ -42,9 +42,8 @@ def run(check_live, config, *, timeout_seconds=300):
                     raise ValueError('TRAIN_INVALID_RESULT')
                 payload = artifact.read_bytes()
                 result = json.loads(payload)
-                if (result.get('engine') != 'Qlib' or type(result.get('synthetic')) is not bool
+                if (result.get('engine') != 'Qlib' or result.get('synthetic') is not False or result.get('mode') != 'point_in_time'
                         or result.get('external_calls') != 0
-                        or result.get('mode') not in ('exploratory', 'point_in_time')
                         or result.get('replay_runs') != 2 or not result.get('windows')):
                     raise ValueError('TRAIN_INVALID_RESULT')
                 for window in result['windows']:

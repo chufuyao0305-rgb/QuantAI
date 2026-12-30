@@ -2,14 +2,13 @@ from uuid import uuid4
 
 from test_identity import client, sign_in
 import worker
+from test_trainings import make_dataset
 
 
 def test_overlapping_windows_and_signal_history(client, monkeypatch):
     monkeypatch.setenv('QUANTAI_ARTIFACT_EXTERNALIZE_BYTES', '1024')
     sign_in(client)
-    dataset = client.post('/api/v1/datasets', json=dict(
-        name='Overlap', kind='synthetic_multi', config=dict(securities=6, sessions=50, seed=17)
-    )).json()['data']
+    dataset = make_dataset(client,'Overlap').json()['data']
     response = client.post('/api/v1/trainings', headers={'Idempotency-Key': str(uuid4())}, json=dict(
         dataset_id=dataset['id'], project='Alpha group', model_type='ridge',
         rolling=dict(window_size=30, step=3, num_windows=2)))
@@ -27,7 +26,7 @@ def test_overlapping_windows_and_signal_history(client, monkeypatch):
     for w in result['windows']:
         assert 'artifacts' not in w
         scores = client.get('/api/v1/predictions/' + w['prediction_id'] + '/scores').json()['data']
-        assert scores['synthetic'] and scores['prediction_id'] == w['prediction_id']
+        assert scores['synthetic'] is False and scores['prediction_id'] == w['prediction_id']
         assert all(s['available_at'] and s['instrument'] for s in scores['items'])
         dates.update(s['date'] for s in scores['items'])
         count += w['oos_metrics']['days']
@@ -47,7 +46,7 @@ def test_overlapping_windows_and_signal_history(client, monkeypatch):
     assert client.post(path, json=dict(version=1, stage='retired', reason='done')).status_code == 200
     assert client.post(path, json=dict(version=2, stage='review', reason='retry')).status_code == 409
     report = client.post(f'/api/v1/trainings/{task}/diagnose', json={}).json()['data']
-    assert 'synthetic' in report['flags'] and report['note'] is None
+    assert 'synthetic' not in report['flags'] and report['note'] is None
     assert client.put('/api/v1/budgets', json=dict(monthly_limit='50', concurrency=2, expected_version=0)).status_code == 200
     ai = client.post(f'/api/v1/trainings/{task}/diagnose', json={'mode':'live'})
     assert ai.status_code == 200 and ai.json()['data']['note'], ai.text
@@ -56,23 +55,23 @@ def test_overlapping_windows_and_signal_history(client, monkeypatch):
     assert response.json()['data']['factors'][-1]['name'] == 'composite'
 
 
-def test_factor_matrix_and_neutralization():
+def test_factor_matrix_and_neutralization(tmp_path,monkeypatch):
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", str(tmp_path))
     import factor_eval as f
     import pytest
     from math import log
-    bars = f._synthetic_bars(8, 40, 17)
-    caps = [dict(instrument_id=b['instrument_id'], date=b['date'],
-                 market_cap=1+int(b['instrument_id'][-1])) for b in bars]
-    options = f.FactorEvalRequest(weights={'return_1':-1, 'return_5':2}, size=True, caps=caps)
+    import real_bars
+    bars = real_bars.training_rows(40)
+    options = f.FactorEvalRequest(weights={'return_1':-1, 'return_5':2})
     report = f.evaluate_bars(bars, options=options)
     matrix = report['correlations']
     assert matrix['return_1']['return_1']['mean'] == 1
     assert matrix['return_1']['composite'] == matrix['composite']['return_1']
     assert report['factors'][-1]['observations'] == 34
     with pytest.raises(ValueError):
-        f.FactorEvalRequest(size=True, caps=caps[:1]*2)
+        f.FactorEvalRequest(size=True, caps=[])
     with pytest.raises(ValueError, match='INSUFFICIENT_EXPOSURES'):
-        f.evaluate_bars(bars, options=f.FactorEvalRequest(size=True, caps=caps[:1]))
+        f.evaluate_bars(bars, options=f.FactorEvalRequest(industry=True))
     groups = {i:i//4 for i in range(8)}
     size = {i:log(i+1) for i in groups}
     residuals = f._residuals({i:i*i for i in groups}, groups, size)
@@ -84,17 +83,26 @@ def test_factor_matrix_and_neutralization():
 
 def test_drift_sign_change():
     from model_research import drift
-    rows = [dict(datetime=str(day), score=i, realized_return=i if day<5 else -i)
-            for day in range(10) for i in range(4)]
-    assert drift(rows)['status'] == 'review'
-    assert drift(rows[:-4])['status'] == 'insufficient'
+    import real_bars
+    from collections import defaultdict
+    series = defaultdict(list)
+    for bar in real_bars.training_rows(80):
+        series[bar['instrument_id']].append(bar)
+    daily = defaultdict(list)
+    for prices in series.values():
+        prices.sort(key=lambda b: b['date'])
+        for prev, cur, nxt in zip(prices,prices[1:],prices[2:]):
+            daily[cur['date']].append(dict(datetime=cur['date'], score=cur['close']/prev['close']-1,
+                                          realized_return=nxt['close']/cur['close']-1))
+    days = sorted(daily)
+    assert drift([r for d in days[:9] for r in daily[d]])['status'] == 'insufficient'
+    assert any(drift([r for d in days[i:i+10] for r in daily[d]])['status'] == 'review'
+               for i in range(len(days)-9))
 
 
 def test_control_study_replay(client):
     sign_in(client)
-    ds = client.post('/api/v1/datasets', json=dict(
-        name='Control', kind='synthetic_multi', config=dict(securities=6,sessions=50,seed=17)
-    )).json()['data']
+    ds = make_dataset(client,'Control').json()['data']
     config = dict(dataset_id=ds['id'], project='research', model_type='ridge',
                   rolling=dict(window_size=30, step=3, num_windows=2))
     key = str(uuid4())

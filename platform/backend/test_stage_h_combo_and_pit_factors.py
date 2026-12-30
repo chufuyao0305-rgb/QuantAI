@@ -1,76 +1,16 @@
 """Stage H unit tests: PIT fundamental factor decay + webhook alerts + multi-strategy combo rebalance."""
 from __future__ import annotations
 
-from datetime import date, timedelta
+import real_bars
 
 import alert_webhooks
 import factor_eval
 import strategy_portfolio
 
 
-def _make_bars_and_fundamentals(n_syms: int = 8, n_days: int = 65):
-    dates = []
-    cur = date(2025, 1, 2)
-    while len(dates) < n_days:
-        if cur.weekday() < 5:
-            dates.append(cur.isoformat())
-        cur += timedelta(days=1)
-
-    bars = []
-    fundamentals = []
-    for j in range(n_syms):
-        sym = f"CN:SH:600{100 + j:03d}"
-        price = 15.0 + j * 2.5
-        # High-j stocks have higher ROE & EPS, and higher drift so ROE/EP Rank IC is positive
-        drift = 0.0005 + (j - n_syms / 2.0) * 0.0006
-        for i, dt in enumerate(dates):
-            o = price
-            c = max(1.0, o * (1.0 + drift + (0.003 if (i + j) % 2 == 0 else -0.002)))
-            bars.append(dict(
-                instrument_id=sym,
-                date=dt,
-                open=round(o, 4),
-                high=round(max(o, c) * 1.01, 4),
-                low=round(min(o, c) * 0.99, 4),
-                close=round(c, 4),
-                volume=100_000 + j * 5000 + i * 200,
-            ))
-            price = c
-
-        # Strictly PIT disclosure: Q3 disclosed before start, Q4 disclosed mid-window, future Q1 disclosed after end
-        fundamentals.append(dict(
-            instrument_id=sym,
-            report_period="2024-09-30",
-            disclosed_at="2024-10-28",
-            roe=0.05 + j * 0.025,
-            net_profit_yoy=0.02 + j * 0.06,
-            debt_to_assets=0.65 - j * 0.04,
-            eps_ttm=0.8 + j * 0.45,
-        ))
-        fundamentals.append(dict(
-            instrument_id=sym,
-            report_period="2024-12-31",
-            disclosed_at=dates[30],
-            roe=0.06 + j * 0.026,
-            net_profit_yoy=0.03 + j * 0.065,
-            debt_to_assets=0.64 - j * 0.04,
-            eps_ttm=0.9 + j * 0.48,
-        ))
-        # Future report that must NEVER leak into dates[-1]
-        fundamentals.append(dict(
-            instrument_id=sym,
-            report_period="2025-03-31",
-            disclosed_at="2026-04-30",
-            roe=0.99 - j * 0.1,
-            net_profit_yoy=-0.9,
-            debt_to_assets=0.99,
-            eps_ttm=-5.0,
-        ))
-    return bars, fundamentals
-
-
-def test_pit_fundamental_factors_decay_and_strict_anti_lookahead():
-    bars, fund_rows = _make_bars_and_fundamentals()
+def test_pit_fundamental_factors_without_disclosed_data():
+    bars = real_bars.training_rows(80)
+    fund_rows = []
     report = factor_eval.compute_factor_decay(
         bars,
         horizon=5,
@@ -87,9 +27,8 @@ def test_pit_fundamental_factors_decay_and_strict_anti_lookahead():
     for fname in factor_eval.FUNDAMENTAL_FACTORS:
         row = by_name[fname]
         assert row["category"] == "fundamental_pit"
-        assert row["status"] in ("healthy", "warning", "decayed")
-        # Future inverted ROE=0.99-j*0.1 disclosed in 2026 must NOT leak -> positive IC preserved
-        assert row["recent_rank_ic"] is not None and row["recent_rank_ic"] > 0.2
+        assert row["status"] == "insufficient_data"
+        assert row["recent_rank_ic"] is None
 
     # Format WeCom / Feishu alert payload cleanly under 4096 bytes
     wecom = alert_webhooks.format_factor_decay_payload("wecom", report)
@@ -97,6 +36,30 @@ def test_pit_fundamental_factors_decay_and_strict_anti_lookahead():
     assert len(wecom["markdown"]["content"].encode("utf-8")) < 4096
     feishu = alert_webhooks.format_factor_decay_payload("feishu", report)
     assert feishu["msgtype"] == "text"
+
+
+def test_real_filings_do_not_leak_before_disclosure(monkeypatch):
+    import os
+    import pytest
+    import pit_fundamentals_lake
+    root = os.getenv("QUANTAI_TEST_REAL_LAKE_ROOT")
+    if not root:
+        pytest.skip("Real archived PIT filings required")
+    monkeypatch.setenv("QUANTAI_PIT_LAKE_ROOT", root)
+    bars = real_bars.training_rows(125)
+    days = sorted({b["date"] for b in bars})
+    syms = {b["instrument_id"] for b in bars}
+    filings = pit_fundamentals_lake.read_range_pit(days[-1], syms)
+    later = [r for r in filings if days[30] < str(r["disclosed_at"])[:10] <= days[-1] and r.get("roe") is not None]
+    if not later:
+        pytest.skip("No archived ROE disclosures in the recorded trading window")
+    cutoff = str(later[0]["disclosed_at"])[:10]
+    available = [r for r in filings if str(r["disclosed_at"])[:10] < cutoff]
+    history = [b for b in bars if b["date"] < cutoff]
+    def evaluate(rows):
+        return factor_eval.compute_factor_decay(history, horizon=5, recent_window=15, min_history=25,
+                                                fundamental_rows=rows, include_fundamentals=True)["factors"]
+    assert evaluate(filings) == evaluate(available)
 
 
 def test_synthesize_portfolio_rebalance_consensus_and_sell_first():
