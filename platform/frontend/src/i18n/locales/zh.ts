@@ -147,6 +147,7 @@ export const zh = {
     screeningRules: '条件选股',
     screeningJoint: '联合选股',
     aiResearch: 'AI 投研中心',
+    aiCompare: '多股与行业对比',
     aiDesk: '投研工作台',
     aiArchive: '研究档案',
     aiTracking: '研究跟踪',

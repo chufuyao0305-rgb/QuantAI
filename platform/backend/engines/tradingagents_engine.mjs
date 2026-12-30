@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { resolveTradingAgentsDir } from './tradingagents_paths.mjs';
 import { deepseekBaseURL } from './model_endpoint.mjs';
 
@@ -66,7 +66,7 @@ const question = workflowPrompt ?? (jointEvidence
       ? 'Independently evaluate this stock strictly using the supplied daily bars and PIT evidence_bundle (technical summary, valuation, quarterly fundamentals, anomaly flags, industry, and recent news if present). No quant score or rank is provided — form an unbiased independent view. Return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Score ai_score (0-100 number; focus on risk flags, earnings quality, cash flow, valuation, and trend), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief evidence-backed risk strings), and write a concise assessment (under 100 words) strictly citing supplied facts.'
       : 'Analyze the supplied daily bars, optional PIT evidence_bundle, and read-only quant_context (never alter quant numbers) and return ONLY valid compact JSON in this exact schema. Verify label using the final bar open and close. Copy schema_version, instrument, as_of, evidence_sha256, and citations verbatim without altering a single character. Independently score ai_score (0-100 number), set ai_stance ("bullish", "bearish", or "neutral"), confidence ("low", "medium", or "high"), key_risks (1-3 brief strings), and write a concise assessment (under 100 words) explaining agreement or divergence with quant_context based strictly on the supplied evidence.')
     + languageInstruction + ' ' + JSON.stringify({...jointTemplate, label: 'up_session | down_session | flat_session', ai_stance: 'bullish | bearish | neutral', ai_score: 65, confidence: 'medium', key_risks: ['<brief risk>'], assessment: '<concise evidence-based observation under 100 words>'}) + '\nEvidence: ' + JSON.stringify(promptEvidence)
-  : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Prioritize the supplied focus. Include counterevidence, invalidation conditions and follow-up indicators. Reply in the requested language. ' + JSON.stringify(evidence));
+  : 'Analyze only the supplied daily bars, quantitative_summary, and point-in-time fundamental_disclosures (if present). Distinguish observations, interpretations, risks, and uncertainties. Cite the exact YYYY-MM-DD dates you use from the evidence. Do not invent market context or recommend trades. Prioritize the supplied focus. Include counterevidence, invalidation conditions and follow-up indicators. Reply in the requested language. End with a separate final JSON line {"stance":"unknown"}. Use bullish, bearish or neutral only for an explicit overall assessment supported by evidence, otherwise unknown. ' + JSON.stringify(evidence));
 const endpoint = deepseekBaseURL();
 const nativeFetch = globalThis.fetch;
 const fixedTime = new Date('2024-01-02T00:00:00Z');
@@ -98,6 +98,7 @@ function deepseekTransport() {
       calls.promptSha256 = createHash('sha256').update(submittedPrompt).digest('hex');
     }
     calls.count++;
+    if (process.env.QUANTAI_DISPATCH_MARKER) writeFileSync(process.env.QUANTAI_DISPATCH_MARKER, '1');
     return nativeFetch(input, {
       method: 'POST',
       redirect: 'error',

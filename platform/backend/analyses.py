@@ -1,5 +1,6 @@
 """Research run admission and live or replayed report assembly."""
 from hashlib import sha256
+from decimal import Decimal
 import json
 from uuid import UUID, uuid5
 from sqlalchemy import text
@@ -49,11 +50,13 @@ def settle(db,task,succeeded):
     row=db.execute(text('SELECT t.workspace_id,t.attempt,r.reservation_id,r.inputs FROM analysis_runs r JOIN tasks t ON t.id=r.task_id WHERE t.id=:id'),dict(id=task)).first()
     if row:
         actual = None
-        if succeeded:
-            if row.inputs.get('mode') == live_budget.LIVE_MODE:
-                actual = live_budget.actual_total(db, model_call_ids(task, row.inputs), row.attempt)
-            else:
-                actual = '0'
+        if row.inputs.get('mode') == live_budget.LIVE_MODE:
+            total = live_budget.actual_total(db, model_call_ids(task, row.inputs), row.attempt)
+            # A failed run that already settled provider usage must keep its workspace charge too.
+            if succeeded or Decimal(total) > 0:
+                actual = total
+        elif succeeded:
+            actual = '0'
         budgets.finish_bounded(db,row.workspace_id,row.reservation_id,actual)
     else:
         import joint_screens
@@ -93,9 +96,23 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
             raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
     elif not workflow or workflow_execution is None:
         raise checks.AdmissionError('ENGINE_CONTRACT_FAILED')
-    if not replay:
+    if replay:
+        # Legacy recordings lack this field. Never enrich them with newer predictions.
+        quant_link = recording['result'].get('quant_link')
+    else:
+        import quant_research_links
+        quant_link = quant_research_links.build(
+            db, row.workspace_id, str(body.instrument_id), row.inputs['as_of'],
+            engine_result.get('answer') if isinstance(engine_result, dict) else None,
+        )
+        if engine_result and isinstance(engine_result.get('answer'), str):
+            answer = engine_result['answer'].rstrip()
+            prose, separator, _ = answer.rpartition('\n')
+            if separator and prose.strip() and quant_research_links.structured_stance(answer):
+                engine_result = {**engine_result, 'answer': prose.rstrip()}
         model_replay.record(db,row.workspace_id,'analysis',checks.replay_key(values),
-                            dict(engine_result=engine_result,workflow_execution=workflow_execution),
+                            dict(engine_result=engine_result,workflow_execution=workflow_execution,
+                                 quant_link=quant_link),
                             model=row.inputs['provider_model'],source_task=task,user=row.owner_id)
     snap_ref=str(body.dataset_version_id) if body.dataset_version_id else 'pit_lake'
     facts=[dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
@@ -138,6 +155,7 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
              model_version=dict(provider=row.inputs.get('provider'), model=row.inputs.get('provider_model'),
                                 config_id=row.inputs.get('model_config_version_id')),
              capabilities=engine_result.get('capabilities') if engine_result else None,
+             quant_link=quant_link,
              engine_version=dict(name='TradingAgents' if engine_result else 'model-workflow',
                                  commit=row.inputs.get('engine_commit'),
                                  workflow_id=body.workflow_version_id),

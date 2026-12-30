@@ -93,6 +93,7 @@ test('isolated workflow versions and browser backup restore', async ({page, cont
   const admission = panel(page, 'ai-new-panel')
   await pick(page, '研究标的', /600519/)
   await admission.getByLabel('证据截止日期', {exact: true}).fill('2024-12-31')
+  await admission.locator('summary').click()
   await pick(page, '模型配置版本', /Workflow test model/)
   await admission.getByRole('button', {name: '检查研究输入', exact: true}).click()
   await admission.getByRole('button', {name: '提交研究任务', exact: true}).click()

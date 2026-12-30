@@ -166,6 +166,17 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     assert replayed['result']['external_calls']==0 and replayed['result']['actual_amount']=='0'
     assert replayed['result']['replay']['source_task_id']==task
     assert replayed['result']['engine_result']==result['result']['engine_result']
+    import research_comparison
+    cutoff = body['as_of']
+    with monkeypatch.context() as patch:
+        patch.setattr(research_comparison, 'prices_for', lambda *_: {cutoff:100, '2025-01-03':110})
+        patch.setattr(research_comparison.research_evidence, 'lake_disclosures',
+                            lambda *_: [dict(disclosed_at='2025-01-02')])
+        plan = '/api/v1/research-tracking/' + body['instrument_id']
+        assert client.put(plan, json=dict(note='check')).status_code == 200
+        review = client.get(plan + '/review').json()['data']
+        assert review['baseline'] == cutoff and review['latest'] == '2025-01-03'
+    assert review['disclosure'] == '2025-01-02' and review['change'] == pytest.approx(0.1)
     assert Decimal(client.get('/api/v1/budgets').json()['data']['usage']['actual'])==spent
     with engine.connect() as db:
         assert not db.scalar(text("SELECT count(*) FROM live_model_calls WHERE task_id=:id"),dict(id=replay))
@@ -182,6 +193,25 @@ def test_analysis_task_budget_report_and_cancel(client,monkeypatch,tmp_path):
     assert client.get('/api/v1/reports/'+str(uuid4())).status_code==404
     assert client.get('/api/v1/budgets').json()['data']['usage']['active']==0
     assert [i['task_id'] for i in client.get('/api/v1/tasks?operation=analysis').json()['data']['items'][:2]]==[replay,task]
+    all_archive=client.get('/api/v1/research-archive').json()['data']
+    assert all_archive['total']==2 and {i['task_id'] for i in all_archive['items']}=={task,replay}
+    assert all_archive['stats']=={'total':2,'instruments':1,'active':0}
+    assert (all_archive['items'][0].get('local_symbol') or '')
+    paged=client.get('/api/v1/research-archive?page=1&page_size=1').json()['data']
+    assert paged['page']==1 and paged['page_size']==1 and paged['total']==2 and len(paged['items'])==1
+    second_page=client.get('/api/v1/research-archive?page=2&page_size=1').json()['data']
+    assert len(second_page['items'])==1
+    assert {paged['items'][0]['task_id'],second_page['items'][0]['task_id']}=={task,replay}
+    empty_page=client.get('/api/v1/research-archive?page=3&page_size=1').json()['data']
+    assert empty_page['items']==[] and empty_page['total']==2
+    searched=client.get('/api/v1/research-archive?page=1&page_size=10&query=600519').json()['data']
+    assert searched['total']==2 and len(searched['items'])==2
+    missing=client.get('/api/v1/research-archive?page=1&page_size=10&query=no-such-symbol').json()['data']
+    assert missing['total']==0 and missing['items']==[]
+    by_instrument=client.get('/api/v1/research-archive?page=1&page_size=10&instrument_id='+body['instrument_id']).json()['data']
+    assert by_instrument['total']==2
+    assert client.get('/api/v1/research-archive?page=0').status_code==422
+    assert client.get('/api/v1/research-archive?page=1&page_size=51').status_code==422
     task,_,_=submit()
     assert client.post('/api/v1/tasks/'+task+'/cancel',json=dict(reason='user_request')).status_code==200
     assert client.get('/api/v1/budgets').json()['data']['usage']['active']==0
@@ -269,6 +299,9 @@ def test_multi_agent_uses_analysis_tasks_and_persists_structured_report(client,m
     from engines import tradingagents
 
     monkeypatch.setattr(snapshots,'ROOT',tmp_path)
+    # Failure holds the reserved multi-agent peak; keep it small so the shared
+    # test database does not lose most of its monthly platform headroom.
+    monkeypatch.setattr(worker.live_budget,'CONTEXT_TOKENS',4096)
     space,_=sign_in(client)
     sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
     snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
@@ -345,3 +378,246 @@ def test_multi_agent_uses_analysis_tasks_and_persists_structured_report(client,m
     failed_detail=client.get('/api/v1/tasks/'+failed).json()['data']
     assert failed_detail['status']=='failed'
     assert failed_detail['error_code']
+
+
+def test_failed_live_runs_keep_provider_billing_and_workspace_charge(client,monkeypatch,tmp_path):
+    import worker
+    from engines import tradingagents
+
+    # Keep the safety-cap peaks in this regression small so the shared test database
+    # keeps its platform-wide 20 CNY monthly headroom for other tests.
+    monkeypatch.setattr(worker.live_budget,'CONTEXT_TOKENS',4096)
+    kw=dict(worker.run_live.__kwdefaults__ or {})
+    kw['input_limit']=4096
+    monkeypatch.setattr(worker.run_live,'__kwdefaults__',kw)
+    monkeypatch.setattr(snapshots,'ROOT',tmp_path)
+    space,_=sign_in(client)
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
+    snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
+    model=client.post('/api/v1/model-configs',json=dict(name='Billing failure model')).json()['data']
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=4,expected_version=0)).status_code==200
+    body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=sid,
+              model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
+
+    def submit(extra=None):
+        payload={**body,**(extra or {})}
+        precheck=client.post('/api/v1/analyses/precheck',json=payload)
+        assert precheck.status_code==200,precheck.text
+        r=client.post('/api/v1/analyses',json={**payload,'precheck_token':precheck.json()['data']['precheck_token']},
+                      headers={'Idempotency-Key':str(uuid4())})
+        assert r.status_code==202,r.text
+        return r.json()['data']['task_id']
+
+    def usage():
+        return client.get('/api/v1/budgets').json()['data']['usage']
+
+    def ledger(task):
+        with engine.connect() as db:
+            return db.execute(text('SELECT settlement, amount FROM live_model_calls WHERE task_id=:id'),
+                              dict(id=task)).one()
+
+    # A process that never starts cannot have sent a request.
+    before = Decimal(usage()['actual'])
+    with monkeypatch.context() as patch:
+        patch.setattr(tradingagents, 'ENGINE_SCRIPT', 'nonexistent-test-adapter.mjs')
+        unsent = submit()
+        worker.execute.run(unsent, 1)
+    assert client.get('/api/v1/tasks/'+unsent).json()['data']['status'] == 'failed'
+    with engine.connect() as db:
+        assert not db.scalar(text('SELECT 1 FROM live_model_calls WHERE task_id=:id'), dict(id=unsent))
+    assert Decimal(usage()['actual']) == before and Decimal(usage()['pending']) == 0
+
+    def engine_failure(check_live,output_limit,*,evidence,language=None,blind_eval=False):
+        check_live()
+        raise ValueError('ENGINE_CONTRACT_FAILED')
+
+    # 1) Single-agent failure after the provider was called keeps the billed peak in both ledgers.
+    monkeypatch.setattr(tradingagents,'run',engine_failure)
+    task=submit()
+    worker.execute.run(task,1)
+    detail=client.get('/api/v1/tasks/'+task).json()['data']
+    assert detail['status']=='failed' and detail['result'] is None
+    row=ledger(task)
+    assert row.settlement=='peak_hold' and Decimal(row.amount)>0
+    assert Decimal(usage()['actual'])>0 and Decimal(usage()['pending'])==0
+
+    # 2) Malformed provider usage is never released either; the call stays at the reserved peak.
+    def bad_usage(check_live,output_limit,*,evidence,language=None,blind_eval=False):
+        check_live()
+        return {'usage':{'inputTokens':0,'outputTokens':0},'external_calls':1}
+    monkeypatch.setattr(tradingagents,'run',bad_usage)
+    before=Decimal(usage()['actual'])
+    bad=submit()
+    worker.execute.run(bad,1)
+    bad_detail=client.get('/api/v1/tasks/'+bad).json()['data']
+    assert bad_detail['status']=='failed' and bad_detail['error_code']=='LIVE_MODEL_INVALID_USAGE'
+    row=ledger(bad)
+    assert row.settlement=='peak_hold' and Decimal(row.amount)>0
+    assert Decimal(usage()['actual'])>before and Decimal(usage()['pending'])==0
+
+    # 3) Multi-agent failure after the first turn keeps its reserved peak; workspace reservation settles.
+    def multi_failure(check_live,evidence,*,output_limit,max_calls,timeout_seconds):
+        raise ValueError('ENGINE_CONTRACT_FAILED')
+    monkeypatch.setattr(tradingagents,'run_multi_agent',multi_failure)
+    before=Decimal(usage()['actual'])
+    multi=submit(dict(execution_mode='multi_agent',max_calls=3))
+    worker.execute.run(multi,1)
+    multi_detail=client.get('/api/v1/tasks/'+multi).json()['data']
+    assert multi_detail['status']=='failed' and multi_detail['result'] is None
+    row=ledger(multi)
+    assert row.settlement=='peak_hold' and Decimal(row.amount)>0
+    assert Decimal(usage()['actual'])>before and Decimal(usage()['pending'])==0
+
+    # 4) Arguments rejected before any provider call do not hold a live reservation.
+    ghost=uuid4()
+    with pytest.raises(ValueError,match='ENGINE_EVIDENCE_REQUIRED'):
+        worker.run_multi_agent(ghost,lambda: True,512,'not-evidence',max_calls=3)
+    with pytest.raises(ValueError,match='ENGINE_INVALID_LIMIT'):
+        worker.run_multi_agent(ghost,lambda: True,512,{'kind':'single_stock'},max_calls=1)
+    with pytest.raises(ValueError,match='ANALYSIS_STOPPED'):
+        worker.run_multi_agent(ghost,lambda: False,512,{'kind':'single_stock'},max_calls=3)
+    with pytest.raises(ValueError,match='ANALYSIS_STOPPED'):
+        worker.run_live(ghost,lambda: False,512,{'kind':'single_stock'})
+    with engine.connect() as db:
+        assert not db.scalar(text('SELECT count(*) FROM live_model_calls WHERE task_id=:id'),dict(id=ghost))
+
+
+def test_analyses_detail_and_report_body_permissions(client,monkeypatch,tmp_path):
+    import worker
+
+    monkeypatch.setattr(snapshots,'ROOT',tmp_path)
+    space,_=sign_in(client)
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
+    snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
+    model=client.post('/api/v1/model-configs',json=dict(name='Detail model')).json()['data']
+    assert client.put('/api/v1/budgets',json=dict(monthly_limit='10',concurrency=1,expected_version=0)).status_code==200
+    body=dict(instrument_id=snapshot['instrument_id'],dataset_version_id=sid,
+              model_config_version_id=model['id'],as_of=snapshot['manifest']['end_date'])
+    token=client.post('/api/v1/analyses/precheck',json=body).json()['data']['precheck_token']
+    r=client.post('/api/v1/analyses',json={**body,'precheck_token':token},headers={'Idempotency-Key':str(uuid4())})
+    assert r.status_code==202,r.text
+    task=r.json()['data']['task_id']
+    worker.execute.run(task,1)
+    admin=client.get('/api/v1/analyses/'+task)
+    assert admin.status_code==200
+    data=admin.json()['data']
+    assert data['task_id']==task and data['result'] and data['events']
+
+    # Researcher (analyses.submit without audit.summary) reads analysis detail instead of /tasks/{id}.
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space"),dict(space=space))
+    assert client.get('/api/v1/tasks/'+task).status_code==403
+    own=client.get('/api/v1/analyses/'+task)
+    assert own.status_code==200 and own.json()['data']['result'] and own.json()['data']['events']
+    assert client.get('/api/v1/analyses/'+str(uuid4())).status_code==404
+
+    # Without models.read the detail, task list and archive expose metadata but no report body or excerpt.
+    with engine.begin() as db:
+        db.execute(text("DELETE FROM role_permissions WHERE role='researcher' AND permission='models.read'"))
+    try:
+        stripped=client.get('/api/v1/analyses/'+task)
+        assert stripped.status_code==200
+        stripped_data=stripped.json()['data']
+        assert stripped_data['result'] is None and stripped_data['events']
+        listed=client.get('/api/v1/analyses').json()['data']['items']
+        assert listed and all(item['result'] is None for item in listed)
+        archive=client.get('/api/v1/research-archive').json()['data']['items']
+        assert archive and all(item['excerpt'] is None for item in archive)
+    finally:
+        with engine.begin() as db:
+            db.execute(text("INSERT INTO role_permissions(role,permission) VALUES ('researcher','models.read') ON CONFLICT DO NOTHING"))
+    assert client.get('/api/v1/analyses/'+task).json()['data']['result'] is not None
+
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='viewer' WHERE workspace_id=:space"),dict(space=space))
+    for path in ('analyses','analyses/'+task,'research-archive','reports','reports/'+task):
+        assert client.get('/api/v1/'+path).status_code==403,path
+
+
+def test_research_tracking_isolation_and_legacy_import(client,monkeypatch,tmp_path):
+    import os
+    from bootstrap import create_admin
+    monkeypatch.setattr(snapshots,'ROOT',tmp_path)
+    space,second=sign_in(client)
+    me=client.get('/api/v1/auth/me').json()['data']
+    user=me['user']['id']
+    assert me['workspace_id']==space
+    sid=online_snapshot(client,monkeypatch,space)['result']['snapshot_id']
+    snapshot=client.get('/api/v1/snapshots/'+sid).json()['data']
+    instrument=snapshot['instrument_id']
+    with engine.begin() as db:
+        for symbol in ('TESTTRACK.SH','TESTTRACK2.SH'):
+            db.execute(text("""INSERT INTO instruments(workspace_id,exchange,local_symbol,asset_type,currency,valid_from,valid_to,status)
+                VALUES (:space,'SSE',:symbol,'stock','CNY','2024-01-01','2024-12-31','sample')"""),
+                dict(space=space,symbol=symbol))
+        ids={row.local_symbol:str(row.id) for row in db.execute(text("""SELECT id,local_symbol FROM instruments
+            WHERE workspace_id=:space AND local_symbol IN ('TESTTRACK.SH','TESTTRACK2.SH')"""),dict(space=space))}
+    other,third=ids['TESTTRACK.SH'],ids['TESTTRACK2.SH']
+    empty=client.get('/api/v1/research-tracking')
+    assert empty.status_code==200 and empty.json()['data']==dict(scope=f'{space}:{user}',items=[])
+    saved=client.put('/api/v1/research-tracking/'+instrument,json=dict(date='2026-01-01',note='等待年报披露后复盘'))
+    assert saved.status_code==200,saved.text
+    saved=saved.json()['data']
+    assert saved['instrument_id']==instrument and saved['date']=='2026-01-01'
+    assert saved['note']=='等待年报披露后复盘' and saved['updated_at']
+    assert client.get('/api/v1/research-tracking').json()['data']['items']==[saved]
+    url = '/api/v1/research-tracking/' + instrument
+    change = dict(date=saved['date'], note=saved['note'], expected_version=saved['updated_at'])
+    updated = client.put(url, json=change)
+    assert updated.status_code == 200, updated.text
+    saved = updated.json()['data']
+    assert saved['updated_at'] != change['expected_version']
+    assert client.put(url, json={**change, 'note':'stale'}).status_code == 409
+    assert client.put(url, json={'note':'overwrite'}).status_code == 409
+    assert client.delete(url, params={'expected_version': change['expected_version']}).status_code == 409
+    assert client.get(url.rsplit('/',1)[0]).json()['data']['items']==[saved]
+    for bad in (dict(date='2026-02-30',note='x'),dict(date='2026-1-1',note='x'),dict(date='',note='x'*501)):
+        assert client.put('/api/v1/research-tracking/'+instrument,json=bad).status_code==422
+    assert client.put('/api/v1/research-tracking/'+str(uuid4()),json=dict(date='',note='x')).status_code==404
+    imported=client.post('/api/v1/research-tracking/import',json=dict(items=[
+        dict(instrument_id=instrument,date='2025-01-01',note='旧本机'),
+        dict(instrument_id=other,date='2025-02-02',note='另一只'),
+        dict(instrument_id=other,date='2025-03-03',note='重复'),
+        dict(instrument_id=str(uuid4()),date='2025-01-01',note='未知'),
+        dict(instrument_id=third,date='bad-date',note='坏日期'),
+    ]))
+    assert imported.status_code==200 and imported.json()['data']==dict(imported=1,skipped=4)
+    items={i['instrument_id']:i for i in client.get('/api/v1/research-tracking').json()['data']['items']}
+    assert set(items)=={instrument,other}
+    assert items[instrument]['date']=='2026-01-01' and items[instrument]['note']=='等待年报披露后复盘'
+    assert items[other]['date']=='2025-02-02' and items[other]['note']=='另一只'
+    with engine.begin() as db:
+        other_user,_=create_admin(db,'tracking-'+uuid4().hex,os.environ['QUANTAI_TEST_PASSWORD'],'Other')
+        db.execute(text("""INSERT INTO research_tracking(workspace_id,user_id,instrument_id,review_date,note)
+            VALUES (:space,:user,:instrument,'2025-04-04','他人跟踪')"""),
+            dict(space=space,user=other_user,instrument=third))
+    listed=client.get('/api/v1/research-tracking').json()['data']['items']
+    assert {i['instrument_id'] for i in listed}=={instrument,other}
+    delete_url = '/api/v1/research-tracking/' + other
+    assert client.delete(delete_url).status_code == 409
+    assert client.delete(delete_url, params={'expected_version': items[other]['updated_at']}).status_code == 204
+    with engine.connect() as db:
+        assert db.scalar(text('SELECT note FROM research_tracking WHERE workspace_id=:space AND user_id=:user AND instrument_id=:instrument'),
+            dict(space=space,user=other_user,instrument=third))=='他人跟踪'
+        assert db.scalar(text('SELECT count(*) FROM research_tracking WHERE workspace_id=:space AND user_id=:user'),
+            dict(space=space,user=user))==1
+    assert client.post('/api/v1/auth/workspace',json=dict(workspace_id=second)).status_code==200
+    assert client.get('/api/v1/research-tracking').status_code==403
+    assert client.put('/api/v1/research-tracking/'+instrument,json=dict(date='',note='x')).status_code==403
+    assert client.delete('/api/v1/research-tracking/'+instrument).status_code==403
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='admin' WHERE workspace_id=:space AND user_id=:user"),
+            dict(space=second,user=user))
+    assert client.get('/api/v1/research-tracking').status_code==200
+    isolated=client.get('/api/v1/research-tracking').json()['data']
+    assert isolated['scope']==f'{second}:{user}' and isolated['items']==[]
+    assert client.put('/api/v1/research-tracking/'+instrument,json=dict(date='',note='x')).status_code==404
+    assert client.post('/api/v1/auth/workspace',json=dict(workspace_id=space)).status_code==200
+    restore={i['instrument_id'] for i in client.get('/api/v1/research-tracking').json()['data']['items']}
+    assert restore=={instrument}
+    with engine.begin() as db:
+        db.execute(text("UPDATE memberships SET role='viewer' WHERE workspace_id=:space AND user_id=:user"),dict(space=space,user=user))
+    for call in (lambda: client.get('/api/v1/research-tracking'),
+                 lambda: client.put('/api/v1/research-tracking/'+instrument,json=dict(date='',note='')),
+                 lambda: client.delete('/api/v1/research-tracking/'+instrument)):
+        assert call().status_code==403

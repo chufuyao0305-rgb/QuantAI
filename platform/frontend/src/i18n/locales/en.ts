@@ -154,6 +154,7 @@ export const en: Dict = {
     screeningRules: 'Rule screening',
     screeningJoint: 'Joint screening',
     aiResearch: 'AI Research',
+    aiCompare: 'Stocks and industries',
     aiDesk: 'Research desk',
     aiArchive: 'Research archive',
     aiTracking: 'Tracking',

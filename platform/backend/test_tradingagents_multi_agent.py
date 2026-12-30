@@ -44,6 +44,20 @@ def test_tradingagents_multi_agent_tools_and_delegation():
     called_caps = {c["capability"] for c in res["tool_calls"]}
     assert "quotes" in called_caps
     assert "priceHistory" in called_caps
+    # Existing engine tool events are surfaced as an auditable evidence and expert trace.
+    agents_by_name = {item["agent"]: item for item in res["agent_trace"]}
+    assert {"main", "quant"} <= set(agents_by_name)
+    assert agents_by_name["quant"]["status"] == "completed"
+    assert "Quant Specialist" in agents_by_name["quant"]["report_excerpt"]
+    tools_by_name = {item["name"]: item for item in res["evidence_trace"]}
+    assert {"quote", "run_agent", "price_history"} <= set(tools_by_name)
+    price_tool = tools_by_name["price_history"]
+    assert price_tool["status"] == "completed"
+    assert price_tool["as_of"] == "2025-01-15"
+    assert price_tool["source"] == "quantai-local-pit"
+    assert price_tool["run"] == "t1.quant.1"
+    assert res["events"][-1]["type"] == "turn.completed"
+    assert any(event.get("tool") == "quote" for event in res["events"])
     assert "2025-01-15" in res["answer"]
     assert "10.75" in res["answer"]
 

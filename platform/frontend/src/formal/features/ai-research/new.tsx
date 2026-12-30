@@ -49,7 +49,7 @@ export function AiNewPage() {
   const [instOptions, setInstOptions] = useState<Instrument[]>([])
   const [instLoading, setInstLoading] = useState(false)
   const [instrumentId, setInstrumentId] = useState(defaultInstrument)
-  const [asOf, setAsOf] = useState(() => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10))
+  const [asOf, setAsOf] = useState(() => search.get('as_of') || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10))
   const [snapshot, setSnapshot] = useState(defaultSnapshot)
   const [model, setModel] = useState('')
   const [busy, setBusy] = useState(false)
@@ -68,9 +68,10 @@ export function AiNewPage() {
     if (requestedWorkflow) {
       setWorkflow(requestedWorkflow)
       setExecutionMode('single_agent')
-      setFocus('general')
+      const requestedFocus = search.get('focus')
+      setFocus(requestedWorkflow === 'offline-evidence-v2' && (requestedFocus === 'trend' || requestedFocus === 'earnings') ? requestedFocus : 'general')
     }
-  }, [requestedWorkflow])
+  }, [requestedWorkflow, search])
 
   useEffect(() => {
     setHash('')

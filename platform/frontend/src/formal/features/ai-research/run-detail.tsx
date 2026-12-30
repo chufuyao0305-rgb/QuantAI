@@ -67,7 +67,7 @@ function TaskResult({ data }: { data: TaskDetailData }) {
 function TaskDetailView({ id }: { id: string }) {
   const { tf, t } = useLabels()
   const { space } = useFormal()
-  const { data, loading, error, reload } = useLoad<TaskDetailData>(id ? 'tasks/' + id : null)
+  const { data, loading, error, reload } = useLoad<TaskDetailData>(id ? 'analyses/' + id : null)
   const mismatch = data && (data.task_id !== id || data.workspace_id !== space)
   const steps = useMemo(() => {
     const rows = new Map<string, { key: string; node: string; status: string; started?: string; ended?: string }>()

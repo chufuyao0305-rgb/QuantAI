@@ -80,7 +80,8 @@ def test_shared_cap_still_rejects_excess(client):
         live_model_budget.release(db, task)
 
 
-def test_shared_cap_multiplies_by_candidate_count_and_releases_on_run_live_error(client, monkeypatch):
+@pytest.mark.parametrize('dispatched', [False, True])
+def test_shared_cap_multiplies_by_candidate_count_and_accounts_for_timeout(client, monkeypatch, dispatched):
     import worker
     import engines.tradingagents as ta
 
@@ -92,12 +93,17 @@ def test_shared_cap_multiplies_by_candidate_count_and_releases_on_run_live_error
 
     monkeypatch.setenv('QUANTAI_TRADINGAGENTS_LIVE_ENABLED', '1')
     monkeypatch.setenv('DEEPSEEK_API_KEY', 'secret-test-value')
-    monkeypatch.setattr(ta, 'run', lambda *args, **kwargs: (_ for _ in ()).throw(ValueError('ENGINE_TIMEOUT')))
+    def timeout(*args, **kwargs):
+        if not dispatched:
+            raise ta.BeforeDispatchError('ENGINE_TIMEOUT')
+        raise ValueError('ENGINE_TIMEOUT')
+    monkeypatch.setattr(ta, 'run', timeout)
     task = uuid4()
     with pytest.raises(ValueError, match='ENGINE_TIMEOUT'):
         worker.run_live(task, lambda: True, 512, {'kind': 'single_stock'})
     with engine.connect() as db:
-        assert db.scalar(text('SELECT count(*) FROM live_model_calls WHERE task_id=:id'), {'id': task}) == 0
+        rows = db.scalars(text('SELECT settlement FROM live_model_calls WHERE task_id=:id'), {'id': task}).all()
+        assert rows == (['peak_hold'] if dispatched else [])
 
 
 def _deepseek_reply(monkeypatch, status, payload):

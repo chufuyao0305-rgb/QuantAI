@@ -16,6 +16,7 @@ import { PaperAccountsPage } from './features/paper/accounts'
 import { TasksPage } from './features/tasks/list'
 import { AiAdminModelsPage } from './features/ai-admin/models'
 import { AiAdminUsagePage } from './features/ai-admin/usage'
+import { ResearchComparison } from './features/ai-research/compare'
 import { ResearchDesk } from './features/ai-research/desk'
 import { AiNewPage } from './features/ai-research/new'
 import { AiRunsPage } from './features/ai-research/runs'
@@ -72,9 +73,10 @@ export const formalRoutes: FormalRoute[] = [
   { path: '/screening/runs/:runId', element: <ScreenRunDetailPage /> },
   // 4 AI 投研中心
   redirect('/ai-research', '/ai-research/desk'),
-  { path: '/ai-research/desk', element: <ResearchDesk /> },
-  { path: '/ai-research/archive', element: <ResearchDesk archive /> },
-  { path: '/ai-research/tracking', element: <ResearchDesk tracking /> },
+  { path: '/ai-research/compare', element: <ResearchComparison /> },
+  { path: '/ai-research/desk', element: <ResearchDesk key="ai-research-desk" /> },
+  { path: '/ai-research/archive', element: <ResearchDesk key="ai-research-archive" archive /> },
+  { path: '/ai-research/tracking', element: <ResearchDesk key="ai-research-tracking" tracking /> },
   { path: '/ai-research/new', element: <AiNewPage /> },
   { path: '/ai-research/runs', element: <AiRunsPage /> },
   { path: '/ai-research/runs/:analysisId', element: <AiRunDetailPage /> },

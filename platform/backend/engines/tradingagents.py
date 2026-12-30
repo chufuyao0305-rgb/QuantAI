@@ -15,6 +15,10 @@ _ENV_ALLOWED = {'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','PATHEXT','SYSTEMDRIVE
                 'QUANTAI_DEEPSEEK_BASE_URL'}
 
 
+class BeforeDispatchError(ValueError):
+    """The child stopped before making any provider request."""
+
+
 def _engine_env():
     # Only the explicitly enabled provider credential enters the subprocess.
     env={k:v for k,v in os.environ.items() if k.upper() in _ENV_ALLOWED}
@@ -30,13 +34,13 @@ def engine_timeout(output_limit):
 def run(check_live,output_limit=512,*,evidence,timeout_seconds=None,language=None,blind_eval=False):
     timeout_seconds=timeout_seconds or engine_timeout(output_limit)
     if not 0<timeout_seconds<=engine_timeout(4096):
-        raise ValueError('ENGINE_INVALID_LIMIT')
+        raise BeforeDispatchError('ENGINE_INVALID_LIMIT')
     from live_model_budget import require_enabled
     require_enabled()
     if evidence is None:
-        raise ValueError('ENGINE_EVIDENCE_REQUIRED')
+        raise BeforeDispatchError('ENGINE_EVIDENCE_REQUIRED')
     if not check_live():
-        raise ValueError('ANALYSIS_STOPPED')
+        raise BeforeDispatchError('ANALYSIS_STOPPED')
     script=Path(__file__).with_name(ENGINE_SCRIPT)
     env=_engine_env()
     flags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
@@ -49,12 +53,14 @@ def run(check_live,output_limit=512,*,evidence,timeout_seconds=None,language=Non
         cmd.append(language if language in ('zh','en') else '')
         if blind_eval:
             cmd.append('blind')
+    marker = path.with_suffix('.sent')
+    env['QUANTAI_DISPATCH_MARKER'] = str(marker)
     try:
         process=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                                  env=env,creationflags=flags)
-    except BaseException:
+    except Exception as error:
         directory.cleanup()
-        raise
+        raise BeforeDispatchError('ENGINE_CONTRACT_FAILED') from error
     deadline=time.monotonic()+timeout_seconds
     try:
         while True:
@@ -76,6 +82,14 @@ def run(check_live,output_limit=512,*,evidence,timeout_seconds=None,language=Non
             or not result.get('events') or result['events'][-1]['type']!='turn.completed'):
             raise ValueError('ENGINE_CONTRACT_FAILED')
         return result
+    except Exception as error:
+        # Wait for exit first so a cancellation cannot race the dispatch marker.
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+        if not marker.exists():
+            raise BeforeDispatchError(str(error)) from error
+        raise
     finally:
         if process.poll() is None:
             process.kill()
@@ -94,28 +108,30 @@ def run_multi_agent(
     """Run TradingAgents with activated specialist agents (`equity/macro/quant/risk`)
     and local read-only PIT data tool providers (zero direct third-party data calls)."""
     if not isinstance(evidence, dict):
-        raise ValueError('ENGINE_EVIDENCE_REQUIRED')
+        raise BeforeDispatchError('ENGINE_EVIDENCE_REQUIRED')
     if not 0 < timeout_seconds <= 60 or not 2 <= max_calls <= 10:
-        raise ValueError('ENGINE_INVALID_LIMIT')
+        raise BeforeDispatchError('ENGINE_INVALID_LIMIT')
     mode = 'deepseek_multi'
     from live_model_budget import require_enabled
     require_enabled()
     if not check_live():
-        raise ValueError('ANALYSIS_STOPPED')
+        raise BeforeDispatchError('ANALYSIS_STOPPED')
     script = Path(__file__).with_name('tradingagents_multi.mjs')
     env = _engine_env()
     flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     directory = tempfile.TemporaryDirectory(prefix='quantai-multi-agent-')
     path = Path(directory.name) / 'evidence.json'
     path.write_text(json.dumps(evidence, sort_keys=True, separators=(',', ':'), allow_nan=False), encoding='utf-8')
+    marker = path.with_suffix('.sent')
+    env['QUANTAI_DISPATCH_MARKER'] = str(marker)
     try:
         process = subprocess.Popen(
             ['node', str(script), str(output_limit), mode, str(path), str(max_calls)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, creationflags=flags,
         )
-    except BaseException:
+    except Exception as error:
         directory.cleanup()
-        raise
+        raise BeforeDispatchError('ENGINE_CONTRACT_FAILED') from error
     deadline = time.monotonic() + timeout_seconds
     try:
         while True:
@@ -144,6 +160,14 @@ def run_multi_agent(
         if 'DSML' in str(result.get('answer') or ''):
             raise ValueError('MULTI_AGENT_TOOL_MARKUP_LEAK')
         return result
+    except Exception as error:
+        # Wait for exit first so a cancellation cannot race the dispatch marker.
+        if process.poll() is None:
+            process.kill()
+            process.communicate()
+        if not marker.exists():
+            raise BeforeDispatchError(str(error)) from error
+        raise
     finally:
         if process.poll() is None:
             process.kill()

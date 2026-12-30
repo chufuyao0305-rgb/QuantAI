@@ -3,8 +3,8 @@ import {Alert,Button,Popconfirm,Spin} from 'antd'
 import {useTranslation} from 'react-i18next'
 import {ReportViewer} from './Reports'
 import type {Api} from './Watchlists'
-export const researchTaskZh={researchTasks:'我的研究任务',researchTasksHint:'最近20项研究任务；完成报告可在研究报告区域查看。',researchTasksEmpty:'暂无研究任务',researchCancelAsk:'取消此研究任务？',researchCancel:'取消研究任务'}
-export const researchTaskEn:Record<keyof typeof researchTaskZh,string>={researchTasks:'My research tasks',researchTasksHint:'Latest 20 research tasks. Completed reports are available in Research reports.',researchTasksEmpty:'No research tasks',researchCancelAsk:'Cancel this research task?',researchCancel:'Cancel research task'}
+export const researchTaskZh={researchTasks:'我的研究任务',researchTasksHint:'最近20项研究任务；完成报告可在研究报告区域查看。',researchTasksEmpty:'暂无研究任务',researchCancelAsk:'取消此研究任务？',researchCancel:'取消研究任务',TASK_NOT_CANCELLABLE:'任务当前状态无法取消。',TASK_FAILED:'任务执行失败，请查看任务详情。'}
+export const researchTaskEn:Record<keyof typeof researchTaskZh,string>={researchTasks:'My research tasks',researchTasksHint:'Latest 20 research tasks. Completed reports are available in Research reports.',researchTasksEmpty:'No research tasks',researchCancelAsk:'Cancel this research task?',researchCancel:'Cancel research task',TASK_NOT_CANCELLABLE:'The task cannot be cancelled in its current state.',TASK_FAILED:'The task failed. Open task details.'}
 type Task={task_id:string;status:string;can_cancel:boolean;error_code:string|null}
 export default function ResearchTasks({api,onExpired}:{api:Api;onExpired:()=>void}){
  const {t}=useTranslation();const [items,setItems]=useState<Task[]>();const [error,setError]=useState(false);const [revision,refresh]=useState(0);const [busy,setBusy]=useState(false);const [reportId,setReportId]=useState<string>()

@@ -63,6 +63,7 @@ export function useMenus(): MenuProps['items'] {
         children: [
           { key: '/ai-research/desk', label: t('nav.aiDesk'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/new', label: t('nav.aiNew'), anyOf: ['analyses.submit'] },
+          { key: '/ai-research/compare', label: t('nav.aiCompare'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/archive', label: t('nav.aiArchive'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/tracking', label: t('nav.aiTracking'), anyOf: ['analyses.submit'] },
           { key: '/ai-research/runs', label: t('nav.aiRuns'), anyOf: ['analyses.submit'] },

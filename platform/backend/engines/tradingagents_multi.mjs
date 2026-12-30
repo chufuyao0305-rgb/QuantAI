@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -293,6 +293,7 @@ function deepseekMultiTransport() {
         ...flattenToolHistory(request.messages),
         { role: 'user', content: 'Tool use is now closed. Using only the tool results above, write the final answer in plain prose. Do not request or write any tool call.' },
       ] : request.messages;
+      if (process.env.QUANTAI_DISPATCH_MARKER) writeFileSync(process.env.QUANTAI_DISPATCH_MARKER, '1');
       return nativeFetch(input, {
         method: 'POST',
         redirect: 'error',
@@ -344,7 +345,7 @@ const question =
   `as of ${evidence.as_of || 'latest available date'}. Use the local PIT data tools (quote, price_history, statements, technicals, news). ` +
   `Pass this instrument to the price tools exactly as written (${engineKey(evidence.instrument) || 'the key above'}); if unsure of a key, call find_instrument first. ` +
   `and delegate to specialist agents (quant, equity, risk) where helpful. Cite exact YYYY-MM-DD dates from tool outputs. ` +
-  `Distinguish observations, interpretations, risks, and uncertainties. Do not invent numbers or recommend trades.`;
+  `Distinguish observations, interpretations, risks, and uncertainties. Do not invent numbers or recommend trades. End with a separate final JSON line {"stance":"unknown"}. Use bullish, bearish or neutral only for an explicit overall assessment supported by evidence, otherwise unknown.`;
 
 const watchdog = setTimeout(() => process.exit(2), 55000);
 try {
@@ -360,7 +361,7 @@ try {
   assert.equal(unexpectedNetwork, 0);
 
   const delegated = events
-    .filter(e => e.event.type === 'agent.started' || e.event.type === 'tool.started')
+    .filter(e => ['agent.started', 'tool.started', 'tool.called'].includes(e.event.type))
     .map(e => ({ seq: e.seq, type: e.event.type, agent: e.event.agent, tool: e.event.tool || e.event.name }));
   const activeAgents = [...new Set(events
     .filter(e => e.event.type === 'agent.started' && e.event.agent)
@@ -368,6 +369,108 @@ try {
   const activeSkills = [...new Set(events
     .filter(e => e.event.type === 'skill.started' && e.event.skill)
     .map(e => String(e.event.skill)))];
+  const clip = (value, limit) => {
+    const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+    return text.length > limit ? `${text.slice(0, limit)}…` : text;
+  };
+  const mainRun = events.find(e => e.event.type === 'agent.started' && e.event.agent === 'main')?.run || null;
+  const agentOrder = [];
+  const agentByRun = new Map();
+  const toolOrder = [];
+  const toolByCall = new Map();
+  const eventTrace = [];
+  for (const envelope of events) {
+    const ev = envelope.event || {};
+    if (ev.type === 'model.text.delta' || ev.type === 'model.reasoning.delta') continue;
+    const summary = { seq: envelope.seq, type: ev.type };
+    if (ev.type === 'agent.started' && ev.agent) summary.agent = String(ev.agent);
+    if (ev.type === 'agent.started' && ev.label) summary.label = String(ev.label);
+    if (ev.type === 'tool.called') {
+      if (ev.name) summary.tool = String(ev.name);
+      if (ev.call) summary.call = String(ev.call);
+    }
+    if (ev.type === 'agent.completed') summary.status = 'completed';
+    else if (ev.type === 'agent.capped') summary.status = 'capped';
+    else if (ev.type === 'agent.failed') summary.status = 'failed';
+    else if (ev.type === 'tool.completed') summary.tool_status = 'completed';
+    else if (ev.type === 'tool.failed') summary.tool_status = 'failed';
+    if (ev.type === 'usage.updated' && ev.usage) summary.usage = ev.usage;
+    eventTrace.push(summary);
+
+    if (ev.type === 'agent.started') {
+      const run = String(envelope.run || `seq:${envelope.seq}`);
+      if (!agentByRun.has(run)) {
+        const entry = {
+          seq: envelope.seq, run, agent: String(ev.agent || ''),
+          label: ev.label ? String(ev.label) : null,
+          tier: ev.tier ? String(ev.tier) : null, status: 'started',
+        };
+        agentByRun.set(run, entry);
+        agentOrder.push(entry);
+      }
+    } else if (['agent.completed', 'agent.capped', 'agent.failed'].includes(ev.type)) {
+      const run = String(envelope.run || '');
+      const entry = agentByRun.get(run);
+      if (entry) {
+        entry.status = ev.type === 'agent.completed' ? 'completed'
+          : ev.type === 'agent.capped' ? 'capped' : 'failed';
+        entry.last_seq = envelope.seq;
+        if (ev.type === 'agent.completed' && run !== mainRun && ev.report) {
+          entry.report_excerpt = clip(ev.report, 400);
+        }
+        if (ev.type === 'agent.capped' && ev.report) {
+          entry.report_excerpt = clip(ev.report, 400);
+        }
+        if (ev.type === 'agent.failed' && ev.error) {
+          entry.error = clip(ev.error.message || ev.error.kind || 'failed', 160);
+        }
+      }
+    } else if (ev.type === 'tool.called') {
+      const key = String(ev.call || `seq:${envelope.seq}`);
+      if (!toolByCall.has(key)) {
+        const entry = {
+          seq: envelope.seq, call: key, name: String(ev.name || ''),
+          label: ev.label ? String(ev.label) : null,
+          kind: ev.kind ? String(ev.kind) : null,
+          run: envelope.run ? String(envelope.run) : null,
+          status: 'called',
+        };
+        toolByCall.set(key, entry);
+        toolOrder.push(entry);
+      }
+    } else if (ev.type === 'tool.completed' || ev.type === 'tool.failed') {
+      const key = String(ev.call || '');
+      let entry = toolByCall.get(key);
+      if (!entry) {
+        entry = {
+          seq: envelope.seq, call: key || `seq:${envelope.seq}`, name: '',
+          label: null, kind: null,
+          run: envelope.run ? String(envelope.run) : null,
+          status: 'called',
+        };
+        toolByCall.set(entry.call, entry);
+        toolOrder.push(entry);
+      }
+      if (ev.type === 'tool.completed') {
+        entry.status = 'completed';
+        if (ev.evidence) entry.evidence = String(ev.evidence);
+        if (ev.asOf) entry.as_of = String(ev.asOf);
+        if (ev.source) entry.source = String(ev.source);
+        if (ev.summary) entry.summary = clip(ev.summary, 200);
+        if (ev.chars != null) entry.chars = Number(ev.chars);
+        if (ev.call) entry.call = String(ev.call);
+      } else {
+        entry.status = 'failed';
+        entry.error = clip(ev.error?.message || ev.error?.kind || 'failed', 160);
+      }
+    }
+  }
+  if (eventTrace.length > 200) {
+    const last = eventTrace[eventTrace.length - 1];
+    eventTrace.splice(199, eventTrace.length - 199, last);
+  }
+  const agentTrace = agentOrder.slice(0, 25);
+  const evidenceTrace = toolOrder.slice(0, 40);
   const availableCapabilities = ['quotes', 'priceHistory', 'technicals'];
   if (disclosures.length) availableCapabilities.push('statements');
   if (newsItems.length) availableCapabilities.push('news');
@@ -396,11 +499,13 @@ try {
     },
     tool_calls: toolAudit,
     delegation_trace: delegated,
+    agent_trace: agentTrace,
+    evidence_trace: evidenceTrace,
     answer: outcome.answer,
     usage: outcome.usage,
     transport_calls: transport.calls.count,
     external_calls: transport.calls.count,
-    events: events.map(e => ({ seq: e.seq, type: e.event.type })),
+    events: eventTrace,
   }) + '\n');
 } catch (err) {
   process.stderr.write(`MULTI_AGENT_CONTRACT_FAILED: ${err?.message || err}\n`);

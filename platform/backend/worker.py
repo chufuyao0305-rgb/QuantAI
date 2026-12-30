@@ -45,7 +45,7 @@ ALL_CONSUMER_QUEUES = ",".join(["quantai", QUEUE_IO, QUEUE_AI, QUEUE_COMPUTE])
 
 def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budget.CONTEXT_TOKENS, call_id=None, attempt=1, language=None, blind_eval=False):
     """One DeepSeek call under the shared ledger; `call_id` keys further calls of the same task."""
-    from engines.tradingagents import run
+    from engines.tradingagents import BeforeDispatchError, run
 
     live_budget.require_enabled()
     if not check_live():
@@ -60,11 +60,16 @@ def run_live(task, check_live, output_limit, evidence, *, input_limit=live_budge
     try:
         result = run(check_live, output_limit, evidence=evidence, language=language, blind_eval=blind_eval)
         with engine.begin() as db:
-            result['estimated_peak_amount'] = live_budget.settle(db, call, result['usage'], output_limit)
+            result['estimated_peak_amount'] = live_budget.settle(db, call, result['usage'], output_limit, input_limit=input_limit)
         return result
-    except Exception:
+    except BeforeDispatchError:
         with engine.begin() as db:
             live_budget.release(db, call)
+        raise
+    except Exception:
+        # The provider may already have accepted and billed the request; never drop that liability.
+        with engine.begin() as db:
+            live_budget.settle_billed(db, call, {}, output_limit, input_limit=input_limit)
         raise
 
 
@@ -74,6 +79,14 @@ def run_multi_agent(task, check_live, output_limit, evidence, *, max_calls, atte
 
     input_limit = live_budget.CONTEXT_TOKENS * max_calls
     total_output_limit = output_limit * max_calls
+    # Validate everything that fails before any provider request so no peak is held for free failures.
+    live_budget.require_enabled()
+    if not isinstance(evidence, dict):
+        raise ValueError('ENGINE_EVIDENCE_REQUIRED')
+    if not 2 <= max_calls <= 10:
+        raise ValueError('ENGINE_INVALID_LIMIT')
+    if not check_live():
+        raise ValueError('ANALYSIS_STOPPED')
     call = live_budget.attempt_call(task, attempt)
     with engine.begin() as db:
         space = db.scalar(text('SELECT workspace_id FROM tasks WHERE id=:id'), dict(id=task))
@@ -88,9 +101,14 @@ def run_multi_agent(task, check_live, output_limit, evidence, *, max_calls, atte
             result['estimated_peak_amount'] = live_budget.settle_billed(
                 db, call, result.get('usage') or {}, total_output_limit, input_limit=input_limit)
         return result
-    except Exception:
+    except tradingagents.BeforeDispatchError:
         with engine.begin() as db:
             live_budget.release(db, call)
+        raise
+    except Exception:
+        # A failed, timed-out or cancelled multi-agent turn may still have consumed provider tokens.
+        with engine.begin() as db:
+            live_budget.settle_billed(db, call, {}, total_output_limit, input_limit=input_limit)
         raise
 
 

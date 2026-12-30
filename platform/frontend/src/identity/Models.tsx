@@ -13,7 +13,13 @@ export const modelZh = {modelsTitle:'研究模型配置', modelsHint:'模型配�
  JOINT_REPLAY_MISSING:'部分候选没有相同证据的实网录制，请先用 DeepSeek 实网运行一次。',
  MULTI_AGENT_REPLAY_MISSING:'没有相同证据的多智能体实网录制，请先用 DeepSeek 实网运行一次。',
  DEEPSEEK_ENDPOINT_INVALID:'DeepSeek 端点配置无效：覆盖地址只允许本机测试替身。',
- REPLAY_RECORDING_MISSING:'回放录制不存在或不属于当前工作区。', REPLAY_INTEGRITY_FAILED:'回放录制完整性校验失败。'}
+ REPLAY_RECORDING_MISSING:'回放录制不存在或不属于当前工作区。', REPLAY_INTEGRITY_FAILED:'回放录制完整性校验失败。',
+ ANALYSIS_INPUT_MISSING:'研究输入缺失或与当前工作区不匹配，请重新选择标的、模型与截止日。', ANALYSIS_AS_OF_MISMATCH:'截止日期与所选证据快照不一致。',
+ ANALYSIS_PRECHECK_STALE:'预检已过期或预算策略已变化，请重新预检。', ANALYSIS_PRECHECK_MISMATCH:'预检后输入已变化，请重新预检。',
+ ANALYSIS_EXECUTION_MODE_UNSUPPORTED:'所选工作流不支持多智能体执行模式。', ANALYSIS_WORKFLOW_INVALID:'自定义工作流不支持改动研究重点或执行模式，请恢复默认后重试。',
+ ANALYSIS_SOURCE_CHANGED:'执行前数据源发生变化，请重新发起研究。', ANALYSIS_FAILED:'研究执行失败，请查看任务事件或稍后重试。', ANALYSIS_SUBMIT_STALE:'提交时的预检凭证已失效，请重新预检。',
+ MODEL_CONFIG_MISMATCH:'模型配置与预检时不一致，请重新预检。', ENGINE_EVIDENCE_REQUIRED:'缺少研究证据，无法启动引擎。', ENGINE_INVALID_LIMIT:'引擎参数超出允许范围。',
+ MULTI_AGENT_TOOL_MARKUP_LEAK:'多智能体输出包含未执行的工具调用标记，已拒绝。'}
 export const modelEn:Record<keyof typeof modelZh,string> = {modelsTitle:'Research model configurations',modelsHint:'Configurations can only reference DeepSeek models from the server catalog; calls are billed by actual usage within budgets. Saved configurations are immutable; create a new configuration version to change parameters.',modelsName:'Configuration name',modelsTokens:'Maximum output tokens',modelsSave:'Save configuration version',modelsEmpty:'No model configurations',modelsSaved:'Configuration version saved',modelsOffline:'Provider / model',modelsLimit:'Showing up to 50 recent configuration versions',modelsFailure:'Model configuration request failed. Refresh and retry.',modelsStatus:'Status',modelsEnabled:'Enabled',modelsDisabled:'Disabled',modelsDisable:'Disable',modelsEnable:'Re-enable',modelsDisableConfirm:'Disabled configurations cannot be used for new research prechecks or submissions. Submitted tasks and past reports are unaffected. Disable?',modelsRuns:'Research runs',modelsCreated:'Created at',modelsTotal:'Configuration versions',modelsActiveCount:'Available for new research',modelsExisting:'A configuration version with identical parameters already exists; nothing new was created.',MODEL_CONFIG_DISABLED:'This model configuration is disabled. Choose another one or ask an administrator to re-enable it.',
  modelsLegacy:'Legacy simulation (retired)', modelsLegacyHint:'Former offline simulation configuration with no real model calls. Kept only so existing reports stay traceable and cannot be re-enabled; the upgrade created a DeepSeek configuration with the same name and output limit.',
  MODEL_CONFIG_LEGACY:'Legacy simulation configurations are retired. Choose a DeepSeek configuration.',
@@ -24,7 +30,13 @@ export const modelEn:Record<keyof typeof modelZh,string> = {modelsTitle:'Researc
  JOINT_REPLAY_MISSING:'Some candidates have no live recording for identical evidence. Run once with DeepSeek live first.',
  MULTI_AGENT_REPLAY_MISSING:'No multi-agent live recording exists for identical evidence. Run once with DeepSeek live first.',
  DEEPSEEK_ENDPOINT_INVALID:'Invalid DeepSeek endpoint: overrides are only allowed for the local test double.',
- REPLAY_RECORDING_MISSING:'The replay recording is missing or belongs to another workspace.', REPLAY_INTEGRITY_FAILED:'Replay recording integrity check failed.'}
+ REPLAY_RECORDING_MISSING:'The replay recording is missing or belongs to another workspace.', REPLAY_INTEGRITY_FAILED:'Replay recording integrity check failed.',
+ ANALYSIS_INPUT_MISSING:'Research inputs are missing or do not match this workspace. Re-select the instrument, model and cutoff.', ANALYSIS_AS_OF_MISMATCH:'The cutoff date does not match the selected evidence snapshot.',
+ ANALYSIS_PRECHECK_STALE:'The precheck expired or the budget policy changed. Precheck again.', ANALYSIS_PRECHECK_MISMATCH:'Inputs changed after precheck. Precheck again.',
+ ANALYSIS_EXECUTION_MODE_UNSUPPORTED:'The selected workflow does not support multi-agent execution.', ANALYSIS_WORKFLOW_INVALID:'This custom workflow does not allow changing the research focus or execution mode. Restore defaults and retry.',
+ ANALYSIS_SOURCE_CHANGED:'The data source changed before execution. Start a new research run.', ANALYSIS_FAILED:'Research execution failed. Inspect task events or retry later.', ANALYSIS_SUBMIT_STALE:'The precheck token expired at submission. Precheck again.',
+ MODEL_CONFIG_MISMATCH:'The model configuration differs from the precheck. Precheck again.', ENGINE_EVIDENCE_REQUIRED:'Evidence is missing; the engine cannot start.', ENGINE_INVALID_LIMIT:'Engine parameters are outside the allowed range.',
+ MULTI_AGENT_TOOL_MARKUP_LEAK:'Multi-agent output contained unexecuted tool-call markup and was rejected.'}
 type Model = {id:string;name:string;provider:string;model:string;max_output_tokens:number;input_hash:string;legacy?:boolean}
 export default function Models({api,onExpired,canManage}:{api:Api;onExpired:()=>void;canManage:boolean}) {
  const {t}=useTranslation()
