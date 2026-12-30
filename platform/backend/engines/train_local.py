@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 import feature_library as fl
+import research_features as research
 import qlib_pipeline as pipeline
 from feature_contract import FACTOR_VERSION, FEATURES as CONTRACT_FEATURES
 from qlib_pipeline import encoded, sha256
@@ -79,7 +80,7 @@ def _oos_ic_metrics(scores: pd.Series, targets: pd.Series) -> dict:
     )
 
 
-def _combined_oos(windows):
+def _joined_oos(windows):
     # Ordered rolling splits: retain the latest fitted window for each whole session.
     frames = []
     seen = set()
@@ -88,8 +89,23 @@ def _combined_oos(windows):
         dates = frame.index.get_level_values('datetime')
         frames.append(frame[~dates.isin(seen)])
         seen.update(dates)
-    joined = pd.concat(frames).sort_index()
+    return pd.concat(frames).sort_index()
+
+
+def _combined_oos(windows):
+    joined = _joined_oos(windows)
     return _oos_ic_metrics(joined['score'], joined['realized_return'])
+
+
+def regime_report(windows, bars):
+    # Classify with information available by the signal close, never the next session's return.
+    joined = _joined_oos(windows)
+    close = bars.close.unstack('instrument').sort_index()
+    trailing = close.pct_change(periods=20, fill_method=None).mean(axis=1)
+    trend = joined.index.get_level_values('datetime').map(trailing)
+    masks = {'up':trend > .03, 'down':trend < -.03, 'flat':(trend >= -.03) & (trend <= .03)}
+    return {k:_oos_ic_metrics(joined.loc[mask,'score'], joined.loc[mask,'realized_return'])
+            for k, mask in masks.items()}
 
 
 def fit_predict(features, targets, selected, run_dir, params, model_type='lightgbm'):
@@ -228,11 +244,45 @@ def make_fixture(securities, sessions, seed):
     return pd.DataFrame(rows)
 
 
+def tune(features, targets, selected, directory, params, model_type):
+    # Restrict both dataframes to train + validation before any trial is run.
+    train, valid = selected['train'], selected['valid']
+    available = train.append(valid)
+    x, y = features.loc[available], targets.loc[available]
+    key, values = {
+        'ridge': ('alpha', [1., 0.1, 10.]),
+        'mlp': ('learning_rate', [params['learning_rate'], .001, .01]),
+        'lightgbm': ('num_leaves', [params['num_leaves'], 4, 12]),
+    }[model_type]
+    trials = []
+    for number, value in enumerate(dict.fromkeys(values)):
+        path = directory / f'trial-{number}'
+        path.mkdir(parents=True)
+        try:
+            score, *_ = fit_predict(x, y, dict(train=train, valid=valid, test=valid),
+                                    path, {**params, key:value}, model_type)
+        except AssertionError as error:
+            if str(error) != 'MODEL_SCORE_COVERAGE_INVALID':
+                raise
+            trials.append(dict(value=value, days=0, rank_ic_mean=None))
+            continue
+        trials.append(dict(value=value, **_oos_ic_metrics(score, y)))
+    eligible = [r for r in trials if r['rank_ic_mean'] is not None and r['days'] >= 3]
+    if not eligible:
+        raise ValueError('NO_ELIGIBLE_TRIAL')
+    winner = max(eligible, key=lambda r:r['rank_ic_mean'])
+    return dict(parameter=key, selected=winner['value'], trials=trials, metric='validation_rank_ic')
+
+
 def _run_window(features, targets, label_dates, bars, cal, version, feature_version, params,
-                output, segment_idx, window_index, warmup=3, model_type='lightgbm'):
+                output, segment_idx, window_index, warmup=3, model_type='lightgbm', optimize=False):
     segments = {name: (cal[idx[0]], cal[idx[1]]) for name, idx in segment_idx.items()}
     selected, purged = fl.split_rows(features, label_dates, cal, segments, warmup=warmup)
     validate_selected(features, label_dates, cal, segments, selected, warmup=warmup)
+    tuning = None
+    if optimize:
+        tuning = tune(features, targets, selected, output / f'window-{window_index}', params, model_type)
+        params = {**params, tuning['parameter']: tuning['selected']}
     attempts = []
     artifacts = {}
     oos_metrics = {}
@@ -289,7 +339,7 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
     for name in ('preprocessing.json', 'positions.json'):
         if (run_dir / 'run-1' / name).read_bytes() != (run_dir / 'run-2' / name).read_bytes():
             raise ValueError('ARTIFACT_REPLAY_MISMATCH')
-    return dict(index=window_index, segments=segment_idx, selected=selected, purged=purged,
+    return dict(index=window_index, tuning=tuning, segments=segment_idx, selected=selected, purged=purged,
                 attempts=attempts, artifacts=artifacts, oos_metrics=oos_metrics,
                 feature_importance=top_importance, _evaluation=frozen_eval)
 
@@ -316,23 +366,26 @@ def run(output, config):
     else:
         frame = make_fixture(securities, sessions, seed)
     snapshot, manifest, bars, cal = pipeline.load_snapshot(output, 'm3a-training', frame, allow_cn=is_pit_real)
-    features, targets, label_dates, warmup = fl.build_feature_matrix(
-        bars, cal, feature_set=feature_set, custom_expressions=custom_expressions
-    )
-    if feature_set == 'basic_4' and not custom_expressions:
-        feature_version = _digest(encoded(list(FEATURES.items()))).hexdigest()
-        feature_desc = FEATURES
-    else:
-        feature_version = _digest(encoded(dict(
-            feature_set=feature_set,
-            features=list(features.columns),
-            custom_expressions=custom_expressions or {},
-        ))).hexdigest()
-        feature_desc = {c: (custom_expressions.get(c.removeprefix('custom_')) if custom_expressions and c.startswith('custom_') else f'{feature_set}:{c}')
-                        for c in features.columns}
+    if config.get('candidates'):
+        ordered = bars.reorder_levels(['datetime','instrument']).sort_index().astype('float64')
+        returns = ordered.close / ordered.open - 1
+        config['mining'] = research.mine(bars, cal, returns.groupby(level='instrument').shift(-1),
+                                         config, _oos_ic_metrics)
+    features, targets, label_dates, warmup = research.build(bars, cal, config)
+    feature_version = research.version(features, config)
+    feature_desc = dict(FEATURES) if feature_set == 'basic_4' else {}
+    for column in features.columns:
+        if column not in feature_desc:
+            feature_desc[column] = (custom_expressions or {}).get(column.removeprefix('custom_'), f'{feature_set}:{column}')
+    if config.get('mining'):
+        feature_desc['mined_' + config['mining']['winner']] = config['mining']['expression']
+    composite = {k:v for k,v in (config.get('composite') or {}).items() if k!='frozen'}
+    if composite:
+        feature_desc['research_composite'] = json.dumps(composite, sort_keys=True)
     version = manifest['version']
     windows = [_run_window(features, targets, label_dates, bars, cal, version, feature_version,
-                           params, output, segment_idx, i, warmup=warmup, model_type=model_type)
+                           params, output, segment_idx, i, warmup=warmup, model_type=model_type,
+                           optimize=config.get('optimize', False))
                for i, segment_idx in enumerate(config['segments'])]
     pipeline.verify_snapshot(snapshot)
     frozen_bars = pd.read_parquet(snapshot / 'bars.parquet')
@@ -341,7 +394,7 @@ def run(output, config):
     input_snapshot = dict(manifest=manifest, bars=json.loads(frozen_bars.to_json(orient='records', double_precision=15)))
     import importlib.metadata
     import platform
-    summary = dict(combined_oos=_combined_oos(windows), engine='Qlib',
+    summary = dict(regimes=regime_report(windows, bars), mining=config.get('mining'), composite=composite or None, combined_oos=_combined_oos(windows), engine='Qlib',
                    mode='point_in_time' if is_pit_real else 'exploratory',
                    synthetic=not is_pit_real,
                    external_calls=0,
@@ -367,7 +420,7 @@ def run(output, config):
                    python=platform.python_version(),
                    risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'] if is_pit_real else ['SYNTHETIC_ONLY', 'STRICT_UNAVAILABLE'],
                    uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'],
-                   windows=[dict(index=w['index'], segments=w['segments'],
+                   windows=[dict(index=w['index'], tuning=w['tuning'], segments=w['segments'],
                                  rows={name: int(len(w['selected'][name])) for name in ('train', 'valid', 'test')},
                                  purged_rows=w['purged'], attempts=w['attempts'],
                                  oos_metrics=w['oos_metrics'],

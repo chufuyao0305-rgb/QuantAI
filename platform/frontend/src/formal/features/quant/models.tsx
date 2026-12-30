@@ -1,3 +1,4 @@
+import { ModelReview, StageTags, type ReviewInfo } from './model-review'
 import { useTranslation } from 'react-i18next'
 import { useFormal } from '../../context'
 import { useLoad, Panel, Loadable, KpiRow, KpiCard } from '../../kit'
@@ -34,9 +35,9 @@ function downloadJson(name: string, payload: unknown) {
 /* ------------------------------------------------------------------ */
 /* 量化研究：模型登记与预测登记                                         */
 /* ------------------------------------------------------------------ */
-type Lineage = {dataset_name?:string; synthetic?:boolean; model_type?:string; feature_set?:string; oos_metrics?:{rank_ic_mean:number|null}}
+type Lineage = {project?:string;dataset_name?:string; synthetic?:boolean; model_type?:string; feature_set?:string; oos_metrics?:{rank_ic_mean:number|null}}
 type Score = {date:string; instrument:string; score:number; available_at:string}
-type RegisteredModel = { lineage?:Lineage; id: string; training_task_id: string; artifact_sha256: string; created_at: string }
+type RegisteredModel = ReviewInfo & { lineage?:Lineage; id: string; training_task_id: string; artifact_sha256: string; created_at: string }
 
 type RegisteredPrediction = { lineage?:Lineage; id: string; model_id: string; artifact_sha256: string; as_of: string; created_at: string }
 
@@ -79,6 +80,7 @@ export function QuantModelsPage({signals=false}:{signals?:boolean}) {
   const [view, setView] = useState<PredictionReport>()
   const keys = useRef(new Map<string, string>())
 
+  useAutoReload(models.reload, !signals && !!models.data?.items.some(r=>r.monitor?.enabled && ['pending','checking'].includes(r.monitor.status)), 10000)
   const runItems = runs.data?.items ?? []
   const active = runItems.some((r) => ['queued', 'running', 'cancel_requested'].includes(r.status))
   useAutoReload(runs.reload, active, 3000)
@@ -134,16 +136,21 @@ export function QuantModelsPage({signals=false}:{signals?:boolean}) {
     >
       {!signals && <Guard perm="ml_models.read">
         <Panel title={t('modelsRegTitle')} flush testId="quant-models-panel">
-          <Loadable loading={models.loading} error={models.error} reload={models.reload}>
+          <Loadable loading={models.loading && !models.data} error={models.error} reload={models.reload}>
             <Table<RegisteredModel>
               className="qa-table"
               scroll={{x:1080}}
               rowKey="id"
               size="small"
+              loading={models.loading}
               dataSource={models.data?.items ?? []}
+              expandable={{expandedRowRender:r=><ModelReview key={r.id+r.review.version} row={r} reload={models.reload}/>}}
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
               locale={{ emptyText: t('modelsRegEmpty') }}
               columns={[
+                {title:zh?'评审与漂移 · 展开查看':'Review & drift · expand',width:220,render:(_,r)=><StageTags row={r}/>},
+
+                {title:zh?'研究项目':'Project',render:(_,r)=>r.lineage?.project??'—'},
                 {title:tn('nav.quantData'),render:(_,r)=><>{r.lineage?.dataset_name} <Tag>{source(r.lineage?.synthetic)}</Tag></>},
                 {title:zh?'模型 / 特征':'Model / features',render:(_,r)=>[r.lineage?.model_type,r.lineage?.feature_set].filter(Boolean).join(' / ') || '—'},
                 {title:'Rank IC',render:(_,r)=>r.lineage?.oos_metrics?.rank_ic_mean ?? '—'},
@@ -208,6 +215,7 @@ export function QuantModelsPage({signals=false}:{signals?:boolean}) {
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
               locale={{ emptyText: t('predsRegEmpty') }}
               columns={[
+                {title:zh?'研究项目':'Project',render:(_,r)=>r.lineage?.project??'—'},
                 {title:tn('nav.quantData'),render:(_,r)=><>{r.lineage?.dataset_name} <Tag>{source(r.lineage?.synthetic)}</Tag></>},
                 {title:zh?'模型 / 特征':'Model / features',render:(_,r)=>[r.lineage?.model_type,r.lineage?.feature_set].filter(Boolean).join(' / ') || '—'},
                 {title:'Rank IC',render:(_,r)=>r.lineage?.oos_metrics?.rank_ic_mean ?? '—'},

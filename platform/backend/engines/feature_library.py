@@ -189,6 +189,7 @@ def build_feature_matrix(
     *,
     feature_set: str = 'basic_4',
     custom_expressions: dict[str, str] | None = None,
+    fit_sessions: int | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, pd.DatetimeIndex, int]:
     """Build `(features, targets, label_dates, warmup_sessions)` for `basic_4`, `alpha36`, or `alpha158`."""
     ordered = bars.reorder_levels(['datetime', 'instrument']).sort_index().astype('float64')
@@ -206,7 +207,7 @@ def build_feature_matrix(
         features = _alpha158_features(ordered, windows=(5, 10))
         warmup = 10
     elif feature_set == 'alpha158':
-        avail = len(sessions)
+        avail = fit_sessions or len(sessions)
         windows = tuple(w for w in (5, 10, 20, 30, 60) if w <= max(avail // 3, 5)) or (5,)
         features = _alpha158_features(ordered, windows=windows)
         warmup = max(windows)

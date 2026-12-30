@@ -438,6 +438,9 @@ def execute(self, task_id, attempt):
                           feature_set=row.config.get('feature_set', 'basic_4'),
                           model_type=row.config.get('model_type', 'lightgbm'),
                           segments=row.config['segments'], params=row.config['params'])
+            for key in ('optimize', 'candidates', 'composite'):
+                if key in row.config:
+                    config[key] = row.config[key]
             if row.config.get('custom_expressions'):
                 config['custom_expressions'] = row.config['custom_expressions']
             if bars_rows is not None:
@@ -572,6 +575,8 @@ def dispatch(publish=publish_task):
 if __name__ == "__main__":
     import task_schedules
 
+    import model_monitors
+    model_monitors.start(engine)
     coordinator_instance=__import__("uuid").uuid4()
     while True:
         try:

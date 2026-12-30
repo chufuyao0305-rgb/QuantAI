@@ -11,7 +11,7 @@ def test_overlapping_windows_and_signal_history(client, monkeypatch):
         name='Overlap', kind='synthetic_multi', config=dict(securities=6, sessions=50, seed=17)
     )).json()['data']
     response = client.post('/api/v1/trainings', headers={'Idempotency-Key': str(uuid4())}, json=dict(
-        dataset_id=dataset['id'], model_type='ridge',
+        dataset_id=dataset['id'], project='Alpha group', model_type='ridge',
         rolling=dict(window_size=30, step=3, num_windows=2)))
     assert response.status_code == 202, response.text
     task = response.json()['data']['task_id']
@@ -33,3 +33,82 @@ def test_overlapping_windows_and_signal_history(client, monkeypatch):
         count += w['oos_metrics']['days']
     assert result['combined_oos']['days'] == len(dates) < count
     assert client.get(f'/api/v1/predictions/{uuid4()}/scores').status_code == 404
+
+    assert result['lineage']['project'] == 'Alpha group'
+    model = result['model_id']
+    path = f'/api/v1/models/{model}/review'
+    assert client.post(path, json=dict(version=0, stage='paper', reason='skip')).status_code == 409
+    change = dict(version=0, stage='review', reason='independent review')
+    assert client.post(path, json=change).json()['data']['version'] == 1
+    assert client.post(path, json=change).status_code == 409
+    registered = next(m for m in client.get('/api/v1/models').json()['data']['items'] if m['id']==model)
+    assert registered['review']['events'][0]['reason'] == change['reason']
+    assert registered['drift']['status'] == 'insufficient'
+    assert client.post(path, json=dict(version=1, stage='retired', reason='done')).status_code == 200
+    assert client.post(path, json=dict(version=2, stage='review', reason='retry')).status_code == 409
+    report = client.post(f'/api/v1/trainings/{task}/diagnose', json={}).json()['data']
+    assert 'synthetic' in report['flags'] and report['note'] is None
+    assert client.put('/api/v1/budgets', json=dict(monthly_limit='50', concurrency=2, expected_version=0)).status_code == 200
+    ai = client.post(f'/api/v1/trainings/{task}/diagnose', json={'mode':'live'})
+    assert ai.status_code == 200 and ai.json()['data']['note'], ai.text
+    response = client.post('/api/v1/datasets/'+dataset['id']+'/factor-eval',
+                           json=dict(weights=dict(return_1=-1, return_5=2)))
+    assert response.json()['data']['factors'][-1]['name'] == 'composite'
+
+
+def test_factor_matrix_and_neutralization():
+    import factor_eval as f
+    import pytest
+    from math import log
+    bars = f._synthetic_bars(8, 40, 17)
+    caps = [dict(instrument_id=b['instrument_id'], date=b['date'],
+                 market_cap=1+int(b['instrument_id'][-1])) for b in bars]
+    options = f.FactorEvalRequest(weights={'return_1':-1, 'return_5':2}, size=True, caps=caps)
+    report = f.evaluate_bars(bars, options=options)
+    matrix = report['correlations']
+    assert matrix['return_1']['return_1']['mean'] == 1
+    assert matrix['return_1']['composite'] == matrix['composite']['return_1']
+    assert report['factors'][-1]['observations'] == 34
+    with pytest.raises(ValueError):
+        f.FactorEvalRequest(size=True, caps=caps[:1]*2)
+    with pytest.raises(ValueError, match='INSUFFICIENT_EXPOSURES'):
+        f.evaluate_bars(bars, options=f.FactorEvalRequest(size=True, caps=caps[:1]))
+    groups = {i:i//4 for i in range(8)}
+    size = {i:log(i+1) for i in groups}
+    residuals = f._residuals({i:i*i for i in groups}, groups, size)
+    assert len(residuals) == 8
+    assert abs(sum(residuals[i]*size[i] for i in groups)) < 1e-10
+    for group in (0, 1):
+        assert abs(sum(v for i,v in residuals.items() if groups[i]==group)) < 1e-10
+
+
+def test_drift_sign_change():
+    from model_research import drift
+    rows = [dict(datetime=str(day), score=i, realized_return=i if day<5 else -i)
+            for day in range(10) for i in range(4)]
+    assert drift(rows)['status'] == 'review'
+    assert drift(rows[:-4])['status'] == 'insufficient'
+
+
+def test_control_study_replay(client):
+    sign_in(client)
+    ds = client.post('/api/v1/datasets', json=dict(
+        name='Control', kind='synthetic_multi', config=dict(securities=6,sessions=50,seed=17)
+    )).json()['data']
+    config = dict(dataset_id=ds['id'], project='research', model_type='ridge',
+                  rolling=dict(window_size=30, step=3, num_windows=2))
+    key = str(uuid4())
+
+    def submit(controls):
+        return client.post('/api/v1/training-studies', headers={'Idempotency-Key': key},
+                           json=dict(training=config, controls=controls))
+
+    assert submit(['ridge']).status_code == 422
+    first = submit(['mlp','lightgbm'])
+    assert first.status_code == 202, first.text
+    second = submit(['lightgbm','mlp'])
+    assert second.status_code == 200
+    assert [x['task_id'] for x in first.json()['data']['items']] == [
+        x['task_id'] for x in second.json()['data']['items']]
+    assert submit(['mlp']).status_code == 409
+    assert len(client.get('/api/v1/trainings').json()['data']['items']) == 3

@@ -2,6 +2,9 @@
 from fastapi import APIRouter
 from api_core import *  # noqa: F401,F403
 import lake_research
+import model_research
+import factor_discovery
+import model_monitors
 
 router = APIRouter()
 
@@ -301,13 +304,25 @@ def evaluate_dataset_factors(req: Request, dataset_id: UUID, body: dict | None =
     def run_eval(db, space, user):
         try:
             result = factor_eval.evaluate_dataset(
-                db, space, str(dataset_id), horizon=parsed.horizon, quantiles=parsed.quantiles)
+                db, space, str(dataset_id), horizon=parsed.horizon, quantiles=parsed.quantiles, options=parsed)
         except ValueError as error:
             code = str(error)
             status = 404 if code in ('DATASET_MISSING', 'PIT_DATASET_MISSING') else 422
             return reply(req, status=status, code=code)
         return reply(req, result)
     return authenticated(req, 'factor_eval', task_handler=run_eval, permission='datasets.read')
+
+@router.post('/api/v1/factor-discovery')
+def discover_factors(req: Request, body: factor_discovery.Discovery):
+    def run(db, space, user):
+        try:
+            data = factor_discovery.propose(db, space, user, body)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        audit(db, req, 'factor_discovery', user, space)
+        return reply(req, data)
+    return authenticated(req, 'factor_discovery', task_handler=run, permission='trainings.submit')
+
 
 @router.post('/api/v1/trainings')
 def submit_training(req: Request, body: trainings.Training, idempotency_key: UUID = Header()):
@@ -319,6 +334,31 @@ def submit_training(req: Request, body: trainings.Training, idempotency_key: UUI
         if created: audit(db, req, 'training_submit', user, space)
         return reply(req, tasks.read(db, space, user, task)[0], 202 if created else 200)
     return authenticated(req, 'training_submit', task_handler=submit, permission='trainings.submit')
+
+@router.post('/api/v1/training-studies')
+def submit_study(req: Request, body: trainings.Study, idempotency_key: UUID = Header()):
+    from uuid import uuid5
+
+    def run(db, space, user):
+        families = [body.training.model_type, *sorted(body.controls)]
+        study = dict(id=str(idempotency_key), models=families)
+        submitted = []
+        try:
+            with db.begin_nested():
+                for i, family in enumerate(families):
+                    config = body.training.model_copy(update={'model_type': family})
+                    task, created = trainings.submit(db, space, user, uuid5(idempotency_key, str(i)),
+                                                     config, study=study)
+                    submitted.append(dict(task_id=task, model_type=family, created=created))
+        except ValueError as error:
+            return reply(req, status=404 if str(error) == 'DATASET_MISSING' else 409, code=str(error))
+        created = any(row['created'] for row in submitted)
+        if created:
+            audit(db, req, 'training_study', user, space)
+        return reply(req, dict(items=submitted), 202 if created else 200)
+
+    return authenticated(req, 'training_study', task_handler=run, permission='trainings.submit')
+
 
 @router.get('/api/v1/trainings')
 def list_trainings(req: Request, compact: bool = False):
@@ -420,6 +460,45 @@ def ai_diagnose_lake_research(req: Request, task_id: UUID, body: dict | None = N
         audit(db, req, 'lake_research_ai_diagnose', user, space)
         return reply(req, result, 200)
     return authenticated(req, 'lake_research_ai_diagnose', task_handler=run, permission='trainings.submit')
+
+@router.post('/api/v1/trainings/{task_id}/diagnose')
+def diagnose_training(req: Request, task_id: UUID, body: dict):
+    def run(db, space, user):
+        mode = body.get('mode', 'rules')
+        if mode not in ('rules', 'live'):
+            return reply(req, status=422, code='invalid_input')
+        try:
+            data = model_research.diagnose(db, space, user, task_id, mode)
+        except ValueError as error:
+            return reply(req, status=409, code=str(error))
+        audit(db, req, 'training_diagnosis', user, space)
+        return reply(req, data)
+    return authenticated(req, 'training_diagnosis', task_handler=run, permission='trainings.submit')
+
+
+@router.post('/api/v1/models/{model_id}/monitor')
+def monitor_model(req: Request, model_id: UUID, body: model_monitors.Toggle):
+    def run(db, space, user):
+        try:
+            state = model_monitors.configure(db, space, user, model_id, body.enabled)
+        except ValueError as error:
+            return reply(req, status=404 if str(error)=='MODEL_MISSING' else 409, code=str(error))
+        audit(db, req, 'model_monitor_change', user, space)
+        return reply(req, state)
+    return authenticated(req, 'model_monitor_change', task_handler=run, permission='trainings.submit')
+
+
+@router.post('/api/v1/models/{model_id}/review')
+def review_model(req: Request, model_id: UUID, body: model_research.Review):
+    def run(db, space, user):
+        try:
+            state = model_research.review(db, space, user, model_id, body)
+        except ValueError as error:
+            return reply(req, status=404 if str(error) == 'MODEL_MISSING' else 409, code=str(error))
+        audit(db, req, 'model_review', user, space)
+        return reply(req, state)
+    return authenticated(req, 'model_review', task_handler=run, permission='trainings.submit')
+
 
 @router.get('/api/v1/models')
 def list_models(req: Request):

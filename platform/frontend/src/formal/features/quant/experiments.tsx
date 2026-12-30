@@ -8,6 +8,8 @@ import { ReloadOutlined } from '@ant-design/icons'
 import { Link, useSearchParams } from 'react-router-dom'
 import { errorLabel, fmtCnTime, term, useAutoReload } from '../shared'
 import { TrainingAdvancedConfig, TrainingInsightsBlock, type CustomExprRow, type FeatureImportanceItem, type FeatureSet, type ModelType, type OosMetrics } from './training-advanced'
+import { ResearchOptions, SelectionReport, readCombination, type Idea, type Mining, type Tuning } from './research-options'
+import { DiagnosisPanel } from './diagnosis'
 import { LakeResearchPanel } from './lake-research-panel'
 
 function useLabels() {
@@ -32,7 +34,8 @@ type Segments = { train: number[]; valid: number[]; test: number[] }
 type TrainingResult = {
   synthetic?: boolean
   dataset?: { id: string; name: string }
-  lineage?: { feature_set?: string; model_type?: string; label?: unknown }
+  lineage?: { mining?:Mining; project?:string; study?:{id:string}; feature_set?: string; model_type?: string; label?: unknown }
+  regimes?: Record<string,OosMetrics>
   combined_oos?: OosMetrics | null
   kind: string
   model_id: string
@@ -41,6 +44,7 @@ type TrainingResult = {
   score_semantics: string
   windows?: {
     index: number
+    tuning?:Tuning
     segments?: { test: number[] }
     metrics?: TrainingResult['metrics']
     model_id: string
@@ -70,7 +74,7 @@ function comparable(r?: TrainingResult) {
 }
 
 export function QuantExperimentsPage() {
-  const { api, onExpired, can } = useFormal()
+  const { api, onExpired, can, session } = useFormal()
   const { tn, tf, t } = useLabels()
   const zh = useTranslation().i18n.language !== 'en'
   const [query, setQuery] = useSearchParams()
@@ -79,9 +83,16 @@ export function QuantExperimentsPage() {
   const [position, setPosition] = useState(0)
   const trainings = useLoad<{ items: TrainingTask[] }>('trainings?compact=true')
   const datasets = useLoad<{ items: DatasetOption[] }>('datasets')
-  const [datasetId, setDatasetId] = useState('')
+  const [incoming]=useState(()=>readCombination(query.get('recipe'),session.workspace_id+session.user.id))
+  const [datasetId, setDatasetId] = useState(incoming?.dataset??'')
+  const [composite,setComposite]=useState(incoming?.composite)
+  const [ideas,setIdeas]=useState<Idea[]>([])
+  const [optimize,setOptimize]=useState(false)
+  const [project,setProject] = useState('')
+  const [controls,setControls] = useState<ModelType[]>([])
+  const [task,setTask] = useState('')
   const [mode, setMode] = useState<'fixed' | 'rolling'>('fixed')
-  const [segments, setSegments] = useState<Segments>(() => segmentsFor(60))
+  const [segments, setSegments] = useState<Segments>(() => segmentsFor(incoming?.sessions??60))
   const [windowSize, setWindowSize] = useState('24')
   const [step, setStep] = useState('10')
   const [numWindows, setNumWindows] = useState('2')
@@ -95,7 +106,7 @@ export function QuantExperimentsPage() {
 
   useEffect(() => {
     submitKey.current = crypto.randomUUID()
-  }, [datasetId, mode, JSON.stringify(segments), windowSize, step, numWindows, featureSet, modelType, JSON.stringify(customExprs)])
+  }, [optimize, ideas, composite, project, JSON.stringify(controls), datasetId, mode, JSON.stringify(segments), windowSize, step, numWindows, featureSet, modelType, JSON.stringify(customExprs)])
 
   const items = trainings.data?.items ?? []
   const windowResult = view?.windows?.[position]
@@ -106,6 +117,7 @@ export function QuantExperimentsPage() {
   useAutoReload(trainings.reload, active, 4000)
 
   function pickDataset(id: string) {
+    setComposite(undefined)
     setDatasetId(id)
     const sessions = datasets.data?.items.find((d) => d.id === id)?.config.sessions
     if (sessions) setSegments(segmentsFor(sessions))
@@ -122,6 +134,8 @@ export function QuantExperimentsPage() {
       }
       const body: Record<string, unknown> = {
         dataset_id: datasetId,
+        project: project.trim(), optimize, composite,
+        candidates:ideas.map(({family,window})=>({family,window})),
         feature_set: featureSet,
         model_type: modelType,
         ...(Object.keys(customMap).length > 0 ? { custom_expressions: customMap } : {}),
@@ -129,13 +143,24 @@ export function QuantExperimentsPage() {
           ? { rolling: { window_size: Number(windowSize), step: Number(step), num_windows: Number(numWindows) } }
           : { segments }),
       }
-      await api('trainings', body, submitKey.current)
+      if (controls.length) {
+        const study = await api<{items:{task_id:string}[]}>('training-studies',{training:body,controls},submitKey.current)
+        select(study.items.map(r=>r.task_id))
+      } else {
+        await api('trainings', body, submitKey.current)
+        select([])
+      }
+      setView(undefined)
       submitKey.current = crypto.randomUUID()
+      setComposite(undefined)
       setDatasetId('')
       setQuery({})
       trainings.reload()
     } catch (reason) {
       if (reason === 'expired') onExpired()
+      else if(reason==='RESEARCH_WINDOW_TOO_SHORT') setActionError(zh?'分段过短。请延长训练和验证区间，或移除长周期因子。':'Extend training and validation splits or remove long-lookback factors.')
+      else if(reason==='NEED_THREE_SECURITIES') setActionError(zh?'该研究至少需要三个标的。':'At least three securities are required.')
+      else if(reason==='INSUFFICIENT_EXPOSURES') setActionError(zh?'组合暴露覆盖不足，请核对行业和市值数据。':'Insufficient exposure coverage.')
       else setActionError(errorLabel(t, typeof reason === 'string' ? reason : '', t('trainingError')))
     } finally {
       setBusy(false)
@@ -182,6 +207,7 @@ export function QuantExperimentsPage() {
         {tab === 'lake' && <LakeResearchPanel />}
         <div hidden={tab !== 'new'}>
         <Panel title={t('trainingRun')} testId="training-form">
+          {query.has('recipe') && !incoming && <Alert type="warning" message={zh?'组合草稿已失效，请从因子检验重新导入。':'Draft expired. Import it again from factor research.'}/>}
           {datasets.error && <Alert type="error" message={datasets.error}/>}
           {datasets.data?.items.length === 0 && <Link to="/quant/datasets">{zh?'先创建研究数据集':'Create a dataset first'}</Link>}
           <p className="qa-dim formal-note">{zh ? '选择真实 PIT 数据或合成测试样本，再配置训练和验证区间。' : 'Choose a PIT or synthetic dataset and configure the splits.'}</p>
@@ -207,7 +233,7 @@ export function QuantExperimentsPage() {
               ]}
             />
             <Button type="primary" disabled={busy || !datasetId} onClick={() => void run()}>
-              {t('trainingRun')}
+              {controls.length ? (zh?'提交对照实验':'Submit study')+' × '+(controls.length+1) : t('trainingRun')}
             </Button>
           </div>
           {mode === 'rolling' ? (
@@ -256,11 +282,20 @@ export function QuantExperimentsPage() {
               ))}
             </div>
           )}
+          <div className="formal-toolbar">
+            <Input style={{width:240}} value={project} maxLength={80} disabled={busy} onChange={e=>setProject(e.target.value)}
+              placeholder={zh?'研究项目（选填）':'Research project (optional)'}/>
+            <Select<ModelType[]> mode="multiple" disabled={busy} placeholder={zh?'添加对照模型（选填）':'Add control models'} style={{minWidth:270}}
+              value={controls} onChange={setControls} options={['lightgbm','ridge','mlp'].filter(m=>m!==modelType).map(value=>({value,label:value}))}/>
+            {controls.length>0 && <Tag>{zh?'保持数据、特征和分段不变，分别训练各模型。':'Same dataset, features and splits for all models.'}</Tag>}
+          </div>
+          <ResearchOptions ideas={ideas} setIdeas={setIdeas} optimize={optimize} setOptimize={setOptimize}
+            disabled={busy} composite={composite} clear={()=>setComposite(undefined)}/>
           <TrainingAdvancedConfig
             featureSet={featureSet}
             onFeatureSet={setFeatureSet}
             modelType={modelType}
-            onModelType={setModelType}
+            onModelType={v=>{setModelType(v);setControls(old=>old.filter(m=>m!==v))}}
             customExprs={customExprs}
             onCustomExprs={setCustomExprs}
             disabled={busy}
@@ -282,6 +317,7 @@ export function QuantExperimentsPage() {
             testId="training-result"
           >
             <Alert type="warning" showIcon message={t('trainingScoreHint')} className="formal-note" />
+            <DiagnosisPanel key={task} task={task} result={view}/>
             {view.windows && view.windows.length > 1 && <>
               <h4>{zh ? '整体样本外表现 · 重叠交易日采用后一个窗口' : 'Combined OOS · latest window per session'}</h4>
               {view.combined_oos ? <TrainingInsightsBlock oosMetrics={view.combined_oos}/> :
@@ -304,6 +340,15 @@ export function QuantExperimentsPage() {
                 <span className="qa-mono qa-small">{current.prediction_id}</span>
               </Descriptions.Item>
             </Descriptions>
+            {view.regimes && <div style={{marginBlock:14}}>
+              <h4>{zh?'样本外表现 · 按信号日股票池近 20 日等权平均涨跌幅分组':'OOS by trailing 20-day mean universe return at signal close'}</h4>
+              <Space wrap>{[['down','< −3%'],['flat','−3% ~ 3%'],['up','> 3%']].map(([key,label])=>{
+                const v=view.regimes?.[key]
+                return <Tag key={key}>{label} · Rank IC {v?.rank_ic_mean??'—'} · {v?.days??0}d</Tag>
+              })}</Space>
+              <p className="qa-dim">{zh?'不足 20 日的信号不分组。分组阈值仅用于描述历史表现。':'Signals without 20 days of history are excluded. Descriptive thresholds only.'}</p>
+            </div>}
+            <SelectionReport mining={view.lineage?.mining} tuning={windowResult?.tuning}/>
             <TrainingInsightsBlock
               oosMetrics={windowResult?.oos_metrics}
               importance={windowResult?.feature_importance}
@@ -369,6 +414,10 @@ export function QuantExperimentsPage() {
                     </Link>
                   ),
                 },
+                {title:zh?'项目 / 对照组':'Project / study',render:(_,r)=><>{r.result?.lineage?.project || '—'} {r.result?.lineage?.study?.id.slice(0,8)}</>,
+                  filters:[...new Set(items.map(r=>r.result?.lineage?.project).filter((v):v is string=>!!v))].map(value=>({value,text:value})),
+                  onFilter:(v,r)=>r.result?.lineage?.project===v},
+                {title:zh?'模型':'Model',render:(_,r)=>r.result?.lineage?.model_type ?? '—'},
                 {title:tn('nav.quantData'),render:(_,r)=>r.result ? <>{r.result.dataset?.name} <Tag>{r.result.synthetic ? (zh?'合成':'Synthetic') : r.result.synthetic === false ? 'PIT' : '—'}</Tag></> : '—'},
                 {title:'Rank IC',render:(_,r)=>overall(r.result)?.rank_ic_mean ?? '—'},
                 { title: tf('ui.createdAt'), dataIndex: 'created_at', width: 170, render: (v: string) => fmtCnTime(v) },
@@ -384,7 +433,7 @@ export function QuantExperimentsPage() {
                   render: (_v, row) => (
                     <Space size={10}>
                       {row.status === 'succeeded' && row.result && (
-                        <a className="qa-link" onClick={() => {setPosition(0); setView(row.result); window.scrollTo(0,0)}}>
+                        <a className="qa-link" onClick={() => {setPosition(0); setTask(row.task_id); setView(row.result); window.scrollTo(0,0)}}>
                           {t('trainingView')}
                         </a>
                       )}

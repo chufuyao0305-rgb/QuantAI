@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 import datasets
+import factor_discovery
+import factor_eval
 
 DEFAULT_PARAMS = dict(num_boost_round=30, early_stopping_rounds=5, learning_rate=0.15,
                       num_leaves=7, min_data_in_leaf=5, num_threads=1, seed=42,
@@ -17,6 +19,10 @@ DEFAULT_PARAMS = dict(num_boost_round=30, early_stopping_rounds=5, learning_rate
 
 class Training(BaseModel, extra='forbid'):
     dataset_id: UUID
+    optimize: bool = False
+    candidates: list[factor_discovery.Idea] = Field(default_factory=list, max_length=6)
+    composite: factor_eval.FactorEvalRequest | None = None
+    project: str = Field(default="", max_length=80)
     segments: dict | None = None
     rolling: dict | None = None
     params: dict = Field(default_factory=lambda: dict(DEFAULT_PARAMS))
@@ -28,6 +34,10 @@ class Training(BaseModel, extra='forbid'):
     def check_mode(self):
         if (self.segments is None) == (self.rolling is None):
             raise ValueError('exactly one of segments or rolling is required')
+        if self.composite and not self.composite.weights:
+            raise ValueError('EMPTY_COMPOSITE')
+        if len({factor_discovery.compile_idea(i) for i in self.candidates}) != len(self.candidates):
+            raise ValueError('DUPLICATE_IDEA')
         return self
 
     @field_validator('segments')
@@ -82,6 +92,17 @@ class Training(BaseModel, extra='forbid'):
         return merged
 
 
+class Study(BaseModel, extra='forbid'):
+    training: Training
+    controls: list[Literal['lightgbm', 'ridge', 'mlp']] = Field(min_length=1, max_length=2)
+
+    @model_validator(mode='after')
+    def distinct_models(self):
+        if self.training.model_type in self.controls or len(set(self.controls)) != len(self.controls):
+            raise ValueError('duplicate model')
+        return self
+
+
 def rolling_segments(sessions, rolling):
     ws, step, n = rolling['window_size'], rolling['step'], rolling['num_windows']
     train_len = int(ws * 0.5)
@@ -99,7 +120,7 @@ def rolling_segments(sessions, rolling):
     return result
 
 
-def submit(db, space, user, key, body):
+def submit(db, space, user, key, body, *, study=None):
     dataset = datasets.get(db, space, body.dataset_id)
     if dataset is None:
         raise ValueError('DATASET_MISSING')
@@ -114,6 +135,25 @@ def submit(db, space, user, key, body):
                   factor_version=dataset['factor_version'], factor_spec=dataset['factor_spec'],
                   feature_set=body.feature_set, model_type=body.model_type,
                   env=dict(engine='Qlib', label_horizon_sessions=1, warmup_sessions=3))
+    if body.optimize:
+        config['optimize'] = True
+    if body.candidates:
+        config['candidates'] = {f'{i.family}_{i.window}': dict(
+            expression=factor_discovery.compile_idea(i), window=i.window) for i in body.candidates}
+    if body.composite:
+        config['composite'] = factor_eval.freeze_composite(db, space, dataset, body.composite)
+    if body.optimize or body.candidates or body.composite:
+        if dataset['config']['securities'] < 3:
+            raise ValueError('NEED_THREE_SECURITIES')
+        warmup = max([3, *(i.window for i in body.candidates),
+                      (config.get('composite') or {}).get('warmup', 0)])
+        if any(s['train'][1] - max(warmup, s['train'][0]) < 3 or s['valid'][1]-s['valid'][0] < 3
+               for s in segments_list):
+            raise ValueError('RESEARCH_WINDOW_TOO_SHORT')
+    if study:
+        config['study'] = study
+    if body.project.strip():
+        config['project'] = body.project.strip()
     if body.custom_expressions:
         config['custom_expressions'] = body.custom_expressions
     fingerprint = sha256(json.dumps(
@@ -140,11 +180,12 @@ def result(db, task, engine_result):
         FROM trainings tr JOIN tasks t ON t.id=tr.task_id WHERE tr.task_id=:id"""), dict(id=task)).one()
     space = row.workspace_id
     dataset = datasets.get(db, space, row.dataset_id)
-    lineage = dict(model_type=engine_result.get('model_type'), feature_set=engine_result.get('feature_set'),
+    lineage = dict(study=row.config.get('study'), project=row.config.get('project'), model_type=engine_result.get('model_type'), feature_set=engine_result.get('feature_set'),
                    dataset_name=dataset['name'], synthetic=engine_result.get('synthetic', True),
                    dataset_version_id=str(row.dataset_id), snapshot_version=engine_result['snapshot_version'],
                    input_snapshot_sha256=sha256(json.dumps(engine_result['input_snapshot'], sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                    factor_version=row.config.get('factor_version'), factor_spec=row.config.get('factor_spec'),
+                   mining=engine_result.get('mining'), composite=engine_result.get('composite'),
                    feature_version=engine_result['feature_version'], features=engine_result['features'],
                    label=engine_result['label'], params=engine_result['model'], seed=engine_result['seed'],
                    dataset_seed=engine_result.get('dataset_seed', dataset['config']['seed']),
@@ -160,7 +201,7 @@ def result(db, task, engine_result):
         as_of = max(r_['datetime'] for r_ in artifacts['predictions'])
         artifacts['model_text'] = stored_model
         artifacts['predictions'] = stored_preds
-        window_lineage = dict(lineage, oos_metrics=w.get('oos_metrics'), window_index=w['index'], segments=w['segments'],
+        window_lineage = dict(lineage, tuning=w.get('tuning'), oos_metrics=w.get('oos_metrics'), window_index=w['index'], segments=w['segments'],
                               preprocessing_sha256=sha256(json.dumps(artifacts['preprocessing'], sort_keys=True,
                                                                      separators=(',', ':')).encode()).hexdigest())
         model = db.execute(text("""INSERT INTO models(workspace_id,training_task_id,artifact_sha256,lineage)
@@ -172,7 +213,7 @@ def result(db, task, engine_result):
         windows.append(dict(index=w['index'], model_id=str(model), model_sha256=model_sha,
                             prediction_id=str(prediction), prediction_sha256=predictions_sha, as_of=as_of,
                             artifacts=artifacts, segments=w['segments'], attempts=w['attempts'],
-                            oos_metrics=w.get('oos_metrics'),
+                            tuning=w.get('tuning'), oos_metrics=w.get('oos_metrics'),
                             feature_importance=w.get('feature_importance'),
                             test_usage='evaluation_after_frozen_prediction_and_backtest; no_parameter_selection',
                             metrics=dict(orders=w['attempts'][0]['orders'],
@@ -192,7 +233,7 @@ def result(db, task, engine_result):
                 model_id=first['model_id'], model_sha256=first['model_sha256'],
                 prediction_id=first['prediction_id'], prediction_sha256=first['prediction_sha256'],
                 as_of=first['as_of'], replay_runs=engine_result['replay_runs'],
-                metrics=first['metrics'], windows=windows, combined_oos=engine_result.get('combined_oos'),
+                metrics=first['metrics'], windows=windows, regimes=engine_result.get('regimes'), combined_oos=engine_result.get('combined_oos'),
                 score_semantics=engine_result['score_semantics'],
                 artifacts=engine_result['windows'][0]['artifacts'],
                 risks=engine_result['risks'], uncertainties=engine_result['uncertainties'])
@@ -213,6 +254,8 @@ def _window_artifacts(training, lineage):
 
 
 def list_models(db, space):
+    import model_research
+    import model_monitors
     rows = db.execute(text('SELECT * FROM models WHERE workspace_id=:space ORDER BY created_at DESC,id LIMIT 50'),
                       dict(space=space))
     items = []
@@ -226,6 +269,9 @@ def list_models(db, space):
                                                                      separators=(',', ':')).encode()).hexdigest() != r.lineage['preprocessing_sha256']:
             raise ValueError('MODEL_INTEGRITY_FAILED')
         items.append(dict(id=str(r.id), training_task_id=str(r.training_task_id),
+                          monitor=model_monitors.status(db,r.id),
+                          review=model_research.history(db, r.id),
+                          drift=model_research.drift(artifacts.get('evaluation')),
                           artifact_sha256=r.artifact_sha256, lineage=r.lineage,
                           created_at=r.created_at.isoformat()))
     return items

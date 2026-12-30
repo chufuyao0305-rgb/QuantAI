@@ -8,7 +8,7 @@ from datetime import date, timedelta
 import math
 import random
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat, model_validator
 
 import datasets as datasets_mod
 
@@ -31,9 +31,28 @@ FUNDAMENTAL_FACTORS = {
 }
 
 
+class CapPoint(BaseModel, extra='forbid'):
+    instrument_id: str = Field(min_length=1, max_length=64)
+    date: date
+    market_cap: FiniteFloat = Field(gt=0)
+
+
 class FactorEvalRequest(BaseModel, extra="forbid"):
     horizon: int = Field(default=1, ge=1, le=20)
     quantiles: int = Field(default=5, ge=2, le=10)
+    weights: dict[str, FiniteFloat] = Field(default_factory=dict, max_length=8)
+    industry: bool = False
+    size: bool = False
+    caps: list[CapPoint] = Field(default_factory=list, max_length=50000)
+
+    @model_validator(mode='after')
+    def check_inputs(self):
+        if self.weights and (len(self.weights) < 2 or any(
+                k not in EVAL_FACTORS or not 0.0001 <= abs(v) <= 100 for k, v in self.weights.items())):
+            raise ValueError('INVALID_FACTOR_WEIGHTS')
+        if self.size != bool(self.caps) or len({(r.date, r.instrument_id) for r in self.caps}) != len(self.caps):
+            raise ValueError('INVALID_CAP_HISTORY')
+        return self
 
 
 def _synthetic_bars(securities: int, sessions: int, seed: int) -> list[dict]:
@@ -114,7 +133,114 @@ def _mean_std(values: list[float]) -> tuple[float | None, float | None]:
     return mean, math.sqrt(max(0.0, var))
 
 
-def evaluate_bars(bars: list[dict], horizon: int = 1, quantiles: int = 5) -> dict:
+def _residuals(values, groups, sizes):
+    # Remove group means from both the factor and log cap before fitting a common slope.
+    buckets = defaultdict(list)
+    for sym in values:
+        if groups is not None and sym not in groups or sizes is not None and sym not in sizes:
+            continue
+        buckets[groups[sym] if groups is not None else 'all'].append(sym)
+    y, x = {}, {}
+    for members in buckets.values():
+        if len(members) < 2:
+            continue
+        avg = sum(values[s] for s in members) / len(members)
+        y.update({s: values[s] - avg for s in members})
+        if sizes is not None:
+            center = sum(sizes[s] for s in members) / len(members)
+            x.update({s: sizes[s] - center for s in members})
+    if len(y) < 3 or len(y) - sum(len(g) >= 2 for g in buckets.values()) - int(sizes is not None) < 2:
+        return {}
+    if sizes is not None:
+        denom = sum(v*v for v in x.values())
+        if denom <= 1e-12:
+            return {}
+        slope = sum(x[s]*y[s] for s in y) / denom
+        y = {s: y[s] - slope*x[s] for s in y}
+    return y if max(y.values()) - min(y.values()) > 1e-12 else {}
+
+
+def freeze_composite(db, space, dataset, options):
+    weights = options.weights
+    warmup = max({'intraday':0, 'range':0, 'return_1':1, 'return_3':3, 'return_5':5,
+                  'return_20':20, 'volatility_5':5, 'volume_ratio_5':4}[k] for k in weights)
+    config = dict(weights=weights, warmup=warmup, industry=options.industry, size=options.size)
+    if options.industry or options.size:
+        if dataset['synthetic']:
+            raise ValueError('NEUTRALIZATION_REQUIRES_PIT')
+        bars = datasets_mod.load_pit_bars_for_training(db, space, dataset)
+        config['frozen'] = evaluate_bars(bars, options=options, composite_only=True)
+        if not config['frozen']:
+            raise ValueError('INSUFFICIENT_EXPOSURES')
+    return config
+
+
+def _research_panels(panels, dates, symbols, options, composite_only=False):
+    groups = defaultdict(dict)
+    sizes = defaultdict(dict)
+    if options.industry:
+        import official_market_data as omd
+        history = defaultdict(list)
+        for row in omd.load_sw_history():
+            history[row['code']].append(row)
+        for sym in symbols:
+            try:
+                events = history[omd.normalize_a_share_code(sym)]
+            except ValueError:
+                continue
+            for i, day in enumerate(dates):
+                info = omd.sw_industry_as_of(events, sym, as_of=day)
+                if info and info.get('l1_code'):
+                    groups[i][sym] = info['l1_code']
+    for point in options.caps:
+        sizes[point.date.isoformat()][point.instrument_id] = math.log(point.market_cap)
+    if options.industry or options.size:
+        for panel in panels.values():
+            for i, values in panel.items():
+                panel[i] = _residuals(values, groups[i] if options.industry else None,
+                                      sizes[dates[i]] if options.size else None)
+        if not any(any(panel.values()) for panel in panels.values()):
+            raise ValueError('INSUFFICIENT_EXPOSURES')
+    weights = options.weights
+    if weights:
+        combined = {}
+        for i in range(len(dates)):
+            common = sorted(set.intersection(*(set(panels[k].get(i, {})) for k in weights)))
+            if len(common) < 3:
+                continue
+            scores = [0.] * len(common)
+            for name, weight in weights.items():
+                values = [panels[name][i][s] for s in common]
+                mean, sd = _mean_std(values)
+                if not sd or sd < 1e-12:
+                    break
+                scores = [v + weight*(a-mean)/sd for a, v in zip(values, scores)]
+            else:
+                scale = sum(abs(w) for w in weights.values())
+                if max(scores) - min(scores) > 1e-12:
+                    combined[i] = {s: v/scale for s, v in zip(common, scores)}
+        panels['composite'] = combined
+
+    if composite_only:
+        return {dates[i]: row for i,row in panels['composite'].items()}
+    matrix = {}
+    for a, left in panels.items():
+        matrix[a] = {}
+        for b, right in panels.items():
+            if b != a and b in matrix:
+                matrix[a][b] = matrix[b][a]
+                continue
+            samples = []
+            for i in sorted(left.keys() & right.keys()):
+                keys = sorted(left[i].keys() & right[i].keys())
+                value = _spearman([left[i][s] for s in keys], [right[i][s] for s in keys])
+                if value is not None:
+                    samples.append(value)
+            matrix[a][b] = dict(mean=round(sum(samples)/len(samples), 6) if samples else None, days=len(samples))
+    return matrix
+
+
+def evaluate_bars(bars: list[dict], horizon: int = 1, quantiles: int = 5, *, options=None, composite_only=False) -> dict:
     """Compute cross-sectional IC, Rank IC, ICIR, quantile returns, and top turnover."""
     by_sym: dict[str, dict[str, dict]] = defaultdict(dict)
     all_dates: set[str] = set()
@@ -191,10 +317,17 @@ def evaluate_bars(bars: list[dict], horizon: int = 1, quantiles: int = 5) -> dic
                     if mv > 0:
                         factor_panels["volume_ratio_5"][idx][sym] = v / mv
 
+    options = options or FactorEvalRequest()
+    correlations = _research_panels(factor_panels, dates, symbols, options, composite_only)
+    if composite_only:
+        return correlations
+    formulas = dict(EVAL_FACTORS)
+    if options.weights:
+        formulas['composite'] = '(' + ' + '.join(f'{w:g} × z({k})' for k, w in options.weights.items()) + ') / Σ|w|'
     factor_reports = []
     ic_series = {}
 
-    for fname, formula in EVAL_FACTORS.items():
+    for fname, formula in formulas.items():
         panel = factor_panels[fname]
         ics: list[float] = []
         rank_ics: list[float] = []
@@ -296,11 +429,12 @@ def evaluate_bars(bars: list[dict], horizon: int = 1, quantiles: int = 5) -> dic
         horizon=horizon,
         quantiles=effective_q,
         factors=factor_reports,
-        ic_series=ic_series,
+        ic_series=ic_series, correlations=correlations, weights=options.weights,
+        industry=options.industry, size=options.size,
     )
 
 
-def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: int = 5) -> dict:
+def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: int = 5, *, options=None) -> dict:
     """Evaluate all built-in factors on a registered workspace dataset (`pit_real` or `synthetic_multi`)."""
     ds = datasets_mod.get(db, space, dataset_id)
     if ds is None:
@@ -312,7 +446,7 @@ def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: in
         cfg = ds["config"]
         bars = _synthetic_bars(int(cfg["securities"]), int(cfg["sessions"]), int(cfg["seed"]))
         price_basis = "synthetic"
-    result = evaluate_bars(bars, horizon=horizon, quantiles=quantiles)
+    result = evaluate_bars(bars, horizon=horizon, quantiles=quantiles, options=options)
     return dict(
         dataset_id=ds["id"],
         dataset_name=ds["name"],

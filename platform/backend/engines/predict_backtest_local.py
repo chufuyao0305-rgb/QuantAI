@@ -36,19 +36,9 @@ def run(output, config):
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
     if manifest['input_sha256'] != config['input_snapshot']['manifest']['input_sha256']:
         raise ValueError('PREDICTION_SNAPSHOT_MISMATCH')
-    feature_set = config.get('feature_set', 'basic_4')
-    custom_expressions = config.get('custom_expressions')
-    features, _, label_dates, warmup = fl.build_feature_matrix(
-        bars, cal, feature_set=feature_set, custom_expressions=custom_expressions
-    )
-    if feature_set == 'basic_4' and not custom_expressions:
-        expected_feature_version = digest(encoded(list(fl.BASIC_4_FEATURES.items()))).hexdigest()
-    else:
-        expected_feature_version = digest(encoded(dict(
-            feature_set=feature_set,
-            features=list(features.columns),
-            custom_expressions=custom_expressions or {},
-        ))).hexdigest()
+    import research_features
+    features, _, label_dates, warmup = research_features.build(bars, cal, config)
+    expected_feature_version = research_features.version(features, config)
     if config['feature_version'] != expected_feature_version:
         raise ValueError('PREDICTION_FEATURE_MISMATCH')
     segments = {name: (cal[idx[0]], cal[idx[1]]) for name, idx in config['segments'].items()}

@@ -43,6 +43,8 @@ def _joint_answer(prompt):
 
 
 def _json_answer(system, payload):
+    if '因子候选' in system:
+        return dict(ideas=[dict(family='momentum',window=5),dict(family='pressure',window=3)])
     if 'DSL 生成器' in system:
         return dict(name='Test double draft', params=dict(
             entry_logic='all', entry_rules=[dict(indicator='return_5', op='gt', value=0.01)], exit_rules=[],
