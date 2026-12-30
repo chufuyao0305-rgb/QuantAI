@@ -37,6 +37,13 @@ type TrainingResult = {
   lineage?: { mining?:Mining; project?:string; study?:{id:string}; feature_set?: string; model_type?: string; label?: unknown }
   regimes?: Record<string,OosMetrics>
   combined_oos?: OosMetrics | null
+  overfit_guard?: {
+    final_test?: string
+    retune_from_test?: boolean
+    sample?: { train_rows?: number; valid_rows?: number; test_rows?: number; purged_rows?: number }
+    multiple_testing?: { total_trials?: number; mining_trials?: number; tuning_trials?: number }
+    windows?: Array<{ rank_ic_decay?: number | null; test_rank_ic?: number | null; train_rank_ic?: number | null }>
+  }
   kind: string
   model_id: string
   prediction_id: string
@@ -340,6 +347,12 @@ export function QuantExperimentsPage() {
                 <span className="qa-mono qa-small">{current.prediction_id}</span>
               </Descriptions.Item>
             </Descriptions>
+            {view.overfit_guard && <div style={{marginBlock:14}}>
+              <h4>{tf('quant.overfitGuard')}</h4>
+              <p className="formal-note">{tf('quant.sealedTest')} · {tf('quant.trialCount')} {view.overfit_guard.multiple_testing?.total_trials ?? 0}</p>
+              <p className="formal-note">{tf('quant.rankIcDecay')}: {view.overfit_guard.windows?.[0]?.rank_ic_decay ?? '—'}</p>
+              <p className="qa-dim">{zh ? `训练/验证/测试样本 ${view.overfit_guard.sample?.train_rows ?? '—'} / ${view.overfit_guard.sample?.valid_rows ?? '—'} / ${view.overfit_guard.sample?.test_rows ?? '—'}，跨段标签剔除 ${view.overfit_guard.sample?.purged_rows ?? '—'}` : `Train/valid/test rows ${view.overfit_guard.sample?.train_rows ?? '—'} / ${view.overfit_guard.sample?.valid_rows ?? '—'} / ${view.overfit_guard.sample?.test_rows ?? '—'}; purged labels ${view.overfit_guard.sample?.purged_rows ?? '—'}`}</p>
+            </div>}
             {view.regimes && <div style={{marginBlock:14}}>
               <h4>{zh?'样本外表现 · 按信号日股票池近 20 日等权平均涨跌幅分组':'OOS by trailing 20-day mean universe return at signal close'}</h4>
               <Space wrap>{[['down','< −3%'],['flat','−3% ~ 3%'],['up','> 3%']].map(([key,label])=>{

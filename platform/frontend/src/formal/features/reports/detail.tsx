@@ -95,7 +95,8 @@ type ReportDetail = {
       tool_calls?: { capability: string; method: string; instrument?: string; rows?: number; argsCount?: number; count?: number; id?: string; query?: string }[]
     } | null
     quant_link?: QuantLink
-    inputs: { instrument_id?: string; dataset_version_id: string | null; model_config_version_id: string; as_of: string }
+    inputs: { comparison_packet?: {peer_comparison:{primary:string; start:string; end:string; items:{code:string; change:number; drawdown:number; relative:number}[]}}
+      comparison?: {instruments:string[]; periods:number}; instrument_id?: string; dataset_version_id: string | null; model_config_version_id: string; as_of: string }
     facts: { code: string; snapshot_id: string; sha256: string }[]
     inferences: string[]
     risks: string[]
@@ -123,6 +124,9 @@ export function ReportDetailPage() {
   const engineTraceTools = report?.engine_result?.evidence_trace ?? []
   const engineProviderCalls = report?.engine_result?.tool_calls ?? []
   const quantLink = report?.quant_link
+  const peers = report?.inputs.comparison_packet?.peer_comparison
+  const { i18n } = useTranslation()
+  const peerLabel = (zh:string, en:string) => i18n.language === 'en' ? en : zh
   const rankText = (source: QuantSource) => source.universe_size != null && source.universe_size < 2
     ? tf('ui.quantInsufficient')
     : source.quant_score == null ? '—' : String(source.quant_score)
@@ -159,10 +163,18 @@ export function ReportDetailPage() {
       '',
       `- **Created At**: ${fmtTimeText(detail.data.created_at)}`,
       `- **As Of**: ${report.inputs.as_of}`,
-      `- **Dataset Version**: \`${report.inputs.dataset_version_id}\``,
+      `- **Dataset Version**: \`${report.inputs.dataset_version_id ?? 'PIT lake'}\``,
       `- **Model Config**: \`${report.inputs.model_config_version_id}\``,
       `- **SHA-256**: \`${detail.data.sha256}\``,
       '',
+      ...(peers ? [
+        '## ' + peerLabel('联合研究证据','Peer evidence'),
+        peers.primary + ' · ' + peers.start + ' — ' + peers.end,
+        peerLabel('未复权收盘价。仅主标的经过数值核验，同业数据需人工复核。','Raw closes. Only primary evidence is checked. Review peer claims manually.'),
+        ...peers.items.map(row => '- ' + row.code + ' · ' + peerLabel('涨跌幅 ','return ') +
+          (100 * row.change).toFixed(2) + '% · ' + peerLabel('最大回撤 ','drawdown ') + (100 * row.drawdown).toFixed(2) + '%'),
+        '',
+      ] : []),
       '## Facts',
       ...((report.facts ?? []).length ? report.facts.map((f) => `- \`${f.code}\` (snapshot \`${f.snapshot_id}\`)`) : ['- None']),
       '',
@@ -211,6 +223,17 @@ export function ReportDetailPage() {
           {report && detail.data && (
             <>
               <Alert showIcon {...reportBanner(t, report as unknown as Record<string, unknown>)} />
+              {peers && <Panel title={peerLabel('联合研究证据','Peer research evidence')} testId="report-peers">
+                <p>{peerLabel('主标的 ','Primary ')}{peers.primary} · {peers.start} — {peers.end}</p>
+                <Alert type="warning" message={peerLabel('数值核验仅覆盖主标的，请用下表复核同业结论。涨跌幅按未复权收盘价计算。','Only primary citations are checked. Review peer claims against raw close returns below.')} />
+                <Table size="small" rowKey="code" pagination={false} dataSource={peers.items} columns={[
+                  { title:peerLabel('标的','Security'), dataIndex:'code' },
+                  { title:peerLabel('涨跌幅','Return'), render:(_,row) => (row.change*100).toFixed(2) + '%' },
+                  { title:peerLabel('最大回撤','Drawdown'), render:(_,row) => (row.drawdown*100).toFixed(2) + '%' },
+                  { title:peerLabel('相对中位数','vs median'), render:(_,row) => (row.relative*100).toFixed(2) + ' pp' },
+                ]} />
+                <Link to={'/ai-research/compare?as_of=' + report.inputs.as_of + '&periods=' + report.inputs.comparison?.periods + '&' + report.inputs.comparison?.instruments.map(id => 'instrument=' + id).join('&')}>{tn('nav.aiCompare')}</Link>
+              </Panel>}
               {report.inputs.instrument_id && <div className="formal-row-actions">
                 <Link to={'/ai-research/archive?instrument=' + report.inputs.instrument_id}>{tn('nav.aiArchive')}</Link>
                 <Link to={'/ai-research/new?instrument=' + report.inputs.instrument_id}>{tn('nav.aiNew')}</Link>

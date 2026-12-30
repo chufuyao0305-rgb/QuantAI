@@ -66,3 +66,43 @@ def test_synthetic_snapshot_candidates_cannot_enter_ai_research(client,monkeypat
         db.execute(text("UPDATE memberships SET role='researcher' WHERE workspace_id=:space"),dict(space=other))
     client.post('/api/v1/auth/workspace',json=dict(workspace_id=other))
     assert submit_screen(client,dataset_version_id=snapshot).status_code==409
+
+
+def test_cross_section_rejects_invalid_weights_and_ranges_without_creating_task(client):
+    sign_in(client)
+    before = client.get('/api/v1/screens').json()['data']['items']
+    bad_weights = client.post(
+        '/api/v1/screens',
+        json=dict(mode='cross_section', factor_weights={'pe_ttm': 0.0, 'pb_mrq': 0.0}),
+        headers={'Idempotency-Key': str(uuid4())},
+    )
+    assert bad_weights.status_code == 422
+    bad_range = client.post(
+        '/api/v1/screens/preview',
+        json=dict(mode='cross_section', pe_ttm_min=40, pe_ttm_max=0, factor_weights={'return_20': 1.0}),
+    )
+    assert bad_range.status_code == 422
+    bad_preview_weights = client.post(
+        '/api/v1/screens/preview',
+        json=dict(mode='cross_section', factor_weights={'pe_ttm': 0.0, 'return_20': 0.0}),
+    )
+    assert bad_preview_weights.status_code == 422
+    bad_submit_range = client.post(
+        '/api/v1/screens',
+        json=dict(mode='cross_section', pe_ttm_min=40, pe_ttm_max=0, factor_weights={'return_20': 1.0}),
+        headers={'Idempotency-Key': str(uuid4())},
+    )
+    assert bad_submit_range.status_code == 422
+    after = client.get('/api/v1/screens').json()['data']['items']
+    assert len(after) == len(before)
+
+
+def test_legacy_screen_fingerprint_omits_coverage_field(client):
+    sign_in(client)
+    key = str(uuid4())
+    body = dict(mode='cross_section', factor_weights={'return_20': 1.0}, top_n=5)
+    first = client.post('/api/v1/screens', json=body, headers={'Idempotency-Key': key})
+    assert first.status_code == 202
+    again = client.post('/api/v1/screens', json=body, headers={'Idempotency-Key': key})
+    assert again.status_code == 200
+    assert again.json()['data']['task_id'] == first.json()['data']['task_id']

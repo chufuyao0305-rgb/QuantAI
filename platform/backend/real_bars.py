@@ -62,7 +62,8 @@ def pit_dataset(db, space, instruments=None, start=None, sessions=None):
         end = date.fromisoformat(sorted({bar['date'] for bar in bars})[sessions-1])
         bars = [bar for bar in bars if bar['date'] <= end.isoformat()]
     prepared = pit_data.build(bars, [], universe, start, end,
-                              {k: v['factors'] for k, v in chosen.items()}, requests_used=0)
+                              {k: v['factors'] for k, v in chosen.items()}, requests_used=0,
+                              captured_at=data.get('recorded_at'))
     sessions = len({str(bar['date'])[:10] for bar in bars})
     return pit_data.store(db, space, prepared), sessions
 

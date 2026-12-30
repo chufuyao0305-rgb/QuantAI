@@ -147,6 +147,10 @@ export function useJointController() {
         if (paramScreenTaskId && ss.items.some((x) => x.task_id === paramScreenTaskId)) {
           setSourceKind('screen_cross_section')
           setScreenTaskId(paramScreenTaskId)
+        } else if (paramScreenTaskId) {
+          setSourceKind('screen_cross_section')
+          setScreenTaskId(paramScreenTaskId)
+          setError('JOINT_SCREEN_SOURCE_MISSING')
         } else if (availScreen) {
           setScreenTaskId((cur) => cur || availScreen.task_id)
         }

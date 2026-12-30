@@ -32,10 +32,26 @@ type QuantDataset = {
     prefer_adjust?: string
     instrument_count?: number
     session_count?: number
+    calendar_version?: string
   }
   created_at: string
   factor_version: string
   factor_spec: { window_sessions: number; available_at: string; source: string; expressions: Record<string, string> }
+  verification?: { verified?: boolean; channel?: string; reasons?: string[]; provider?: string }
+  quality?: {
+    status?: 'ready' | 'limited' | 'blocked'
+    completeness?: number | null
+    completeness_label?: number | string
+    unexplained_gaps?: number
+    confirmed_halts?: number
+    expected_records?: number
+    valid_records?: number
+    gaps?: Array<{ instrument_id?: string; date?: string; kind?: string }>
+    suggestions?: string[]
+    allowed_operations?: string[]
+    coverage?: Record<string, unknown>
+  }
+  calendar?: { version?: string; verified?: boolean }
 }
 
 type PitDatasetOption = {
@@ -50,7 +66,8 @@ export function QuantDatasetsTablePage() {
   const { api, onExpired, can } = useFormal()
   const { tn, tf, t } = useLabels()
   const zh = i18n.language !== 'en'
-  const { data, loading, error, reload } = useLoad<{ items: QuantDataset[] }>('datasets')
+  const { data, loading, error, reload } = useLoad<{ items: QuantDataset[]; isolated?: Array<{ id: string; name: string; reasons?: string[] }> }>('datasets')
+  const [detail, setDetail] = useState<QuantDataset | null>(null)
   const pitList = useLoad<{ items: PitDatasetOption[] }>('pit-datasets')
   const pitItems = pitList.data?.items ?? []
   const [pitDatasetId, setPitDatasetId] = useState('')
@@ -76,8 +93,10 @@ export function QuantDatasetsTablePage() {
       if (reason === 'expired') onExpired()
       else setActionError(reason==='INCOMPLETE_PIT_PANEL'||reason==='PIT_BAR_INVALID'
         ? zh?'行情缺失或无有效成交，请选择行情完整的股票池和交易区间。':'Incomplete or invalid trading panel.'
-        : String(reason).startsWith('UNVERIFIED_') || reason==='REAL_PIT_SOURCE_REQUIRED'
+        : String(reason).startsWith('UNVERIFIED_') || reason==='REAL_PIT_SOURCE_REQUIRED' || reason==='SOURCE_PROOF_MISSING' || reason==='CAPTURE_CONTENT_MISMATCH'
           ? zh?'无法核验行情来源，请重新准备真实 PIT 数据。':'Unverified price source. Prepare a verified PIT dataset.'
+          : reason==='UNEXPLAINED_GAPS' || reason==='DATASET_QUALITY_BLOCKED' || reason==='INCOMPLETE_PIT_PANEL'
+            ? zh?'质量报告阻断：存在未解释缺口，已拒绝进入研究入口。':'Quality blocked: unexplained gaps cannot enter research.'
           : typeof reason === 'string' ? reason : 'unavailable')
     } finally {
       setBusy(false)
@@ -107,7 +126,19 @@ export function QuantDatasetsTablePage() {
               pagination={{ pageSize: 20, hideOnSinglePage: true }}
               locale={{ emptyText: t('datasetsEmpty') }}
               columns={[
-                { title: t('datasetName'), dataIndex: 'name' },
+                { title: t('datasetName'), dataIndex: 'name',
+                  render: (v: string, row) => <a className="qa-link" onClick={() => {
+                    void api<QuantDataset>('datasets/' + row.id).then(setDetail).catch((reason) => {
+                      if (reason === 'expired') onExpired()
+                    })
+                  }}>{v}</a> },
+                { title: tf('quant.quality'), render: (_: unknown, row: QuantDataset) => {
+                  const status = row.quality?.status
+                  const color = status === 'ready' ? 'green' : status === 'limited' ? 'gold' : 'red'
+                  return <Tag color={color}>{status ? tf(('quant.quality.' + status) as 'quant.quality.ready') : '—'}</Tag>
+                } },
+                { title: tf('quant.completeness'), render: (_: unknown, row: QuantDataset) =>
+                  row.quality?.completeness == null ? (zh ? '不可计算' : 'n/a') : `${((row.quality.completeness || 0) * 100).toFixed(2)}%` },
                 {
                   title: zh ? '数据源' : 'Source',
                   render: (_,row) => <Tag color="green">{row.config.price_source==='recorded_tencent'
@@ -188,6 +219,32 @@ export function QuantDatasetsTablePage() {
               />
             )}
             {actionError && <Alert type="error" showIcon message={term(t, actionError)} style={{ marginTop: 8 }} />}
+          </Panel>
+        )}
+        {(data?.isolated?.length ?? 0) > 0 && (
+          <Panel title={tf('quant.isolated')} testId="datasets-isolated-panel">
+            <Alert type="warning" showIcon message={zh ? '以下记录保留原始内容，但因无法核验来源或质量被隔离出研究入口。' : 'These records keep original content but are isolated from research because verification or quality failed.'} />
+            <Table<{ id: string; name: string; reasons?: string[] }> size="small" rowKey="id" pagination={false} dataSource={data?.isolated}
+              columns={[{ title: t('datasetName'), dataIndex: 'name',
+                render: (v: string, row) => <a className="qa-link" onClick={() => {
+                  void api<QuantDataset>('datasets/' + row.id).then(setDetail).catch((reason) => {
+                    if (reason === 'expired') onExpired()
+                  })
+                }}>{v}</a> }, { title: zh ? '原因' : 'Reasons', render: (_: unknown, row) => (row.reasons || []).join(', ') }]} />
+          </Panel>
+        )}
+        {detail && (
+          <Panel title={tf('quant.detail')} testId="dataset-detail-panel" extra={<Button size="small" onClick={() => setDetail(null)}>{zh ? '关闭' : 'Close'}</Button>}>
+            {detail.quality?.status === 'blocked' && <Alert type="error" showIcon style={{ marginBottom: 8 }} message={zh ? '该数据集质量阻断，不能进入训练、因子或回测。' : 'This dataset is blocked and cannot enter training, factors or backtests.'} />}
+            <p>{tf('quant.quality')}: {detail.quality?.status} · {tf('quant.completeness')}: {detail.quality?.completeness_label ?? '不可计算'}</p>
+            <p>{detail.verification?.verified ? tf('quant.sourceVerified') : tf('quant.sourceUnverified')} · {detail.config.price_source} · {detail.config.start_date} – {detail.config.end_date}</p>
+            <p>{tf('quant.calendarVersion')}: {detail.calendar?.version || detail.config.calendar_version || '—'}</p>
+            <p>{zh ? '应有/有效/停牌/缺口' : 'Expected/valid/halts/gaps'}: {detail.quality?.expected_records}/{detail.quality?.valid_records}/{detail.quality?.confirmed_halts}/{detail.quality?.unexplained_gaps}</p>
+            {(detail.quality?.gaps?.length ?? 0) > 0 && (
+              <Table size="small" pagination={{ pageSize: 8 }} rowKey={(_, i) => String(i)} dataSource={detail.quality?.gaps}
+                columns={[{ title: zh ? '证券' : 'Instrument', dataIndex: 'instrument_id' }, { title: zh ? '日期' : 'Date', dataIndex: 'date' }, { title: zh ? '分类' : 'Kind', dataIndex: 'kind' }]} />
+            )}
+            {(detail.quality?.suggestions || []).map((s) => <p key={s}>{s}</p>)}
           </Panel>
         )}
       </Guard>

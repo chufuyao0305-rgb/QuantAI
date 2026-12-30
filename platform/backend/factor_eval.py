@@ -406,6 +406,9 @@ def evaluate_dataset(db, space, dataset_id: str, horizon: int = 1, quantiles: in
     ds = datasets_mod.get(db, space, dataset_id)
     if ds is None:
         raise ValueError("DATASET_MISSING")
+    if (ds.get("quality") or {}).get("status") != "ready":
+        raise ValueError("DATASET_QUALITY_LIMITED" if (ds.get("quality") or {}).get("status") == "limited"
+                         else "DATASET_QUALITY_BLOCKED")
     bars = datasets_mod.load_pit_bars_for_training(db, space, ds)
     price_basis = ds["config"]["price_basis"]
     result = evaluate_bars(bars, horizon=horizon, quantiles=quantiles, options=options)

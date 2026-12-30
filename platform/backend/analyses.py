@@ -118,14 +118,18 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
     facts=[dict(code='DATA_REFERENCE',snapshot_id=snap_ref,sha256=row.inputs['dataset_sha256'])]
     import bars as bars_mod
     import research_evidence
-    history=bars_mod.history(db,row.workspace_id,True,str(body.instrument_id),
-                             str(body.dataset_version_id) if body.dataset_version_id else None,
-                             'raw',None,body.as_of)
-    evidence = {'bars': [], 'fundamental_disclosures': []}
-    if history and history.get('items'):
-        evidence, extra_facts = research_evidence.enrich_single_stock_evidence(
-            db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
-        facts.extend(extra_facts)
+    if body.comparison:
+        evidence = row.inputs['comparison_packet']
+        facts.append(dict(code='PEER_COMPARISON', sha256=body.comparison.fingerprint))
+    else:
+        history=bars_mod.history(db,row.workspace_id,True,str(body.instrument_id),
+                                 str(body.dataset_version_id) if body.dataset_version_id else None,
+                                 'raw',None,body.as_of)
+        evidence = {'bars': [], 'fundamental_disclosures': []}
+        if history and history.get('items'):
+            evidence, extra_facts = research_evidence.enrich_single_stock_evidence(
+                db,row.workspace_id,str(body.instrument_id),history,row.inputs['as_of'])
+            facts.extend(extra_facts)
     guard = None
     if engine_result:
         import ai_hallucination_guard
@@ -138,6 +142,9 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
         'HISTORICAL_AVAILABILITY_UNVERIFIED',
         'MODEL_CONCLUSIONS_REMAIN_UNVERIFIED_INFERENCES',
     ]
+    if body.comparison:
+        # The existing numerical verifier only checks the primary security.
+        uncertainties.append('PEER_METRICS_REQUIRE_REVIEW')
     if guard and guard.get('unverifiable_citations'):
         uncertainties.append('UNVERIFIED_CITATIONS_REQUIRE_REVIEW')
     if guard and not guard.get('passed'):
@@ -159,7 +166,7 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
              engine_version=dict(name='TradingAgents' if engine_result else 'model-workflow',
                                  commit=row.inputs.get('engine_commit'),
                                  workflow_id=body.workflow_version_id),
-             report_status='guard_passed' if guard and guard.get('passed') else 'review_required',
+             report_status='guard_passed' if not body.comparison and guard and guard.get('passed') else 'review_required',
              reproducibility=dict(input_hash=expected, dataset_version_id=row.inputs.get('dataset_version_id'),
                                   dataset_sha256=row.inputs['dataset_sha256'],
                                   model_config_version_id=row.inputs.get('model_config_version_id'),
@@ -173,6 +180,10 @@ def report(db,task,engine_result=None,workflow_execution=None,recording=None):
                    original_amount=(engine_result or {}).get('estimated_peak_amount'))
     elif engine_result:
         out['estimated_peak_amount']=engine_result['estimated_peak_amount']
+    if not replay:
+        db.execute(text("""UPDATE research_tracking SET next_scan=now(), signal=NULL
+            WHERE workspace_id=:space AND user_id=:owner AND instrument_id=:instrument"""),
+            dict(space=row.workspace_id, owner=row.owner_id, instrument=body.instrument_id))
     if workflow:
         out['workflow_execution']=workflow_execution
         return out

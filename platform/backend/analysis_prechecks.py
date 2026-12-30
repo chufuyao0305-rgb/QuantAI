@@ -29,7 +29,14 @@ REPLAY_KEY_FIELDS = ('instrument_id', 'dataset_version_id', 'as_of', 'language',
 LEGACY_REPLAY_KEY_FIELDS = REPLAY_KEY_FIELDS[:-2]
 
 
+class Comparison(BaseModel, extra='forbid'):
+    instruments: list[UUID] = Field(min_length=2, max_length=12)
+    periods: Literal[5, 20, 60, 120]
+    fingerprint: str = Field(pattern='^[a-f0-9]{64}$')
+
+
 class Input(BaseModel, extra='forbid'):
+    comparison: Comparison | None = None
     instrument_id: UUID
     dataset_version_id: UUID | None = None
     model_config_version_id: UUID
@@ -75,7 +82,11 @@ def frozen(db,space,body):
             raise AdmissionError('ANALYSIS_INPUT_MISSING')
         if body.mode not in workflow["modes"]:
             raise AdmissionError('ANALYSIS_WORKFLOW_RETIRED')
-    if body.dataset_version_id is not None:
+    if body.comparison:
+        import research_comparison
+        packet = research_comparison.freeze_comparison(db, space, body)
+        dataset_sha256 = lake_bars_sha256(packet)
+    elif body.dataset_version_id is not None:
         row=db.execute(text(snapshots.QUERY+' AND s.id=:id AND alias.instrument_id=:instrument'),dict(space=space,id=body.dataset_version_id,instrument=body.instrument_id)).first()
         if row is None:
             raise AdmissionError('ANALYSIS_INPUT_MISSING')
@@ -97,6 +108,10 @@ def frozen(db,space,body):
             raise AdmissionError('ANALYSIS_DATA_SYNTHETIC')
         dataset_sha256 = history.get('artifact_sha256') or lake_bars_sha256(history['items'])
     values=body.model_dump(mode='json')
+    if body.comparison:
+        values['comparison_packet'] = packet
+    else:
+        values.pop('comparison', None)
     if body.focus == 'general':
         values.pop('focus')
     elif workflow:
@@ -120,7 +135,7 @@ def frozen(db,space,body):
                       price_version=live_budget.PRICE_VERSION)
     else:
         recording = model_replay.find(db, space, 'analysis', replay_key(values))
-        if recording is None and body.focus == 'general' and body.execution_mode == 'single_agent':
+        if recording is None and not body.comparison and body.focus == 'general' and body.execution_mode == 'single_agent':
             legacy_key = model_replay.request_key(
                 'analysis', {k: values.get(k) for k in LEGACY_REPLAY_KEY_FIELDS})
             recording = model_replay.find(db, space, 'analysis', legacy_key)
@@ -165,7 +180,10 @@ def precheck(db,space,user,body):
         unsupported=['news', 'macro_series', 'ownership', 'filings'],
     )
     import bars as bars_mod
-    if body.dataset_version_id is None:
+    if body.comparison:
+        capabilities['available'].append('peer_comparison')
+        history = None
+    elif body.dataset_version_id is None:
         history = bars_mod.history(db, space, True, body.instrument_id, None, 'raw', None, body.as_of)
     else:
         history = bars_mod.history(db, space, True, body.instrument_id, body.dataset_version_id, 'raw', None, body.as_of)

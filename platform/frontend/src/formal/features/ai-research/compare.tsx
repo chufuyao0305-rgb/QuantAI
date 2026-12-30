@@ -23,8 +23,11 @@ export function ResearchComparison() {
   const { api, can, onExpired } = useFormal()
   const [params] = useSearchParams()
   const [ids, setIds] = useState(() => [...new Set(params.getAll('instrument'))].slice(0, 12))
-  const [asOf, setAsOf] = useState(today)
-  const [periods, setPeriods] = useState(20)
+  const [asOf, setAsOf] = useState(() => params.get('as_of') || today())
+  const [periods, setPeriods] = useState(() => {
+    const requested = Number(params.get('periods'))
+    return [5,20,60,120].includes(requested) ? requested : 20
+  })
   const [query, setQuery] = useState('')
   const [search, setSearch] = useState('')
   const [labels, setLabels] = useState<Record<string, string>>({})
@@ -65,10 +68,15 @@ export function ResearchComparison() {
   const backtest = new URLSearchParams({ engine: 'pit_lake', start: dates[0] || '', end: end || '', symbols: included.map(r => r.code).join(',') })
   const basis = (v: string) => v === 'sw_history' ? l('申万历史分类','Historical SW') : l('当前目录','Current catalog')
   return <FormalPage title={t('nav.aiCompare')} status="live"
-    desc={l('按共同交易日比较收益、回撤和行业样本。仅使用本地数据，不调用付费模型。','Compare returns, drawdowns and industry samples across shared sessions using local data.')}
+    desc={l('按共同交易日比较收益、回撤和行业样本。本地计算免费，AI 联合研究需单独确认。','Compare returns, drawdowns and industry samples across shared sessions using local data.')}
     actions={<Link to="/ai-research/desk">{t('nav.aiDesk')}</Link>}>
     <Guard perm="analyses.submit">
       <Panel title={l('研究样本','Sample')}>
+        <div><IndustryPicker key={asOf} asOf={asOf} disabled={busy} onSelect={items => {
+          setIds(items.map(i => i.instrument_id))
+          setLabels(Object.fromEntries(items.map(i => [i.instrument_id, label(i)])))
+          setQuery(''); clear()
+        }} /></div>
         <Space wrap style={{ marginBottom: 12 }}>
           <Select mode="multiple" showSearch allowClear maxCount={12} style={{ width:'min(460px, 70vw)' }}
             placeholder={l('搜索代码或名称，选择 2–12 只股票','Select 2–12 stocks by name or code')}
@@ -122,6 +130,8 @@ export function ResearchComparison() {
           ]} />
           <p>{l('历史分类按截止日查询。当前目录仅供分组参考，不能当作历史成分。','Catalog labels are current and cannot establish historical membership.')}</p>
         </Panel>}
+        {end && included.length === result.items.length && <PeerResearch key={result.fingerprint} result={result} />}
+        {end && included.length !== result.items.length && <Alert type="info" message={l('移除缺少数据的标的并重新对比后，可发起联合研究。','Remove missing securities and compare again to enable AI research.')} />}
         {end && <Validation key={result.fingerprint} result={result} />}
         {end && can('backtests.submit') && <Panel title={l('策略验证','Strategy validation')}>
           <Link to={'/backtests/new?' + backtest}>{l('带入有效标的和共同区间，配置回测','Configure a backtest with eligible symbols and shared dates')}</Link>
@@ -205,5 +215,110 @@ function Validation({ result }: { result: Result }) {
       ]} />
       <p>{l('单次历史观察未模拟成交、停牌限制和费用，也未校正选样偏差。','Single-window observation without execution, suspension constraints, fees or selection-bias correction.')}</p>
     </>}
+  </Panel>
+}
+
+type Industry = { industry: string; basis: string; count: number }
+
+function IndustryPicker({ asOf, disabled, onSelect }: {
+  asOf: string; disabled: boolean; onSelect: (items: Security[]) => void
+}) {
+  const { i18n } = useTranslation()
+  const l = (zh: string, en: string) => i18n.language === 'en' ? en : zh
+  const [selection, setSelection] = useState<string>()
+  const [selected, setSelected] = useState<string[]>([])
+  const params = new URLSearchParams({ as_of: asOf })
+  if (selection) {
+    const [basis, industry] = JSON.parse(selection)
+    params.set('basis', basis)
+    params.set('industry', industry)
+  }
+  const { data, loading, error, reload } = useLoad<{ groups: Industry[]; members: Security[] }>(
+    asOf && asOf <= today() ? 'research-industries?' + params : null, 'market.read')
+  const groups = data?.groups || []
+  const members = data?.members || []
+  if (error) return <Button onClick={reload}>{l('重试加载行业目录','Retry sector catalog')}</Button>
+  return <Space wrap style={{ marginBottom:12 }}>
+    <Select showSearch allowClear optionFilterProp="label" aria-label={l('行业筛选','Industry filter')}
+      style={{width:260}} value={selection} loading={loading} disabled={disabled || loading}
+      placeholder={l('从行业目录选取样本','Choose an industry')}
+      onChange={value => { setSelection(value); setSelected([]) }}
+      options={groups.map(g => ({ value:JSON.stringify([g.basis,g.industry]),
+        label:g.industry + ' · ' + (g.basis === 'sw_history' ? l('申万历史','SW history') : l('当前目录','Current')) + ' · ' + g.count }))} />
+    {selection && !loading && <>
+      <Select mode="multiple" allowClear showSearch optionFilterProp="label" maxCount={12} maxTagCount={2}
+        style={{width:300}} aria-label={l('行业成员','Industry members')} placeholder={l('选择行业成员','Select members')}
+        value={selected} disabled={disabled} onChange={setSelected}
+        options={members.map(m => ({ value:m.instrument_id, label:[m.local_symbol,m.name].join(' ') }))} />
+      <Button disabled={disabled || (selected.length || members.length) < 2 || (!selected.length && members.length > 12)}
+        onClick={() => onSelect(selected.length ? members.filter(m => selected.includes(m.instrument_id)) : members)}>
+        {selected.length ? l('使用所选成员','Use selected') : l('使用全部成员','Use all')}
+      </Button>
+      <small>{l('目录数量不等于行情覆盖数。超过 12 只请手动选择。','Catalog counts do not guarantee price coverage. Select up to 12.')}</small>
+    </>}
+  </Space>
+}
+
+function PeerResearch({ result }: { result: Result }) {
+  const { i18n } = useTranslation()
+  const { api, onExpired } = useFormal()
+  const l = (zh: string, en: string) => i18n.language === 'en' ? en : zh
+  const models = useLoad<{ items: { id:string; name:string; enabled?: boolean; provider:string }[] }>('model-configs')
+  const available = (models.data?.items ?? []).filter(m => m.enabled !== false && m.provider === 'deepseek')
+  const [primary, setPrimary] = useState(result.items[0].id)
+  const [model, setModel] = useState<string>()
+  const [mode, setMode] = useState('deepseek_live')
+  const [execution, setExecution] = useState('multi_agent')
+  const [busy, setBusy] = useState(false)
+  const [failure, setFailure] = useState('')
+  const [ready, setReady] = useState<{token:string; amount:string; key:string; input:string}>()
+  const [task, setTask] = useState('')
+  const payload = {
+    instrument_id:primary, as_of:result.as_of, model_config_version_id:model || available[0]?.id,
+    language:i18n.language === 'en' ? 'en' : 'zh', mode, execution_mode:execution,
+    comparison:{ instruments:result.items.map(row => row.id), periods:result.periods, fingerprint:result.fingerprint },
+  }
+  const input = JSON.stringify(payload)
+  const checked = ready?.input === input ? ready : undefined
+  useEffect(() => { setReady(undefined); setFailure(''); setTask('') }, [input])
+  async function run() {
+    setBusy(true)
+    setFailure('')
+    try {
+      if (!checked) {
+        const pre = await api<{precheck_token:string; estimated_amount:string}>('analyses/precheck', payload)
+        setReady({ token:pre.precheck_token, amount:pre.estimated_amount, key:crypto.randomUUID(), input })
+      } else {
+        const created = await api<{task_id:string}>('analyses', { ...payload, precheck_token:checked.token }, checked.key)
+        setTask(created.task_id)
+      }
+    } catch (err) {
+      if (err === 'expired') onExpired()
+      if (typeof err === 'string' && /PRECHECK|SOURCE_CHANGED/.test(err)) setReady(undefined)
+      setFailure(err === 'ANALYSIS_SOURCE_CHANGED' ? l('样本或行情已变化，请重新对比。','Sample changed. Compare again.')
+        : err === 'ANALYSIS_REPLAY_MISSING' ? l('没有匹配的联合研究录制。','No matching recording.')
+        : l('无法完成联合研究，请检查模型、预算和数据。','Check model, budget and data. ') + (typeof err === 'string' ? err : ''))
+    } finally { setBusy(false) }
+  }
+  return <Panel title={l('AI 联合研究','AI peer research')} testId="research-peer">
+    <p>{l('主标的提供共同区间的日线，其余标的仅提供区间表现与回撤。研究结果归入主标的档案。','Only the primary supplies daily bars. Peers supply window metrics. The report is filed under the primary.')}</p>
+    <Space wrap>
+      <Select aria-label={l('主标的','Primary')} style={{minWidth:160}} value={primary} disabled={busy} onChange={setPrimary}
+        options={result.items.map(r => ({ value:r.id, label:r.code + ' ' + r.name }))} />
+      <Select aria-label={l('协作方式','Execution')} value={execution} disabled={busy} onChange={setExecution}
+        options={[{value:'multi_agent', label:l('多智能体','Multi-agent')},{value:'single_agent', label:l('单智能体','Single agent')}]} />
+      <Select aria-label={l('模型配置','Model')} value={payload.model_config_version_id} loading={models.loading}
+        disabled={busy} onChange={setModel} style={{width:170}} options={available.map(m => ({value:m.id,label:m.name}))} />
+      <Select aria-label={l('运行方式','Run mode')} value={mode} disabled={busy} onChange={setMode}
+        options={[{value:'deepseek_live',label:l('实网分析','Live')},{value:'replay',label:l('零费用回放','Replay')}]} />
+      {!task && <Button loading={busy} disabled={!payload.model_config_version_id} onClick={run}>
+        {checked ? l('确认提交联合研究','Confirm peer research') : l('预检联合研究','Check peer research')}
+      </Button>}
+      {task && <Link to={'/ai-research/runs/' + task}>{l('查看联合研究任务','Open research task')}</Link>}
+    </Space>
+    {!models.loading && !available.length && <p>{l('请先配置并启用 DeepSeek 模型。','Enable a DeepSeek model first.')}</p>}
+    {mode === 'deepseek_live' && <p>{l('确认提交后，股票代码和上述价格证据将发送至 DeepSeek 并消耗预算。后续复盘数据不发送。','Confirmation sends stock codes and price evidence to DeepSeek and uses budget. Follow-up prices are excluded.')}</p>}
+    {checked && !task && <Alert type="info" message={l('预计预算占用 ¥','Estimated budget ¥') + checked.amount} />}
+    {failure && <Alert type="error" message={failure} />}
   </Panel>
 }

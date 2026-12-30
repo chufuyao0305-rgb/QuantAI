@@ -69,6 +69,14 @@ def evidence(db, space, prediction_id):
     if sha256(json.dumps(predictions, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest() != row.prediction_sha256:
         raise ValueError('PREDICTION_INTEGRITY_FAILED')
     if row.as_of.isoformat()!=max(p['datetime'] for p in predictions): raise ValueError('PREDICTION_LINEAGE_MISMATCH')
+    import datasets
+    ds_id = lineage.get('dataset_version_id')
+    registered = datasets.get(db, space, ds_id) if ds_id else None
+    if registered is None or not (registered.get('verification') or {}).get('verified'):
+        raise ValueError('REAL_PIT_SOURCE_REQUIRED')
+    if (registered.get('quality') or {}).get('status') != 'ready':
+        raise ValueError('DATASET_QUALITY_LIMITED' if (registered.get('quality') or {}).get('status') == 'limited'
+                         else 'DATASET_QUALITY_BLOCKED')
     model_text = artifact_store.load_text(artifacts.get('model_text'), row.model_sha256)
     preprocessing_hash = lineage.get('preprocessing_sha256')
     if preprocessing_hash and sha256(json.dumps(artifacts.get('preprocessing'), sort_keys=True,separators=(',', ':')).encode()).hexdigest() != preprocessing_hash:
@@ -89,8 +97,21 @@ def evidence(db, space, prediction_id):
                   snapshot_version=lineage.get('snapshot_version'),
                   model_sha256=row.model_sha256, segments=segments,
                   input_snapshot=snapshot,
-                  strategy=dict(STRATEGY))
+                  strategy=dict(STRATEGY),
+                  verification=registered.get('verification'),
+                  quality=registered.get('quality'),
+                  calendar_version=(registered.get('calendar') or {}).get('version')
+                  or registered.get('config', {}).get('calendar_version'))
     return config, row
+
+
+def _registered_meta(db, task):
+    context = db.execute(text(
+        'SELECT pb.prediction_id,t.workspace_id FROM prediction_backtests pb JOIN tasks t ON t.id=pb.task_id WHERE pb.task_id=:id'),
+        dict(id=task)).one()
+    config, _ = evidence(db, context.workspace_id, context.prediction_id)
+    return dict(verification=config.get('verification'), quality=config.get('quality'),
+                calendar_version=config.get('calendar_version'))
 
 
 def result(db, task, engine_result):
@@ -102,7 +123,8 @@ def result(db, task, engine_result):
     final = engine_result['equity'][-1]
     if engine_result.get('synthetic') is not False or engine_result.get('mode') != 'point_in_time':
         raise ValueError('REAL_PIT_SOURCE_REQUIRED')
-    return dict(kind='prediction_backtest', schema_version=1, synthetic=False, external_calls=0,
+    meta = _registered_meta(db, task)
+    payload = dict(kind='prediction_backtest', schema_version=1, synthetic=False, external_calls=0,
                 report_id=str(task),
                 mode=engine_result['mode'], prediction_id=str(row.prediction_id),
                 prediction_sha256=engine_result['prediction_sha256'],
@@ -113,9 +135,28 @@ def result(db, task, engine_result):
                 execution=engine_result['execution'], benchmark_return=engine_result['benchmark_return'], replay_runs=engine_result['replay_runs'],
                 source_bars=engine_result['source_bars'],
                 input_evidence=engine_result['input_evidence'],
+                verification=engine_result.get('verification') or meta.get('verification'),
+                quality=engine_result.get('quality') or meta.get('quality'),
+                calendar_version=engine_result.get('calendar_version') or meta.get('calendar_version'),
+                rule_version=engine_result.get('rule_version'),
+                fee_breakdown=engine_result.get('fee_breakdown'),
+                rejects=engine_result.get('rejects') or [],
+                ledger=engine_result.get('ledger'),
+                benchmark=engine_result.get('benchmark') or dict(
+                    name='equal_weight_universe_close_to_close',
+                    definition='equal-weight close-to-close return of the frozen universe; halt days excluded from tradable inputs',
+                    missing_relative_when_unavailable=True),
                 metrics=dict(orders=len(orders), sessions=engine_result['sessions'],
                              final_cash=final['cash'], final_equity=final['equity'],
                              return_rate=final['equity'] / 100000.0 - 1),
                 orders=orders, equity=engine_result['equity'],
                 risks=['POINT_IN_TIME_BOUNDED', 'NOT_INVESTMENT_ADVICE'],
                 uncertainties=['HISTORICAL_AVAILABILITY_UNVERIFIED'])
+    predictions = None
+    try:
+        config, _ = load(db, task)
+        predictions = config.get('predictions')
+    except ValueError:
+        predictions = None
+    import performance_eval
+    return performance_eval.attach(payload, predictions=predictions)

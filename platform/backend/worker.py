@@ -324,6 +324,19 @@ def execute(self, task_id, attempt):
                 progress('step.completed', {'node_id': 'replay', 'kind': 'replay'})
             elif inputs.get('mode')!=live_budget.LIVE_MODE:
                 raise ValueError('ANALYSIS_MODE_RETIRED')
+            elif inputs.get('comparison'):
+                import analysis_prechecks as checks_mod
+                evidence = inputs['comparison_packet']
+                if checks_mod.lake_bars_sha256(evidence) != inputs['dataset_sha256']:
+                    raise ValueError('ANALYSIS_SOURCE_CHANGED')
+                progress('step.started', {'node_id': 'peer_comparison', 'kind': 'engine'})
+                limit = inputs['output_token_limit']
+                if inputs['execution_mode'] == 'multi_agent':
+                    engine_result = run_multi_agent(task, check_live, limit, evidence,
+                                                    max_calls=inputs['max_calls'], attempt=attempt)
+                else:
+                    engine_result = run_live(task, check_live, limit, evidence, attempt=attempt)
+                progress('step.completed', {'node_id': 'peer_comparison', 'kind': 'engine'})
             elif inputs.get('execution_mode') == 'multi_agent':
                 import bars
                 import research_evidence
@@ -596,6 +609,8 @@ if __name__ == "__main__":
 
     import model_monitors
     model_monitors.start(engine)
+    import research_signals
+    research_signals.start(engine)
     coordinator_instance=__import__("uuid").uuid4()
     while True:
         try:

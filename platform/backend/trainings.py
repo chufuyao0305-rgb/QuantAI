@@ -124,6 +124,9 @@ def submit(db, space, user, key, body, *, study=None):
     dataset = datasets.get(db, space, body.dataset_id)
     if dataset is None:
         raise ValueError('DATASET_MISSING')
+    if (dataset.get('quality') or {}).get('status') != 'ready':
+        raise ValueError('DATASET_QUALITY_LIMITED' if (dataset.get('quality') or {}).get('status') == 'limited'
+                         else 'DATASET_QUALITY_BLOCKED')
     sessions = dataset['config']['sessions']
     if body.segments is not None:
         segments_list = [body.segments]
@@ -216,6 +219,7 @@ def result(db, task, engine_result):
                             prediction_id=str(prediction), prediction_sha256=predictions_sha, as_of=as_of,
                             artifacts=artifacts, segments=w['segments'], attempts=w['attempts'],
                             tuning=w.get('tuning'), oos_metrics=w.get('oos_metrics'),
+                            train_metrics=w.get('train_metrics'), valid_metrics=w.get('valid_metrics'),
                             feature_importance=w.get('feature_importance'),
                             test_usage='evaluation_after_frozen_prediction_and_backtest; no_parameter_selection',
                             metrics=dict(orders=w['attempts'][0]['orders'],
@@ -235,6 +239,7 @@ def result(db, task, engine_result):
                 prediction_id=first['prediction_id'], prediction_sha256=first['prediction_sha256'],
                 as_of=first['as_of'], replay_runs=engine_result['replay_runs'],
                 metrics=first['metrics'], windows=windows, regimes=engine_result.get('regimes'), combined_oos=engine_result.get('combined_oos'),
+                overfit_guard=engine_result.get('overfit_guard'),
                 score_semantics=engine_result['score_semantics'],
                 artifacts=engine_result['windows'][0]['artifacts'],
                 risks=engine_result['risks'], uncertainties=engine_result['uncertainties'])

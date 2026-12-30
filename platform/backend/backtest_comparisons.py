@@ -24,7 +24,7 @@ class Comparison(BaseModel,extra='forbid'):
 
 
 FIELDS=('data_snapshot','universe','dates','currency','initial_cash','benchmark','metric_schema',
-        'mode','price_basis','execution','engine','environment')
+        'mode','price_basis','execution','engine','environment','calendar_version','rule_version')
 
 
 def comparability(members):

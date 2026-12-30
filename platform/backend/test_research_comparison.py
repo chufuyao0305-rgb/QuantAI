@@ -75,3 +75,87 @@ def test_compare_and_follow_up(client, tmp_path, monkeypatch):
     assert client.post('/api/v1/auth/workspace', json={'workspace_id':other}).status_code == 200
     assert client.post(url, json=body).status_code == 403
     assert client.get(plan + '/review').status_code == 403
+
+
+def test_joint_research_freezes_peer_packet_and_replays(client, monkeypatch, tmp_path):
+    import worker
+    space, _ = sign_in(client)
+    monkeypatch.setenv('QUANTAI_PIT_LAKE_ROOT', str(tmp_path / 'lake'))
+    monkeypatch.setattr(worker.live_budget, 'CONTEXT_TOKENS', 4096)
+    with engine.begin() as db:
+        real_bars.seed_lake(db, [space])
+    day = '2024-12-27'
+    catalog = client.get('/api/v1/research-industries', params=dict(as_of=day, industry='白酒', basis='catalog'))
+    assert catalog.status_code == 200, catalog.text
+    members = catalog.json()['data']['members']
+    ids = [m['instrument_id'] for m in members]
+    assert len(ids) == 2
+    config = client.post('/api/v1/model-configs', json=dict(name='Peer analysis')).json()['data']
+    assert client.put('/api/v1/budgets', json=dict(monthly_limit='10', concurrency=1, expected_version=0)).status_code == 200
+    sample = dict(instruments=ids, periods=20)
+    preview = client.post('/api/v1/research-comparison', json=dict(**sample, as_of=day)).json()['data']
+    body = dict(instrument_id=ids[0], as_of=day, model_config_version_id=config['id'],
+                comparison=dict(**sample, fingerprint=preview['fingerprint']))
+    url = '/api/v1/analyses'
+    def run(payload):
+        pre = client.post(url + '/precheck', json=payload)
+        assert pre.status_code == 200, pre.text
+        token = pre.json()['data']['precheck_token']
+        resp = client.post(url, json=dict(**payload, precheck_token=token), headers={'Idempotency-Key': str(uuid4())})
+        assert resp.status_code == 202, resp.text
+        task = resp.json()['data']['task_id']
+        worker.execute.run(task, 1)
+        detail = client.get('/api/v1/tasks/' + task).json()['data']
+        assert detail['status'] == 'succeeded', detail
+        return detail['result']
+    stale = dict(body, comparison=dict(**sample, fingerprint='0'*64))
+    assert client.post(url + '/precheck', json=stale).status_code == 422
+    assert client.post(url + '/precheck', json=dict(body, instrument_id=str(uuid4()))).status_code == 422
+    for mode in ['single_agent', 'multi_agent']:
+        request = dict(body, execution_mode=mode)
+        result = run(request)
+        packet = result['inputs']['comparison_packet']
+        assert packet['peer_comparison']['primary'] == '000858.SZ'
+        assert len(packet['peer_comparison']['items']) == 2
+        assert 'validation' not in packet and packet['bars'][-1]['date'] == day
+        assert result['report_status'] == 'review_required'
+        replay = run(dict(request, mode='replay'))
+        assert replay['external_calls'] == 0
+        assert replay['inputs']['comparison_packet'] == packet
+        assert replay['engine_result'] == result['engine_result']
+    assert client.get('/api/v1/research-archive').json()['data']['items'][0]['focus'] == 'comparison'
+
+
+def test_local_reminder_scan_deduplicates_and_versions(client, monkeypatch, tmp_path):
+    import research_signals
+    space, other = sign_in(client)
+    monkeypatch.setenv('QUANTAI_PIT_LAKE_ROOT', str(tmp_path / 'lake'))
+    with engine.begin() as db:
+        real_bars.seed_lake(db, [space])
+        instrument = str(db.scalar(text('SELECT id FROM instruments WHERE workspace_id=:s LIMIT 1'), dict(s=space)))
+    url = '/api/v1/research-tracking/' + instrument
+    saved = client.put(url, json=dict(date='2024-11-01', note='draft')).json()['data']
+    evidence = dict(baseline='2024-11-02', latest='2024-11-05', disclosure='2024-11-03')
+    monkeypatch.setattr(rc, 'review', lambda *args: evidence)
+    def scan():
+        with engine.begin() as db:
+            db.execute(text('UPDATE research_tracking SET next_scan=now() WHERE workspace_id=:s'), dict(s=space))
+        for _ in range(100):
+            if not research_signals.scan_one(engine):
+                break
+    inbox = '/api/v1/research-reminders'
+    scan()
+    items = client.get(inbox).json()['data']['items']
+    assert len(items) == 1 and items[0]['disclosure'] == '2024-11-03'
+    mark = inbox + '/' + instrument + '/read'
+    key = items[0]['key']
+    assert client.post(mark, params=dict(key=key)).status_code == 200
+    scan()
+    assert not client.get(inbox).json()['data']['items']
+    evidence['latest'] = '2024-11-06'
+    scan()
+    assert client.post(mark, params=dict(key=key)).status_code == 409
+    assert client.get(inbox).json()['data']['items'][0]['latest'] == '2024-11-06'
+    assert client.put(url, json=dict(expected_version=saved['updated_at'], note='new')).status_code == 200
+    assert client.post('/api/v1/auth/workspace', json=dict(workspace_id=other)).status_code == 200
+    assert client.get(inbox).status_code == 403

@@ -23,6 +23,7 @@ export function ResearchHome() {
     ['experiments','quantStudies',can('trainings.submit')],
     ['models','quantRegistry',can('ml_models.read')],
     ['signals','quantSignals',can('ml_predictions.read')],
+    ['archives','quantArchives',can('ml_models.read')],
   ] as const
   const ready = runs.data && lake.data
   return <FormalPage title={tn('nav.quantHome')} desc={zh?'概览按最近返回的实验记录统计，含数据集训练和全市场研究。':'Recent dataset and market-wide runs.'}

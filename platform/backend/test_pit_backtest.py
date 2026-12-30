@@ -228,13 +228,15 @@ def test_cn_costs_enforce_min_commission_stamp_duty_and_100_share_lots():
 
     exec_p, comm, tax, fee = cn.fill_and_costs("buy", 10.0, 100, "2024-01-05")
     assert exec_p == 10.005  # +5 bps slippage
-    assert comm == 5.0 and tax == 0.0 and fee == 5.0  # minimum 5 CNY commission
+    transfer = round(10.005 * 100 * 0.00001, 6)
+    assert comm == 5.0 and tax == 0.0 and fee == round(5.0 + transfer, 6)  # min commission + transfer fee
 
     exec_p2, comm2, tax2, fee2 = cn.fill_and_costs("sell", 100.0, 1000, "2024-01-05")
     assert exec_p2 == 99.95  # -5 bps slippage
     assert comm2 == round(99950.0 * 0.0003, 6)
     assert tax2 == round(99950.0 * 0.0005, 6)  # 0.05% post-2023-08-28
-    assert fee2 == round(comm2 + tax2, 6)
+    transfer2 = round(99950.0 * 0.00001, 6)
+    assert fee2 == round(comm2 + tax2 + transfer2, 6)
 
     _, _, tax_old, _ = cn.fill_and_costs("sell", 100.0, 1000, "2023-08-01")
     assert tax_old == round(99950.0 * 0.001, 6)  # 0.1% pre-2023-08-28

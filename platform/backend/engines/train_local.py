@@ -7,8 +7,13 @@ Supports:
 """
 import argparse
 import json
+import sys
 from hashlib import sha256 as _digest
 from pathlib import Path
+
+_BACKEND = Path(__file__).resolve().parents[1]
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
 import numpy as np
 import pandas as pd
@@ -50,6 +55,25 @@ def validate_selected(features, label_dates, cal, segments, selected, warmup=3):
         mask = (days >= start) & (days <= end) & (days >= min_session) & actual_labels.notna() & (actual_labels <= end)
         if not features.index[mask].equals(selected[name]):
             raise ValueError('LABEL_BOUNDARY_LEAKAGE')
+
+
+def _predict_frozen_segment(features, selected, name, run_dir, model_type):
+    """Score a sealed train/valid segment with the already frozen model. Evaluation only."""
+    prep = json.loads((run_dir / 'preprocessing.json').read_text(encoding='utf-8'))
+    frame = features.loc[selected[name]]
+    mean = np.asarray(prep['mean'], dtype='float64')
+    scale = np.asarray(prep['scale'], dtype='float64')
+    scaled = (frame.to_numpy(dtype='float64') - mean) / scale
+    if model_type == 'lightgbm':
+        from lightgbm import Booster
+        booster = Booster(model_file=str(run_dir / 'model.txt'))
+        values = booster.predict(scaled)
+    elif model_type == 'ridge':
+        payload = json.loads((run_dir / 'model.txt').read_text(encoding='utf-8'))
+        values = scaled @ np.asarray(payload['coef'], dtype='float64') + float(payload['intercept'])
+    else:
+        return None
+    return pd.Series(values, index=frame.index, name='score', dtype='float64')
 
 
 def _oos_ic_metrics(scores: pd.Series, targets: pd.Series) -> dict:
@@ -309,6 +333,10 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
                 preprocessing=json.loads((run_dir / 'preprocessing.json').read_text(encoding='utf-8')),
                 predictions=json.loads(flat.to_json(orient='records', date_format='iso')),
                 evaluation=json.loads(eval_flat.to_json(orient='records', date_format='iso')))
+    train_scores = _predict_frozen_segment(features, selected, 'train', output / f'window-{window_index}' / 'run-1', model_type)
+    valid_scores = _predict_frozen_segment(features, selected, 'valid', output / f'window-{window_index}' / 'run-1', model_type)
+    train_metrics = _oos_ic_metrics(train_scores, targets) if train_scores is not None else dict(ic_mean=None, rank_ic_mean=None, icir=None, days=0)
+    valid_metrics = _oos_ic_metrics(valid_scores, targets) if valid_scores is not None else dict(ic_mean=None, rank_ic_mean=None, icir=None, days=0)
     if attempts[0]['model_sha256'] != attempts[1]['model_sha256']:
         raise ValueError('MODEL_REPLAY_MISMATCH')
     run_dir = output / f'window-{window_index}'
@@ -323,6 +351,7 @@ def _run_window(features, targets, label_dates, bars, cal, version, feature_vers
             raise ValueError('ARTIFACT_REPLAY_MISMATCH')
     return dict(index=window_index, tuning=tuning, segments=segment_idx, selected=selected, purged=purged,
                 attempts=attempts, artifacts=artifacts, oos_metrics=oos_metrics,
+                train_metrics=train_metrics, valid_metrics=valid_metrics,
                 feature_importance=top_importance, _evaluation=frozen_eval)
 
 
@@ -406,8 +435,12 @@ def run(output, config):
                                  rows={name: int(len(w['selected'][name])) for name in ('train', 'valid', 'test')},
                                  purged_rows=w['purged'], attempts=w['attempts'],
                                  oos_metrics=w['oos_metrics'],
+                                 train_metrics=w.get('train_metrics'),
+                                 valid_metrics=w.get('valid_metrics'),
                                  feature_importance=w['feature_importance'],
                                  artifacts=w['artifacts']) for w in windows])
+    import overfit_guard
+    summary['overfit_guard'] = overfit_guard.build(summary, summary.get('mining'))
     artifact = output / 'result.json'
     artifact.write_bytes(encoded(summary))
     return dict(result_path=str(artifact), sha256=sha256(artifact))

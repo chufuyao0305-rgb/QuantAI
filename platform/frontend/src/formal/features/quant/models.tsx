@@ -53,6 +53,29 @@ type PredictionReport = {
   equity: { date: string; cash: number; equity: number }[]
   orders: { side: string; instrument_id: string; date: string; shares: number; price: number; fee: number; signal_available_at: string }[]
   risks: string[]
+  rule_version?: string
+  calendar_version?: string
+  fee_breakdown?: Record<string, number>
+  rejects?: unknown[]
+  verification?: { verified?: boolean }
+  benchmark?: { name?: string }
+  execution?: { rule_version?: string; benchmark?: string }
+  evaluation?: {
+    schema?: Record<string, unknown>
+    values?: Record<string, { value?: number | null; reason?: string | null; unit?: string }>
+    by_benchmark?: Record<string, {
+      name?: string
+      return_basis?: string
+      complete?: boolean
+      missing?: { policy?: string; count?: number }
+      alignment?: { start?: string; end?: string; sessions?: number }
+      excess_return?: { value?: number | null; reason?: string | null }
+      information_ratio?: { value?: number | null; reason?: string | null }
+      tracking_error?: { value?: number | null; reason?: string | null }
+    }>
+    benchmarks?: { archive?: { return_basis?: string; content_sha256?: string; source?: string } }
+  }
+  robustness?: { trial_count?: number; quotes_frozen?: boolean }
 }
 
 type PredictionTask = { task_id: string; status: string; result?: PredictionReport; can_cancel: boolean }
@@ -322,6 +345,50 @@ export function QuantModelsPage({signals=false}:{signals?:boolean}) {
               <KpiCard label={t('backtestFinalEquity')} value={view.metrics.final_equity} />
               <KpiCard label={t('backtestReturn')} value={view.metrics.return_rate} />
             </KpiRow>
+            <p className="formal-note">{view.verification?.verified ? tf('quant.sourceVerified') : (view.verification ? tf('quant.sourceUnverified') : '—')}</p>
+            <p className="formal-note">{tf('quant.ruleVersion')}: {String(view.rule_version || view.execution?.rule_version || '—')} · {tf('quant.calendarVersion')}: {String(view.calendar_version || '—')}</p>
+            <p className="formal-note">{tf('quant.benchmarkUsed')}: {String(view.benchmark?.name || view.execution?.benchmark || 'equal_weight_universe_close_to_close')}</p>
+            {view.evaluation && <>
+              <h4 className="formal-subhead">{tf('quant.multiBenchmark')}</h4>
+              <p className="formal-note">{tf('quant.returnBasis')}: {String(view.evaluation.benchmarks?.archive?.return_basis || 'price_index')} · {tf('quant.missingPolicy')}: no_zero_fill</p>
+              <p className="formal-note">{tf('quant.metricFormula')}: {JSON.stringify(view.evaluation.schema)}</p>
+              <Table<{ code: string; name?: string; return_basis?: string; complete?: boolean; excess?: number | null; ir?: number | null; te?: number | null; missing?: number; window?: string }>
+                className="qa-table"
+                rowKey="code"
+                size="small"
+                pagination={false}
+                dataSource={Object.entries(view.evaluation.by_benchmark || {}).map(([code, row]) => ({
+                  code,
+                  name: row.name,
+                  return_basis: row.return_basis,
+                  complete: row.complete,
+                  excess: row.excess_return?.value ?? null,
+                  ir: row.information_ratio?.value ?? null,
+                  te: row.tracking_error?.value ?? null,
+                  missing: row.missing?.count,
+                  window: `${row.alignment?.start || '—'} ~ ${row.alignment?.end || '—'}`,
+                }))}
+                columns={[
+                  { title: tf('quant.benchmarkUsed'), dataIndex: 'name' },
+                  { title: tf('quant.returnBasis'), dataIndex: 'return_basis' },
+                  { title: tf('quant.alignmentWindow'), dataIndex: 'window' },
+                  { title: tf('quant.excessReturn'), dataIndex: 'excess', render: (v: number | null) => v ?? '—' },
+                  { title: tf('quant.informationRatio'), dataIndex: 'ir', render: (v: number | null) => v ?? '—' },
+                  { title: tf('quant.trackingError'), dataIndex: 'te', render: (v: number | null) => v ?? '—' },
+                  { title: tf('quant.missingPolicy'), dataIndex: 'missing' },
+                ]}
+              />
+              <KpiRow>
+                <KpiCard label={tf('quant.excessReturn')} value={view.evaluation.values?.excess_return?.value ?? view.evaluation.values?.excess_return?.reason ?? '—'} />
+                <KpiCard label={tf('quant.informationRatio')} value={view.evaluation.values?.information_ratio?.value ?? view.evaluation.values?.information_ratio?.reason ?? '—'} />
+                <KpiCard label={tf('quant.trackingError')} value={view.evaluation.values?.tracking_error?.value ?? view.evaluation.values?.tracking_error?.reason ?? '—'} />
+                <KpiCard label={tf('quant.drawdownRecovery')} value={view.evaluation.values?.max_drawdown_recovery_sessions?.value ?? view.evaluation.values?.max_drawdown_recovery_sessions?.reason ?? '—'} />
+                <KpiCard label={tf('quant.costShare')} value={view.evaluation.values?.cost_share?.value ?? view.evaluation.values?.cost_share?.reason ?? '—'} />
+              </KpiRow>
+            </>}
+            {view.robustness && <p className="formal-note">{tf('quant.robustness')}: {tf('quant.trialCount')} {view.robustness.trial_count ?? 0}</p>}
+            {view.fee_breakdown && <p className="formal-note">{tf('quant.feeBreakdown')}: {JSON.stringify(view.fee_breakdown)}</p>}
+            {(view.rejects?.length ?? 0) > 0 && <p className="formal-note">{tf('quant.rejects')}: {(view.rejects ?? []).length}</p>}
             <h4 className="formal-subhead">{t('predictionLineage')}</h4>
             <Descriptions column={1} size="small" bordered>
               <Descriptions.Item label={t('trainingPredictionId')}>

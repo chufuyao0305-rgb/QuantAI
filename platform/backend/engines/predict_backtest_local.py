@@ -5,6 +5,7 @@ backtest with it, rather than regenerating a signal from fresh bars.
 """
 import argparse
 import json
+import sys
 from hashlib import sha256 as digest
 from pathlib import Path
 
@@ -15,6 +16,10 @@ import feature_library as fl
 import qlib_pipeline as pipeline
 from qlib_pipeline import encoded, sha256
 import train_local
+
+_BACKEND = Path(__file__).resolve().parents[1]
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
 
 def run(output, config):
@@ -76,19 +81,66 @@ def run(output, config):
     source = bars.reset_index()
     source['instrument'] = source['instrument'].map(train_local.from_qlib_symbol)
     source['datetime'] = source['datetime'].dt.strftime('%Y-%m-%d')
+    import cn_market_rules as cn
+    import exchange_calendar
+    import research_ledger
+    bars_json = json.loads(source.to_json(orient='records'))
+    enriched = []
+    fee_totals = dict(commission=0.0, stamp_duty=0.0, transfer_fee=0.0, total=0.0)
+    rejects = []
+    for order in orders:
+        inst = order['instrument']
+        day = str(order['executed_at'])[:10]
+        side = 'buy' if order['direction'] == 1 else 'sell'
+        fees = cn.fee_breakdown(side, order['price'], order['filled'], day, instrument=inst)
+        for key in fee_totals:
+            fee_totals[key] += fees[key] if key != 'total' else fees['total']
+        item = dict(order, fee_breakdown=fees, rule_version=cn.RULE_VERSION)
+        if order['filled'] <= 0:
+            rejects.append(dict(instrument_id=inst, date=day, side=side, reason='UNFILLED_OR_BLOCKED',
+                                rule_version=cn.RULE_VERSION))
+        enriched.append(item)
+    ledger = research_ledger.replay(
+        [dict(side='buy' if o['direction']==1 else 'sell', instrument_id=o['instrument'],
+              date=str(o['executed_at'])[:10], price=o['price'], shares=o['filled']) for o in enriched if o['filled']>0],
+        [dict(instrument_id=b['instrument'], date=b['datetime'], close=b['close']) for b in bars_json],
+        initial_cash=100000.0)
+    comparison = research_ledger.compare_equity(equity, ledger['equity'], tol=5.0)
+    bench = curve['bench']
+    benchmark_missing = (not np.isfinite(bench.to_numpy()).all()) if hasattr(bench, 'to_numpy') else False
     result = dict(engine='Qlib', mode='point_in_time',
                   synthetic=False, external_calls=0,
                   kind='prediction_backtest', prediction_sha256=config['prediction_sha256'],
                   snapshot_version=manifest['version'], feature_version=config['feature_version'],
                   model_sha256=config['model_sha256'],
-                  benchmark_return=float((1 + curve['bench']).prod() - 1),
+                  benchmark_return=None if benchmark_missing else float((1 + curve['bench']).prod() - 1),
                   actual_strategy=dict(topk=topk, n_drop=drop),
-                  replay_runs=2, orders=orders, equity=equity, sessions=len(curve),
-                  source_bars=json.loads(source.to_json(orient='records')),
+                  replay_runs=2, orders=enriched, equity=equity, sessions=len(curve),
+                  source_bars=bars_json,
                   input_evidence=dict(snapshot_version=manifest['version'],
                                       prediction_sha256=config['prediction_sha256']),
                   execution={**manifest['config'], 'topk':topk, 'n_drop':drop,
-                             'signal': 'frozen prediction ranking; next session open'})
+                             'signal': 'frozen prediction ranking; next session open',
+                             'rule_version': cn.RULE_VERSION,
+                             'qlib_limit_threshold': pipeline.CONFIG['exchange']['limit_threshold'],
+                             'engine_note': 'Qlib uses a uniform 0.095 threshold internally; shared board rules are recorded on the report and used by the independent ledger'},
+                  calendar_version=exchange_calendar.version_id(),
+                  rule_version=cn.RULE_VERSION,
+                  fee_breakdown=fee_totals,
+                  rejects=rejects,
+                  ledger=dict(rule_version=ledger['rule_version'], comparison=comparison,
+                              note='Independent replay uses shared commission, stamp duty and transfer fee; Qlib cash may differ by the engine fee model'),
+                  benchmark=dict(name='equal_weight_universe_close_to_close',
+                                 constituents='frozen prediction universe',
+                                 weight='equal',
+                                 return_span='close-to-close',
+                                 halt_policy='halted names are not given tradable bars',
+                                 missing=benchmark_missing),
+                  frozen=dict(calendar_version=exchange_calendar.version_id(),
+                              rule_version=cn.RULE_VERSION,
+                              snapshot_version=manifest['version'],
+                              model_sha256=config['model_sha256'],
+                              prediction_sha256=config['prediction_sha256']))
     artifact = output / 'result.json'
     artifact.write_bytes(encoded(result))
     return dict(result_path=str(artifact), sha256=sha256(artifact))

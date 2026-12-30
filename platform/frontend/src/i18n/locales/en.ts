@@ -169,6 +169,7 @@ export const en: Dict = {
     quantData: 'Research datasets',
     quantDatasets: 'Datasets',
     quantFactors: 'Factor research',
+    quantArchives: 'Research archives',
     quantExperiments: 'Experiments',
     quantModels: 'Models & predictions',
     strategies: 'Strategies',

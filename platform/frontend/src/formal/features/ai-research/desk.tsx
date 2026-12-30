@@ -201,7 +201,7 @@ function HistoryView({ data, tracked, archive, tracking, page, setPage, input, s
   const visible = archive ? archiveRows : rows.filter(r => (!id || r.instrument_id === id) && label(r).toLowerCase().includes(query))
   const instrumentsCount = data.stats ? data.stats.instruments : symbols.length
   const activeCount = data.stats ? data.stats.active : data.items.filter(r => ACTIVE.includes(r.status)).length
-  const focus = (r: Run) => ({ earnings: l('盈利质量', 'Earnings'), risk: l('风险排查', 'Risk'), trend: l('价格趋势', 'Trend') }[r.focus || ''] || l('综合研判', 'Overview'))
+  const focus = (r: Run) => ({ comparison: l('联合研究','Peer study'), earnings: l('盈利质量', 'Earnings'), risk: l('风险排查', 'Risk'), trend: l('价格趋势', 'Trend') }[r.focus || ''] || l('综合研判', 'Overview'))
   return <>
     <KpiRow>
       <KpiCard label={l('研究标的', 'Securities')} value={instrumentsCount} />
@@ -209,6 +209,7 @@ function HistoryView({ data, tracked, archive, tracking, page, setPage, input, s
       <KpiCard label={l('到期复盘', 'Reviews due')} value={dueCount} />
       <KpiCard label={l('执行中', 'Active')} value={activeCount} />
     </KpiRow>
+    {!archive && <ReminderInbox />}
     {notice && <Alert type="info" closable onClose={() => setNotice('')} message={notice} />}
     {Object.values(states).includes('conflict') && <Alert type="warning" message={l('其他页面已修改此计划。草稿未覆盖服务器，请先复制笔记，再刷新核对。','Plan changed elsewhere. Copy your draft before reloading.')} />}
     {Object.entries(states).filter(([,state]) => state === 'failed' || state === 'deleteFailed').map(([symbol, state]) =>
@@ -276,4 +277,46 @@ function HistoryView({ data, tracked, archive, tracking, page, setPage, input, s
         total={data.total ?? data.items.length} showSizeChanger={false} onChange={setPage} />}
     </Panel>
   </>
+}
+
+function ReminderInbox() {
+  type Signal = { key:string; instrument_id:string; code:string; name:string; due?:string; disclosure?:string; latest?:string }
+  const { api, onExpired } = useFormal()
+  const { i18n } = useTranslation()
+  const l = (zh:string,en:string) => i18n.language === 'en' ? en : zh
+  const { data, error, reload } = useLoad<{items:Signal[]}>('research-reminders','analyses.submit')
+  const [failed, setFailed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    const timer = window.setInterval(() => { if (!document.hidden) reload() }, 60000)
+    return () => window.clearInterval(timer)
+  }, [reload])
+  async function read(row: Signal) {
+    setFailed(false)
+    setBusy(true)
+    try {
+      await api('research-reminders/' + row.instrument_id + '/read?key=' + row.key, {})
+      reload()
+    } catch (reason) {
+      if (reason === 'expired') onExpired()
+      else setFailed(true)
+    } finally { setBusy(false) }
+  }
+  if (error) return <Button onClick={reload}>{l('重试读取复研提醒','Retry reminders')}</Button>
+  if (!data?.items.length) return null
+  return <Panel title={l('复研提醒','Follow-up inbox') + ' · ' + data.items.length} testId="research-reminders">
+    {failed && <Alert type="warning" message={l('提醒可能已变化，请刷新后重试。','Reminder may have changed. Refresh to retry.')} action={<Button onClick={reload}>{l('刷新','Refresh')}</Button>} />}
+    <Table<Signal> rowKey="instrument_id" size="small" dataSource={data.items} pagination={{pageSize:5, hideOnSinglePage:true}} columns={[
+      { title:l('标的','Security'), render:(_,r) => r.code + ' ' + (r.name || '') },
+      { title:l('本地证据与计划','Evidence and schedule'), render:(_,r) => <Space wrap>
+        {r.due && <Tag color="orange">{l('复盘到期 ','Review due ')}{r.due}</Tag>}
+        {r.disclosure && <Tag color="blue">{l('财报披露 ','Filing ')}{r.disclosure}</Tag>}
+        {r.latest && <Tag>{l('新日线 ','New close ')}{r.latest}</Tag>}
+      </Space> },
+      { title:l('操作','Actions'), render:(_,r) => <Space>
+        <Link to={'/ai-research/new?instrument=' + r.instrument_id + '&focus=' + (r.disclosure ? 'earnings' : r.latest ? 'trend' : 'general')}>{l('准备复研','Prepare review')}</Link>
+        <Button size="small" disabled={busy} onClick={() => read(r)}>{l('标为已读','Mark read')}</Button>
+      </Space> },
+    ]} />
+  </Panel>
 }

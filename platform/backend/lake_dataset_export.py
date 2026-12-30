@@ -116,24 +116,58 @@ def export(out_dir: Path, start: date, end: date, *, universe_size: int = 1500,
         con.execute("CREATE TEMP TABLE mem(inst VARCHAR)")
         con.executemany("INSERT INTO mem VALUES (?)", [(m,) for m in members])
 
-        bars = con.sql(f"""
-            SELECT regexp_replace(f.inst, '^CN:(SH|SZ|BJ):', '\\1') AS instrument, f.d AS date,
+        raw_bars = con.sql(f"""
+            SELECT f.inst AS instrument_id, regexp_replace(f.inst, '^CN:(SH|SZ|BJ):', '\\1') AS instrument,
+                   f.d AS date, f.name, f.prev_close, f.age,
                    f.open * factor AS open, f.high * factor AS high, f.low * factor AS low,
                    f.close * factor AS close, f.volume / factor AS volume, f.amount, factor,
-                   CASE WHEN age > {NO_LIMIT_SESSIONS} AND prev_close > 0
-                             AND f.open >= round(prev_close * (1 + band), 2) - 1e-6 THEN 1.0 ELSE 0.0 END AS limit_buy,
-                   CASE WHEN age > {NO_LIMIT_SESSIONS} AND prev_close > 0
-                             AND f.open <= round(prev_close * (1 - band), 2) + 1e-6 THEN 1.0 ELSE 0.0 END AS limit_sell
+                   f.open AS raw_open
             FROM f JOIN mem USING (inst)
             WHERE f.d >= DATE '{start}'
             ORDER BY 1, 2
-        """).to_arrow_table()
+        """).to_arrow_table().to_pylist()
     finally:
         con.close()
+
+    import cn_market_rules as cn
+    import exchange_calendar
+    ipo = {}
+    try:
+        import pyarrow.parquet as pq
+        for rec in pq.read_table(ref_dir / "instruments.parquet").to_pylist():
+            ipo[rec["instrument_id"]] = rec.get("ipo_date")
+    except Exception:
+        ipo = {}
+    rebuilt = []
+    for row in raw_bars:
+        inst = row["instrument_id"]
+        day = row["date"].isoformat() if hasattr(row["date"], "isoformat") else str(row["date"])[:10]
+        is_st = "ST" in str(row.get("name") or "").upper()
+        is_delisting = "退" in str(row.get("name") or "")
+        listing_sessions = int(row.get("age") or 0)
+        listed = ipo.get(inst)
+        if listed:
+            listed_s = listed.isoformat() if hasattr(listed, "isoformat") else str(listed)[:10]
+            try:
+                listing_sessions = len(exchange_calendar.sessions(exchange_calendar.exchange_of(inst), listed_s, day))
+            except ValueError:
+                pass
+        elif listed is None and ipo:
+            listing_sessions = 10**6
+        ratio = cn.price_limit_ratio(inst, day, is_st=is_st, listing_sessions=listing_sessions,
+                                     is_delisting=is_delisting)
+        prev = float(row["prev_close"] or 0)
+        raw_open = float(row["raw_open"] or 0)
+        limit_buy = 1.0 if cn.limit_block_reason("buy", raw_open, prev, ratio) else 0.0
+        limit_sell = 1.0 if cn.limit_block_reason("sell", raw_open, prev, ratio) else 0.0
+        rebuilt.append(dict(instrument=row["instrument"], date=row["date"], open=row["open"], high=row["high"],
+                            low=row["low"], close=row["close"], volume=row["volume"], amount=row["amount"],
+                            factor=row["factor"], limit_buy=limit_buy, limit_sell=limit_sell))
 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    bars = pa.Table.from_pylist(rebuilt)
     pq.write_table(bars, out_dir / "bars.parquet")
     pq.write_table(pa.Table.from_pylist(universe_rows), out_dir / "universe.parquet")
 
@@ -152,6 +186,7 @@ def export(out_dir: Path, start: date, end: date, *, universe_size: int = 1500,
         rows=bars.num_rows, sessions=len([s for s in sessions if start <= s <= end]),
         reference=dict(built_at=ref_manifest["built_at"], last_session=ref_manifest["last_session"]),
         files=files,
+        rule_version=__import__("cn_market_rules").RULE_VERSION,
     )
     manifest["version"] = hashlib.sha256(json.dumps(
         {k: manifest[k] for k in ("start_date", "end_date", "universe", "files")},

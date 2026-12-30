@@ -42,6 +42,10 @@ def create_deployment(db, space, user, body: DeploymentCreate) -> dict:
     if strat is None:
         raise ValueError('STRATEGY_MISSING')
     paper.read(db, space, user, body.account_id)
+    if strat.get('kind') == 'prediction_topk_dropout':
+        import paper_admission
+        version_id = strat.get('latest_version_id') or strat.get('version_id')
+        paper_admission.require_active(db, space, user, version_id, body.account_id)
     row = db.execute(
         text("""
         INSERT INTO strategy_deployments (workspace_id, owner_id, strategy_id, account_id, name, max_orders_per_run)
@@ -173,8 +177,47 @@ def _eval_dataset(db, space, acc_row, visible_bars: list[dict], as_of: str) -> d
     )
 
 
-def _compute_signals(strategy: dict, maps: tuple, top_n: int, as_of: str) -> list[dict]:
+def _prediction_signals(db, space, strategy: dict, maps: tuple, top_n: int, as_of: str) -> list[dict]:
+    import trainings
+    bars_by_inst, _, _ = maps
+    provenance = strategy.get('provenance') or {}
+    prediction_id = provenance.get('prediction_id')
+    if not prediction_id:
+        raise ValueError('STRATEGY_PREDICTION_MISSING')
+    scores = trainings.prediction_scores(db, space, prediction_id)
+    day = str(as_of)[:10]
+    visible = [
+        item for item in scores['items']
+        if str(item.get('date') or '')[:10] <= day
+        and str(item.get('available_at') or item.get('date') or '')[:10] <= day
+    ]
+    if not visible:
+        return []
+    latest = max(str(item['date'])[:10] for item in visible)
+    ranked = sorted(
+        [item for item in visible if str(item['date'])[:10] == latest],
+        key=lambda item: float(item['score']), reverse=True,
+    )
+    current = {sym: series for sym, series in bars_by_inst.items() if series and str(series[-1]['date'])[:10] == day}
+    signals = []
+    for item in ranked:
+        inst = item['instrument']
+        if inst not in current:
+            continue
+        signals.append(dict(
+            instrument=inst, side='buy', score=item['score'],
+            ref_price=current[inst][-1]['raw_close'],
+            reason='frozen_prediction_topk',
+        ))
+        if len(signals) >= top_n:
+            break
+    return signals
+
+
+def _compute_signals(strategy: dict, maps: tuple, top_n: int, as_of: str, db=None, space=None) -> list[dict]:
     bars_by_inst, val_by_inst, fund_by_inst = maps
+    if strategy.get('kind') == 'prediction_topk_dropout':
+        return _prediction_signals(db, space, strategy, maps, top_n, as_of)
     if strategy.get('kind') == 'valuation_value' and not val_by_inst:
         raise ValueError('PIT_VALUATIONS_REQUIRED')
     current = {sym: s for sym, s in bars_by_inst.items() if s and s[-1]['date'] == str(as_of)[:10]}
@@ -249,8 +292,12 @@ def run_deployment(db, space, user, deployment_id: UUID, idempotency_key: UUID) 
     strat = strategies.get(db, space, dep.strategy_id)
     if strat is None:
         raise ValueError('STRATEGY_MISSING')
-    if strat.get('kind') not in ('close_momentum', 'valuation_value', 'dsl_rules'):
+    if strat.get('kind') not in ('close_momentum', 'valuation_value', 'dsl_rules', 'prediction_topk_dropout'):
         raise ValueError('STRATEGY_TYPE_MISMATCH')
+    if strat.get('kind') == 'prediction_topk_dropout':
+        import paper_admission
+        version_id = strat.get('latest_version_id') or strat.get('version_id')
+        paper_admission.require_active(db, space, user, version_id, dep.account_id)
 
     acc_state = paper.read(db, space, user, dep.account_id)
     acc_row = paper.get(db, space, user, dep.account_id)
@@ -267,7 +314,7 @@ def run_deployment(db, space, user, deployment_id: UUID, idempotency_key: UUID) 
     day = str(as_of)[:10]
     visible_bars = [b for b in acc_row.snapshot['bars'] if str(b['date'])[:10] <= day]
     maps = strategy_eval.bars_maps_from_dataset(_eval_dataset(db, space, acc_row, visible_bars, day))
-    top_n = strategy_eval.default_top_n(strat)
+    top_n = int((strat.get('params') or {}).get('topk') or strategy_eval.default_top_n(strat))
     version_id = strat.get('latest_version_id') or strat.get('version_id')
     dates = [str(d)[:10] for d in (acc_row.snapshot.get('dates') or [])]
     hold = strategy_eval.hold_days(strat)
@@ -324,7 +371,7 @@ def run_deployment(db, space, user, deployment_id: UUID, idempotency_key: UUID) 
             signals.append(dict(old, ref_price=float(price) if price is not None else old.get('ref_price')))
     else:
         anchor = day
-        signals = _compute_signals(strat, maps, top_n, day)
+        signals = _compute_signals(strat, maps, top_n, day, db=db, space=space)
         for sig in signals:
             inst = sig['instrument']
             sig['entry_close'] = (prior_entry.get(inst) if inst in positions else None) or sig['ref_price']

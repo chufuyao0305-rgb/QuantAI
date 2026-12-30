@@ -67,6 +67,8 @@ def cn_execution_profile(
             "t_plus_1": True,
             "price_limits": "board_specific",
             "stamp_duty": "historical_cn_schedule",
+            "transfer_fee": "chinaclear_historical",
+            "rule_version": cn.RULE_VERSION,
             "trade_unit": trade_unit,
             "commission_rate": commission_rate,
             "min_commission": min_commission,
@@ -197,13 +199,15 @@ class CNBacktestKernel:
             self.blocked.append(dict(side="sell", instrument_id=symbol, date=day, shares=can_sell, reason=reason))
             return 0
         exec_price, commission, tax, total_fee = cn.fill_and_costs(
-            "sell", bar["open"], can_sell, day, low=bar["low"], high=bar["high"],
+            "sell", bar["open"], can_sell, day, low=bar["low"], high=bar["high"], instrument=symbol,
         )
+        breakdown = cn.fee_breakdown("sell", exec_price, can_sell, day, instrument=symbol)
         self.cash += exec_price * can_sell - total_fee
         self._consume_lots(symbol, can_sell, day)
         self.orders.append(dict(
             side="sell", instrument_id=symbol, date=day, price=exec_price,
-            shares=can_sell, commission=commission, tax=tax, fee=total_fee,
+            shares=can_sell, commission=commission, tax=tax, transfer_fee=breakdown["transfer_fee"],
+            fee=total_fee, rule_version=cn.RULE_VERSION,
             signal_available_at=signal_at, executed_at=day + "T09:30:00+08:00",
         ))
         return can_sell
@@ -227,20 +231,22 @@ class CNBacktestKernel:
             ))
             return 0
         cap = self.cash if budget_cap is None else min(self.cash, budget_cap)
-        affordable = cn.max_affordable_lots(cap, bar["open"], day, high=bar["high"])
+        affordable = cn.max_affordable_lots(cap, bar["open"], day, high=bar["high"], instrument=symbol)
         shares = affordable if want_shares is None else min(want_shares, affordable)
         if shares <= 0:
             return 0
         exec_price, commission, tax, total_fee = cn.fill_and_costs(
-            "buy", bar["open"], shares, day, low=bar["low"], high=bar["high"],
+            "buy", bar["open"], shares, day, low=bar["low"], high=bar["high"], instrument=symbol,
         )
+        breakdown = cn.fee_breakdown("buy", exec_price, shares, day, instrument=symbol)
         if exec_price * shares + total_fee > self.cash + 1e-9:
             return 0
         self.cash -= exec_price * shares + total_fee
         self.lots.setdefault(symbol, []).append((shares, day, exec_price))
         self.orders.append(dict(
             side="buy", instrument_id=symbol, date=day, price=exec_price,
-            shares=shares, commission=commission, tax=tax, fee=total_fee,
+            shares=shares, commission=commission, tax=tax, transfer_fee=breakdown["transfer_fee"],
+            fee=total_fee, rule_version=cn.RULE_VERSION,
             signal_available_at=signal_at, executed_at=day + "T09:30:00+08:00",
         ))
         return shares

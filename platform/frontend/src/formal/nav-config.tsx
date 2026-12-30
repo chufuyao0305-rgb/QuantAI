@@ -81,6 +81,7 @@ export function useMenus(): MenuProps['items'] {
           { key: '/quant/experiments', label: t('nav.quantStudies'), anyOf: ['trainings.submit'] },
           { key: '/quant/models', label: t('nav.quantRegistry'), anyOf: ['ml_models.read'] },
           { key: '/quant/signals', label: t('nav.quantSignals'), anyOf: ['ml_predictions.read'] },
+          { key: '/quant/archives', label: t('nav.quantArchives'), anyOf: ['ml_models.read'] },
         ],
       },
       { key: '/strategies', icon: <SlidersOutlined />, label: t('nav.strategies'), anyOf: ['strategies.read', 'strategies.manage'] },

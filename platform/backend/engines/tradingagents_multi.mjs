@@ -340,6 +340,9 @@ const engine = createEngine({
 });
 
 const question =
+  (evidence.peer_comparison ? 'Compare ALL peer codes using these audited price summaries (returns as fractions): ' +
+    JSON.stringify(evidence.peer_comparison) +
+    '. Cite the shared dates. Delegate comparison and risk review where possible. Tools cover the primary security only. Never infer peer fundamentals. ' : '') +
   `Focus: ${evidence.focus || 'general'}. Reply in ${evidence.language === 'zh' ? 'Chinese' : 'English'}. Include counterevidence, invalidation conditions and follow-up indicators. ` +
   `Conduct a multi-agent investment research analysis for ${engineKey(evidence.instrument) || 'the target security'} ` +
   `as of ${evidence.as_of || 'latest available date'}. Use the local PIT data tools (quote, price_history, statements, technicals, news). ` +

@@ -14,7 +14,7 @@ import math
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import text
 
 import pit_lake_engine
@@ -28,6 +28,28 @@ ALLOWED_FACTORS = frozenset({
     "roe", "np_margin", "gp_margin", "net_profit_yoy", "debt_to_assets", "cfo_to_np",
     "turnover",
 })
+
+RANGE_PAIRS = (
+    ("pe_ttm_min", "pe_ttm_max"),
+    ("pb_mrq_min", "pb_mrq_max"),
+    ("ps_ttm_min", "ps_ttm_max"),
+    ("pcf_ncf_ttm_min", "pcf_ncf_ttm_max"),
+    ("min_return_5", "max_return_5"),
+    ("min_return_20", "max_return_20"),
+    ("rsi_14_min", "rsi_14_max"),
+)
+
+OPTIONAL_FLOAT_FIELDS = (
+    "pe_ttm_min", "pe_ttm_max", "pb_mrq_min", "pb_mrq_max", "ps_ttm_min", "ps_ttm_max",
+    "pcf_ncf_ttm_min", "pcf_ncf_ttm_max", "roe_min", "net_profit_yoy_min", "debt_to_assets_max",
+    "cfo_to_np_min", "min_return_5", "max_return_5", "min_return_20", "max_return_20",
+    "max_volatility_5", "min_volume_ratio_5", "min_turnover", "rsi_14_min", "rsi_14_max",
+    "min_factor_coverage",
+)
+
+COVERAGE_EPS = 1e-12
+SCORING_POLICY_LEGACY = "legacy_renormalize_v1"
+SCORING_POLICY_COVERAGE = "coverage_gate_v1"
 
 
 class Screen(BaseModel, extra="forbid"):
@@ -76,6 +98,7 @@ class Screen(BaseModel, extra="forbid"):
     industry_neutral: bool = False
     max_per_industry: int | None = Field(default=None, ge=1, le=50)
     top_n: int = Field(default=30, ge=1, le=500)
+    min_factor_coverage: float | None = None
 
     @field_validator("factor_weights")
     @classmethod
@@ -92,7 +115,26 @@ class Screen(BaseModel, extra="forbid"):
             if not math.isfinite(fv):
                 raise ValueError(f"non-finite weight for {k}")
             cleaned[k] = fv
+        if all(w == 0.0 for w in cleaned.values()):
+            raise ValueError("factor_weights must not be all zero")
         return cleaned
+
+    @model_validator(mode="after")
+    def _validate_ranges_and_coverage(self):
+        for name in OPTIONAL_FLOAT_FIELDS:
+            value = getattr(self, name)
+            if value is not None and not math.isfinite(float(value)):
+                raise ValueError(f"{name} must be a finite number")
+        for low_name, high_name in RANGE_PAIRS:
+            low = getattr(self, low_name)
+            high = getattr(self, high_name)
+            if low is not None and high is not None and float(low) > float(high):
+                raise ValueError(f"{low_name} must be <= {high_name}")
+        if self.min_factor_coverage is not None:
+            cov = float(self.min_factor_coverage)
+            if cov < 0.0 or cov > 1.0:
+                raise ValueError("min_factor_coverage must be in [0, 1]")
+        return self
 
 
 def _in_range(val: float | None, low: float | None, high: float | None) -> bool:
@@ -204,8 +246,25 @@ def _standardize_values(
     return out
 
 
-def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], int]:
-    """Apply multi-condition filters, winsorization, optional industry neutralization, and scoring."""
+def _finite_number(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _active_weights(weights: dict[str, float]) -> dict[str, float]:
+    return {factor: float(weight) for factor, weight in weights.items() if float(weight) != 0.0}
+
+
+def _coverage_meets(coverage: float, threshold: float) -> bool:
+    return coverage + COVERAGE_EPS >= threshold
+
+
+def _hard_filter(items: list[dict], rules: dict) -> list[dict]:
     exchanges = set(rules.get("exchanges") or [])
     industries = set(rules.get("industries") or [])
     exclude_st = bool(rules.get("exclude_st", True))
@@ -224,11 +283,11 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
         if industries and row.get("industry") not in industries:
             continue
         if require_pos_val:
-            pe = row.get("pe_ttm")
-            pb = row.get("pb_mrq")
-            if (pe is not None and (not math.isfinite(float(pe)) or float(pe) <= 0)):
+            pe = _finite_number(row.get("pe_ttm"))
+            pb = _finite_number(row.get("pb_mrq"))
+            if pe is not None and pe <= 0:
                 continue
-            if (pb is not None and (not math.isfinite(float(pb)) or float(pb) <= 0)):
+            if pb is not None and pb <= 0:
                 continue
         if min_vol > 0 and (row.get("volume") is None or float(row["volume"]) < min_vol):
             continue
@@ -261,58 +320,183 @@ def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], i
         if not _in_range(row.get("rsi_14"), rules.get("rsi_14_min"), rules.get("rsi_14_max")):
             continue
         filtered.append(row)
+    return filtered
 
+
+def _score_row(
+    row: dict,
+    weights: dict[str, float],
+    std_tables: dict[str, dict[str, float]],
+    *,
+    legacy: bool,
+) -> dict:
+    inst = row["instrument_id"]
+    factor_scores: dict[str, float | None] = {}
+    factor_contributions: dict[str, float | None] = {}
+    factor_details: list[dict] = []
+    missing_factors: list[str] = []
+    total = 0.0
+    covered = 0.0
+    weight_abs_sum = sum(abs(float(w)) for w in weights.values()) or 1.0
+
+    for factor, weight in weights.items():
+        raw = _finite_number(row.get(factor))
+        score = std_tables[factor].get(inst)
+        valid = score is not None and math.isfinite(float(score))
+        factor_scores[factor] = round(float(score), 4) if valid else None
+        if valid:
+            signed = float(weight) * float(score)
+            total += signed
+            covered += abs(float(weight))
+            factor_details.append(dict(
+                factor=factor,
+                raw_value=raw,
+                standardized=float(score),
+                configured_weight=float(weight),
+                missing=False,
+                missing_reason=None,
+                signed_score=signed,
+            ))
+        else:
+            missing_factors.append(factor)
+            reason = "MISSING_RAW" if raw is None else "MISSING_STANDARDIZED"
+            factor_contributions[factor] = None
+            factor_details.append(dict(
+                factor=factor,
+                raw_value=raw,
+                standardized=None,
+                configured_weight=float(weight),
+                missing=True,
+                missing_reason=reason,
+                signed_score=None,
+            ))
+
+    coverage = (covered / weight_abs_sum) if weight_abs_sum else 0.0
+    if covered > 0:
+        composite_raw = total / covered
+    elif legacy:
+        composite_raw = 0.0
+    else:
+        composite_raw = None
+
+    if covered > 0:
+        for detail in factor_details:
+            if detail["missing"]:
+                continue
+            contribution = detail["signed_score"] / covered
+            detail["effective_weight"] = float(detail["configured_weight"]) / covered
+            detail["contribution"] = contribution
+            factor_contributions[detail["factor"]] = contribution
+    else:
+        for detail in factor_details:
+            detail["effective_weight"] = None
+            detail["contribution"] = None
+
+    coverage_warning = None
+    if missing_factors:
+        coverage_warning = "MISSING_FACTORS"
+
+    return dict(
+        row,
+        composite_score=round(composite_raw, 6) if composite_raw is not None else None,
+        composite_score_raw=composite_raw,
+        factor_coverage=coverage if not legacy else round(coverage, 4),
+        factor_coverage_raw=coverage,
+        factor_scores=factor_scores,
+        factor_contributions=factor_contributions,
+        factor_details=factor_details,
+        missing_factors=missing_factors,
+        valid_weight_abs=covered,
+        configured_weight_abs=weight_abs_sum,
+        coverage_warning=coverage_warning,
+        scoring_policy=SCORING_POLICY_LEGACY if legacy else SCORING_POLICY_COVERAGE,
+    )
+
+
+def _apply_industry_cap(scored: list[dict], top_n: int, max_per_ind) -> list[dict]:
+    if max_per_ind is None or int(max_per_ind) <= 0:
+        return scored[:top_n]
+    cap = int(max_per_ind)
+    counts: Counter[str] = Counter()
+    picked: list[dict] = []
+    for row in scored:
+        industry = str(row.get("industry") or "UNKNOWN")
+        if counts[industry] >= cap:
+            continue
+        counts[industry] += 1
+        picked.append(row)
+        if len(picked) >= top_n:
+            break
+    return picked
+
+
+def execute_cross_section_detailed(items: list[dict], rules: dict) -> dict:
+    """Hard filters, standardize on hits, optional coverage gate, rank, industry cap, Top N."""
+    filtered = _hard_filter(items, rules)
     matched_count = len(filtered)
+    min_coverage = rules.get("min_factor_coverage")
+    legacy = min_coverage is None
+    scoring_policy = SCORING_POLICY_LEGACY if legacy else SCORING_POLICY_COVERAGE
+    empty = dict(
+        candidates=[],
+        matched_count=matched_count,
+        eligible_count=0,
+        coverage_excluded_count=0,
+        total=0,
+        scoring_policy=scoring_policy,
+        min_factor_coverage=min_coverage,
+    )
     if not filtered:
-        return [], 0
+        return empty
 
-    weights: dict[str, float] = rules.get("factor_weights") or {"return_20": 1.0}
+    raw_weights: dict[str, float] = rules.get("factor_weights") or {"return_20": 1.0}
+    weights = _active_weights(raw_weights) or ({"return_20": 1.0} if not raw_weights else {})
+    if not weights:
+        # Explicit all-zero weights should already be rejected; keep a stable empty ranking.
+        empty["coverage_excluded_count"] = matched_count
+        return empty
+
     method = rules.get("standardize") or "rank"
     winsorize = rules.get("winsorize") or "mad"
     industry_neutral = bool(rules.get("industry_neutral", False))
     std_tables = {
-        f: _standardize_values(filtered, f, method, winsorize=winsorize, industry_neutral=industry_neutral)
-        for f in weights
+        factor: _standardize_values(filtered, factor, method, winsorize=winsorize, industry_neutral=industry_neutral)
+        for factor in weights
     }
-    weight_abs_sum = sum(abs(float(w)) for w in weights.values()) or 1.0
 
     scored: list[dict] = []
+    coverage_excluded = 0
     for row in filtered:
-        inst = row["instrument_id"]
-        factor_scores: dict[str, float | None] = {}
-        total = 0.0
-        covered = 0.0
-        for f, w in weights.items():
-            s = std_tables[f].get(inst)
-            factor_scores[f] = round(s, 4) if s is not None else None
-            if s is not None:
-                total += float(w) * s
-                covered += abs(float(w))
-        composite = round(total / covered, 6) if covered > 0 else 0.0
-        scored.append(dict(
-            row,
-            composite_score=composite,
-            factor_coverage=round(covered / weight_abs_sum, 4),
-            factor_scores=factor_scores,
-        ))
-
-    scored.sort(key=lambda r: (-r["composite_score"], r["instrument_id"]))
-    top_n = int(rules.get("top_n") or 30)
-    max_per_ind = rules.get("max_per_industry")
-    if max_per_ind is not None and int(max_per_ind) > 0:
-        cap = int(max_per_ind)
-        counts: Counter[str] = Counter()
-        picked: list[dict] = []
-        for r in scored:
-            ind = str(r.get("industry") or "UNKNOWN")
-            if counts[ind] >= cap:
+        scored_row = _score_row(row, weights, std_tables, legacy=legacy)
+        if not legacy:
+            threshold = float(min_coverage)
+            if scored_row["valid_weight_abs"] <= 0 or not _coverage_meets(scored_row["factor_coverage_raw"], threshold):
+                coverage_excluded += 1
                 continue
-            counts[ind] += 1
-            picked.append(r)
-            if len(picked) >= top_n:
-                break
-        return picked, matched_count
-    return scored[:top_n], matched_count
+        scored.append(scored_row)
+
+    scored.sort(key=lambda r: (
+        -(r["composite_score"] if r["composite_score"] is not None else float("-inf")),
+        r["instrument_id"],
+    ))
+    top_n = int(rules.get("top_n") or 30)
+    picked = _apply_industry_cap(scored, top_n, rules.get("max_per_industry"))
+    return dict(
+        candidates=picked,
+        matched_count=matched_count,
+        eligible_count=len(scored),
+        coverage_excluded_count=coverage_excluded,
+        total=len(picked),
+        scoring_policy=scoring_policy,
+        min_factor_coverage=min_coverage,
+        industry_cap_applied=rules.get("max_per_industry") is not None,
+    )
+
+
+def execute_cross_section(items: list[dict], rules: dict) -> tuple[list[dict], int]:
+    """Apply multi-condition filters, winsorization, optional industry neutralization, and scoring."""
+    detail = execute_cross_section_detailed(items, rules)
+    return detail["candidates"], detail["matched_count"]
 
 
 def industry_distribution(candidates: list[dict]) -> list[dict]:
@@ -338,7 +522,68 @@ def lake_meta(as_of: str | None = None) -> dict:
         engine=panel["engine"],
         as_of=panel["as_of"],
         total_scanned=panel["total_scanned"],
+        instrument_count=panel["total_scanned"],
+        coverage_scope="local_lake",
+        coverage_note="LOCAL_LAKE_COVERAGE_BOUNDED",
         industries=inds,
+    )
+
+
+def fingerprint_payload(body: Screen) -> dict:
+    """Stable request fingerprint. Omitted coverage keeps the legacy hash."""
+    config = body.model_dump(mode="json")
+    if body.min_factor_coverage is None:
+        config.pop("min_factor_coverage", None)
+    return config
+
+
+def data_provenance(panel: dict, rules: dict, source: str) -> dict:
+    frozen = source == "pit_dataset"
+    version_id = str(rules["pit_dataset_id"]) if frozen and rules.get("pit_dataset_id") else None
+    return dict(
+        source=source,
+        engine=panel.get("engine"),
+        as_of=panel.get("as_of"),
+        requested_as_of=rules.get("as_of"),
+        total_scanned=panel.get("total_scanned"),
+        data_frozen=frozen,
+        version_id=version_id,
+        lake_marker=None if frozen else "dynamic_local_lake",
+        note=None if frozen else "LOCAL_LAKE_DATE_ONLY_NOT_FROZEN",
+    )
+
+
+def load_cross_section_panel(db, space, rules: dict) -> dict:
+    source = rules.get("source") or "pit_lake"
+    as_of = rules.get("as_of")
+    if source == "pit_dataset":
+        if not rules.get("pit_dataset_id"):
+            raise ValueError("PIT_DATASET_REQUIRED")
+        import pit_backtest
+        import pit_lake
+        ds = pit_backtest.load(db, space, str(rules["pit_dataset_id"]))
+        adj_df = pit_lake_engine._load_adj_events_polars(pit_lake.lake_root())
+        return pit_lake_engine.cross_section_from_rows(
+            ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of, adj_events_df=adj_df
+        )
+    import market_overview
+    return pit_lake_engine.query_lake_cross_section(
+        as_of=as_of,
+        industry_lookup=market_overview._get_sw_lookup(),
+    )
+
+
+def _preview_row(candidate: dict) -> dict:
+    return dict(
+        instrument_id=candidate["instrument_id"],
+        name=candidate.get("name") or "",
+        industry=candidate.get("industry") or "UNKNOWN",
+        composite_score=candidate.get("composite_score"),
+        factor_coverage=candidate.get("factor_coverage"),
+        missing_factors=candidate.get("missing_factors") or [],
+        coverage_warning=candidate.get("coverage_warning"),
+        pe_ttm=candidate.get("pe_ttm"),
+        roe=candidate.get("roe"),
     )
 
 
@@ -348,49 +593,35 @@ def preview(db, space, body: Screen) -> dict:
         raise ValueError("PREVIEW_CROSS_SECTION_ONLY")
     rules = body.model_dump(mode="json")
     source = rules.get("source") or "pit_lake"
-    as_of = rules.get("as_of")
-    if source == "pit_dataset":
-        if body.pit_dataset_id is None:
-            raise ValueError("PIT_DATASET_REQUIRED")
-        import pit_backtest
-        import pit_lake
-        ds = pit_backtest.load(db, space, str(rules["pit_dataset_id"]))
-        adj_df = pit_lake_engine._load_adj_events_polars(pit_lake.lake_root())
-        panel = pit_lake_engine.cross_section_from_rows(
-            ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of, adj_events_df=adj_df
-        )
-    else:
-        import market_overview
-        panel = pit_lake_engine.query_lake_cross_section(
-            as_of=as_of,
-            industry_lookup=market_overview._get_sw_lookup(),
-        )
-    candidates, matched = execute_cross_section(panel["items"], rules)
+    panel = load_cross_section_panel(db, space, rules)
+    detail = execute_cross_section_detailed(panel["items"], rules)
+    candidates = detail["candidates"]
+    provenance = data_provenance(panel, rules, source)
     return dict(
         engine=panel["engine"],
         source=source,
         as_of=panel["as_of"],
         total_scanned=panel["total_scanned"],
-        matched_count=matched,
-        total=len(candidates),
+        matched_count=detail["matched_count"],
+        eligible_count=detail["eligible_count"],
+        coverage_excluded_count=detail["coverage_excluded_count"],
+        total=detail["total"],
+        scoring_policy=detail["scoring_policy"],
+        min_factor_coverage=detail["min_factor_coverage"],
+        data_provenance=provenance,
         industry_distribution=industry_distribution(candidates),
-        top_preview=[
-            dict(
-                instrument_id=c["instrument_id"],
-                name=c.get("name") or "",
-                industry=c.get("industry") or "UNKNOWN",
-                composite_score=c.get("composite_score"),
-                factor_coverage=c.get("factor_coverage"),
-                pe_ttm=c.get("pe_ttm"),
-                roe=c.get("roe"),
-            )
-            for c in candidates[:5]
-        ],
+        top_preview=[_preview_row(c) for c in candidates[:5]],
+        funnel=dict(
+            scanned=panel["total_scanned"],
+            matched=detail["matched_count"],
+            eligible=detail["eligible_count"],
+            selected=detail["total"],
+        ),
     )
 
 
 def submit(db, space, user, key, body: Screen):
-    config = body.model_dump(mode="json")
+    config = fingerprint_payload(body)
     if body.mode == "rule" and body.dataset_version_id:
         row, manifest, _ = evidence(db, space, body.dataset_version_id)
         config["dataset_sha256"] = row.sha256
@@ -421,39 +652,41 @@ def result(db, task):
     if rules.get("mode") == "cross_section":
         space = db.scalar(text("SELECT workspace_id FROM tasks WHERE id=:id"), dict(id=task))
         source = rules.get("source") or "pit_lake"
-        as_of = rules.get("as_of")
-        if source == "pit_dataset":
-            import pit_backtest
-            import pit_lake
-            ds = pit_backtest.load(db, space, str(rules["pit_dataset_id"]))
-            adj_df = pit_lake_engine._load_adj_events_polars(pit_lake.lake_root())
-            panel = pit_lake_engine.cross_section_from_rows(
-                ds["bars"], ds.get("valuations"), ds.get("fundamentals"), as_of=as_of, adj_events_df=adj_df
-            )
-        else:
-            import market_overview
-            panel = pit_lake_engine.query_lake_cross_section(
-                as_of=as_of,
-                industry_lookup=market_overview._get_sw_lookup(),
-            )
+        panel = load_cross_section_panel(db, space, rules)
 
-        candidates, matched = execute_cross_section(panel["items"], rules)
+        detail = execute_cross_section_detailed(panel["items"], rules)
+        candidates = detail["candidates"]
+        provenance = data_provenance(panel, rules, source)
+        uncertainties = ["LOCAL_LAKE_COVERAGE_BOUNDED"] if source == "pit_lake" else []
+        if provenance.get("note"):
+            uncertainties.append(provenance["note"])
         return dict(
             kind="cross_section_screen",
-            schema_version=3,
+            schema_version=4,
             synthetic=False,
             engine=panel["engine"],
             source=source,
             rules=rules,
             as_of=panel["as_of"],
             total_scanned=panel["total_scanned"],
-            matched_count=matched,
-            total=len(candidates),
+            matched_count=detail["matched_count"],
+            eligible_count=detail["eligible_count"],
+            coverage_excluded_count=detail["coverage_excluded_count"],
+            total=detail["total"],
+            scoring_policy=detail["scoring_policy"],
+            min_factor_coverage=detail["min_factor_coverage"],
+            data_provenance=provenance,
+            funnel=dict(
+                scanned=panel["total_scanned"],
+                matched=detail["matched_count"],
+                eligible=detail["eligible_count"],
+                selected=detail["total"],
+            ),
             industry_distribution=industry_distribution(candidates),
             candidates=candidates,
             external_calls=0,
             risks=["NOT_INVESTMENT_ADVICE"],
-            uncertainties=["LOCAL_LAKE_COVERAGE_BOUNDED"] if source == "pit_lake" else [],
+            uncertainties=uncertainties,
         )
 
     if rules.get("dataset_version_id"):

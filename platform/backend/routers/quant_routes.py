@@ -278,8 +278,18 @@ def preview_screen(req: Request, body: screens.Screen):
 @router.get('/api/v1/datasets')
 def list_datasets(req: Request):
     def lookup(db, space, user):
-        return reply(req, dict(items=datasets.read(db, space)))
+        items = datasets.read(db, space)
+        return reply(req, dict(items=items, isolated=datasets.inventory(db, space)))
     return authenticated(req, 'dataset_read', task_handler=lookup, permission='datasets.read')
+
+@router.get('/api/v1/datasets/{dataset_id}')
+def get_dataset(req: Request, dataset_id: UUID):
+    def lookup(db, space, user):
+        row = datasets.get_for_read(db, space, dataset_id)
+        if row is None:
+            return reply(req, status=404, code='DATASET_MISSING')
+        return reply(req, row)
+    return authenticated(req, 'dataset_detail', task_handler=lookup, permission='datasets.read')
 
 @router.post('/api/v1/datasets')
 def create_dataset(req: Request, body: datasets.Dataset):
@@ -876,3 +886,148 @@ def compare_fundamentals(req: Request, body: FundamentalCompareRequest):
         audit(db, req, 'fundamentals_compare', user, space)
         return reply(req, out, 200)
     return authenticated(req, 'fundamentals_compare', task_handler=run, permission='strategies.read')
+
+
+def _phase6_error(req, error):
+    code = str(error)
+    missing = code.endswith('_MISSING') or code in ('ARCHIVE_SOURCE_REQUIRED',)
+    return reply(req, status=404 if missing else 409, code=code.split(':', 1)[0])
+
+
+@router.get('/api/v1/quant-review-rules')
+def quant_review_rules(req: Request):
+    import review_rules
+    def lookup(db, space, user):
+        return reply(req, review_rules.rules())
+    return authenticated(req, 'quant_review_rules', task_handler=lookup, permission='ml_models.read')
+
+
+@router.get('/api/v1/quant-archives')
+def list_quant_archives(req: Request):
+    import research_archive
+    def lookup(db, space, user):
+        return reply(req, dict(items=research_archive.list_archives(db, space)))
+    return authenticated(req, 'quant_archive_list', task_handler=lookup, permission='ml_models.read')
+
+
+@router.post('/api/v1/quant-archives')
+def create_quant_archive(req: Request, body: dict):
+    import research_archive
+    try:
+        parsed = research_archive.ArchiveCreate(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_ARCHIVE')
+    def save(db, space, user):
+        try:
+            row = research_archive.create(db, space, user, parsed)
+        except ValueError as error:
+            return _phase6_error(req, error)
+        audit(db, req, 'quant_archive_create', user, space)
+        return reply(req, row, 201)
+    return authenticated(req, 'quant_archive_create', task_handler=save, permission='trainings.submit')
+
+
+@router.get('/api/v1/quant-archives/{archive_id}')
+def get_quant_archive(req: Request, archive_id: UUID):
+    import research_archive
+    def lookup(db, space, user):
+        try:
+            return reply(req, research_archive.serialize(research_archive.get(db, space, archive_id)))
+        except ValueError as error:
+            return _phase6_error(req, error)
+    return authenticated(req, 'quant_archive_read', task_handler=lookup, permission='ml_models.read')
+
+
+@router.get('/api/v1/quant-archives/{archive_id}/trace')
+def trace_quant_archive(req: Request, archive_id: UUID):
+    import research_archive
+    def lookup(db, space, user):
+        try:
+            return reply(req, research_archive.trace(db, space, archive_id))
+        except ValueError as error:
+            return _phase6_error(req, error)
+    return authenticated(req, 'quant_archive_trace', task_handler=lookup, permission='ml_models.read')
+
+
+@router.get('/api/v1/quant-reviews')
+def list_quant_reviews(req: Request):
+    import strategy_review
+    def lookup(db, space, user):
+        return reply(req, dict(items=strategy_review.list_reviews(db, space)))
+    return authenticated(req, 'quant_review_list', task_handler=lookup, permission='ml_models.read')
+
+
+@router.post('/api/v1/quant-reviews')
+def create_quant_review(req: Request, body: dict):
+    import strategy_review
+    try:
+        parsed = strategy_review.ReviewCreate(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_REVIEW')
+    def save(db, space, user):
+        try:
+            row = strategy_review.create(db, space, user, parsed)
+        except ValueError as error:
+            return _phase6_error(req, error)
+        audit(db, req, 'quant_review_create', user, space)
+        return reply(req, row, 201)
+    return authenticated(req, 'quant_review_create', task_handler=save, permission='trainings.submit')
+
+
+@router.post('/api/v1/quant-reviews/{review_id}/transition')
+def transition_quant_review(req: Request, review_id: UUID, body: dict):
+    import strategy_review
+    try:
+        parsed = strategy_review.ReviewTransition(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_REVIEW_TRANSITION')
+    def save(db, space, user):
+        try:
+            row = strategy_review.transition(db, space, user, review_id, parsed)
+        except ValueError as error:
+            return _phase6_error(req, error)
+        audit(db, req, 'quant_review_transition', user, space)
+        return reply(req, row)
+    return authenticated(req, 'quant_review_transition', task_handler=save, permission='trainings.submit')
+
+
+@router.get('/api/v1/paper-admissions')
+def list_paper_admissions(req: Request):
+    import paper_admission
+    def lookup(db, space, user):
+        return reply(req, dict(items=paper_admission.list_admissions(db, space, user)))
+    return authenticated(req, 'paper_admission_list', task_handler=lookup, permission='strategies.read')
+
+
+@router.post('/api/v1/paper-admissions')
+def create_paper_admission(req: Request, body: dict):
+    import paper_admission
+    try:
+        parsed = paper_admission.AdmissionCreate(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_ADMISSION')
+    def save(db, space, user):
+        try:
+            row = paper_admission.confirm(db, space, user, parsed)
+        except ValueError as error:
+            return _phase6_error(req, error)
+        audit(db, req, 'paper_admission_confirm', user, space)
+        return reply(req, row, 201)
+    return authenticated(req, 'paper_admission_confirm', task_handler=save, permission='strategies.manage')
+
+
+@router.post('/api/v1/paper-admissions/{admission_id}/action')
+def act_paper_admission(req: Request, admission_id: UUID, body: dict):
+    import paper_admission
+    try:
+        parsed = paper_admission.AdmissionAction(**body)
+    except Exception:
+        return reply(req, status=422, code='INVALID_ADMISSION_ACTION')
+    def save(db, space, user):
+        try:
+            row = paper_admission.act(db, space, user, admission_id, parsed)
+        except ValueError as error:
+            return _phase6_error(req, error)
+        audit(db, req, 'paper_admission_action', user, space)
+        return reply(req, row)
+    return authenticated(req, 'paper_admission_action', task_handler=save, permission='strategies.manage')

@@ -19,7 +19,9 @@ def environment():
            'backend/engines/predict_backtest_local.py','backend/engines/predict_backtest_process.py',
            'backend/backtests.py','backend/backtest_metrics.py',
            'backend/versioned_runs.py','backend/strategy_versions.py','backend/prediction_backtests.py',
-           'backend/engines/feature_contract.py','backend/engines/train_local.py']
+           'backend/engines/feature_contract.py','backend/engines/train_local.py',
+           'backend/benchmark_library.py','backend/performance_eval.py',
+           'backend/robustness_eval.py','backend/overfit_guard.py']
     qlib_python = qlib_env.resolve_qlib_python()
     venv_root = qlib_python.parent.parent
     site_candidates = [
@@ -56,12 +58,29 @@ def source(db,space,config):
     return dict(kind='rule',bars=bars)
 
 
+def _stable_source(src):
+    if not isinstance(src, dict) or src.get('kind') != 'prediction':
+        return src
+    inputs = dict(src.get('inputs') or {})
+    for key in ('verification', 'quality', 'calendar_version'):
+        inputs.pop(key, None)
+    return dict(src, inputs=inputs)
+
+
 def validate(db,space,frozen,require_environment=True):
     version=strategy_versions.get(db,space,frozen['strategy_version_id'])
     if version['sha256']!=frozen['strategy_sha256'] or version['config']!=frozen['strategy_config']:
         raise ValueError('STRATEGY_VERSION_INTEGRITY_FAILED')
     if require_environment and environment()!=frozen['environment']: raise ValueError('REPRODUCTION_ENVIRONMENT_UNAVAILABLE')
-    if source(db,space,version['config'])!=frozen['source']: raise ValueError('REPRODUCTION_INPUT_UNAVAILABLE')
+    if require_environment:
+        import cn_market_rules
+        import exchange_calendar
+        if frozen.get('calendar_version') and frozen['calendar_version'] != exchange_calendar.version_id():
+            raise ValueError('CALENDAR_VERSION_INCOMPATIBLE')
+        if frozen.get('rule_version') and frozen['rule_version'] != cn_market_rules.RULE_VERSION:
+            raise ValueError('RULE_VERSION_INCOMPATIBLE')
+    if _stable_source(source(db,space,version['config']))!=_stable_source(frozen['source']):
+        raise ValueError('REPRODUCTION_INPUT_UNAVAILABLE')
 
 
 def submit(db,space,user,key,version_id,engine='qlib',reproduced_from=None,frozen=None):
@@ -72,8 +91,12 @@ def submit(db,space,user,key,version_id,engine='qlib',reproduced_from=None,froze
     if config['kind']=='prediction_topk_dropout' and engine!='qlib': raise ValueError('INVALID_ENGINE')
     kind='predict_backtest' if config['kind']=='prediction_topk_dropout' else 'backtest'
     if frozen is None:
+        import cn_market_rules
+        import exchange_calendar
         frozen=dict(schema_version=1,strategy_version_id=str(version_id),strategy_sha256=version['sha256'],
-                    strategy_config=config,engine=engine,source=source(db,space,config),environment=environment())
+                    strategy_config=config,engine=engine,source=source(db,space,config),environment=environment(),
+                    calendar_version=exchange_calendar.version_id(), rule_version=cn_market_rules.RULE_VERSION,
+                    fee_assumptions=cn_market_rules.rule_snapshot())
     else: validate(db,space,frozen)
     if frozen['source']['kind']=='rule':
         sessions=len(set(b['date'] for b in frozen['source']['bars']))
@@ -118,7 +141,8 @@ def execute(row,check_live):
                      price=o['price'],shares=o['filled'],fee=o['cost'],signal_available_at=o['signal_available_at']) for o in raw['orders']]
         expected=config['params']
         if raw.get('actual_strategy')!=expected: raise ValueError('STRATEGY_PARAMETERS_MISMATCH')
-        result=dict(raw,orders=orders,kind='prediction_backtest')
+        result=dict(raw,orders=orders,kind='prediction_backtest',
+                    verification=src['inputs'].get('verification'), quality=src['inputs'].get('quality'))
     elif frozen['engine']=='qlib':
         from engines.qlib_process import run
         bars=src['bars']
@@ -160,15 +184,31 @@ def execute(row,check_live):
                         price_basis=execution['price_basis'], restrictions=execution['restrictions'])
     metrics=backtest_metrics.compute(curve,result['orders'],100000.0,benchmark=manifest['benchmark'])
     if prediction:
-        relative = metrics['values']['total_return']['value'] - result['benchmark_return']
-        metrics['values']['relative_return'] = backtest_metrics.value(relative)
-    return dict(result,synthetic=not prediction,external_calls=0,mode=manifest['mode'],
+        if result.get('benchmark_return') is None:
+            metrics['values']['relative_return'] = backtest_metrics.value(reason='BENCHMARK_UNAVAILABLE')
+        else:
+            relative = metrics['values']['total_return']['value'] - result['benchmark_return']
+            metrics['values']['relative_return'] = backtest_metrics.value(relative)
+        manifest.update(calendar_version=result.get('calendar_version') or frozen.get('calendar_version'),
+                        rule_version=result.get('rule_version') or frozen.get('rule_version'),
+                        fee_breakdown=result.get('fee_breakdown'), verification=result.get('verification'),
+                        quality=result.get('quality'))
+    payload = dict(result,synthetic=not prediction,external_calls=0,mode=manifest['mode'],
                 strategy=dict(id=str(row.version_id),**config),strategy_version_id=str(row.version_id),
                 reproduced_from=str(row.reproduced_from) if row.reproduced_from else None,
                 manifest=manifest,manifest_sha256=digest(manifest),standard_metrics=metrics,
                 metrics=dict(orders=len(result['orders']),sessions=len(curve),final_cash=curve[-1]['cash'],
                              final_equity=curve[-1]['equity'],return_rate=metrics['values']['total_return']['value']),
                 risks=manifest['restrictions'])
+    if prediction:
+        import performance_eval
+        payload = performance_eval.attach(payload, predictions=src['inputs'].get('predictions'))
+        extra = payload['evaluation']['values']
+        for key in ('excess_return', 'tracking_error', 'information_ratio',
+                    'max_drawdown_recovery_sessions', 'cost_share'):
+            metrics['values'][key] = extra[key]
+        payload['standard_metrics'] = metrics
+    return payload
 
 
 def read(db,space,user,task,kind=None):
@@ -210,7 +250,7 @@ def read(db,space,user,task,kind=None):
 
 
 def reproduce(db,space,user,task,key,kind):
+    row=load(db,task)
     detail=read(db,space,user,task,kind)
     if detail['status']!='succeeded' or not detail['reproducible']: raise ValueError('REPRODUCTION_INPUT_UNAVAILABLE')
-    row=load(db,task)
     return submit(db,space,user,key,row.version_id,row.frozen_input['engine'],task,copy.deepcopy(row.frozen_input))

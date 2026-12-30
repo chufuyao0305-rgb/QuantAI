@@ -162,6 +162,7 @@ export const zh = {
     quantData: '研究数据集',
     quantDatasets: '数据集',
     quantFactors: '因子研究',
+    quantArchives: '研究档案',
     quantExperiments: '实验与训练',
     quantModels: '模型与预测',
     strategies: '策略中心',

@@ -677,3 +677,55 @@ test('AI research comparison aligns local prices and passes the sample to strate
   expect(setup.get('start')).toMatch(/^2024-/)
   expect(setup.get('end')).toBe('2024-11-29')
 })
+
+test('AI research industry catalog and peer analysis share a frozen comparison', async ({ page }) => {
+  await login(page, 'browser-research-admin')
+  await setupModelAndBudget(page)
+  await open(page, '/ai-research/compare')
+  await main(page).getByLabel('对比截止日').fill('2024-12-27')
+  // Ant Design's wrapper is a div, so click() alone does not wait for its disabled input.
+  await expect(main(page).locator('div.ant-select[aria-label="行业筛选"] input')).toBeEnabled()
+  await page.locator('div.ant-select[aria-label="行业筛选"] .ant-select-selector').click()
+  await page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option').filter({hasText:/白酒/}).first().click({timeout:10000})
+  await main(page).getByRole('button', { name:'使用全部成员' }).click()
+  await main(page).getByRole('button', { name:'开始对比' }).click()
+  const peer = panel(page, 'research-peer')
+  await expect(peer).toContainText('联合研究')
+  await peer.getByRole('button', { name:'预检联合研究' }).click()
+  await expect(peer).toContainText('预计预算占用')
+  const submission = page.waitForResponse(r => r.url().endsWith('/api/v1/analyses') && r.request().method() === 'POST')
+  await peer.getByRole('button', { name:'确认提交联合研究' }).click()
+  const response = await submission
+  expect(response.status()).toBe(202)
+  const task = (await response.json()).data.task_id
+  expect((await waitTask(page, task)).status).toBe('succeeded')
+  await open(page, '/reports/' + task)
+  const report = panel(page, 'report-peers')
+  await expect(report).toContainText('000858.SZ')
+  await expect(report).toContainText('600519.SH')
+  await expect(report).toContainText('数值核验仅覆盖主标的')
+  await report.screenshot({ path: 'test-results/acceptance-peer.png' })
+})
+
+test('AI research reminder inbox reads a scheduled review without model calls', async ({ page }) => {
+  await login(page, 'browser-research-admin')
+  const symbol = await findInstrument(page, '000858')
+  const path = 'research-tracking/' + symbol.instrument_id
+  const plan = await api(page, 'PUT', path, { date:'2024-12-01', note:'Reminder check' })
+  expect(plan.status).toBe(200)
+  const before = await doubleCalls(page)
+  try {
+    await expect.poll(async () => {
+      const inbox = await api(page, 'GET', 'research-reminders')
+      return inbox.body.data.items.some((i: any) => i.instrument_id === symbol.instrument_id)
+    }, { timeout:60000, intervals:[1000,3000] }).toBeTruthy()
+    await open(page, '/ai-research/desk')
+    const row = panel(page, 'research-reminders').locator('tr').filter({hasText:'000858'})
+    await expect(row).toContainText('2024-12-01')
+    await row.getByRole('button', {name:'标为已读'}).click()
+    await expect(row).toHaveCount(0)
+    expect(await doubleCalls(page)).toEqual(before)
+  } finally {
+    await api(page, 'DELETE', path + '?expected_version=' + encodeURIComponent(plan.body.data.updated_at))
+  }
+})

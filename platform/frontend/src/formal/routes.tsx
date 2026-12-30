@@ -25,6 +25,7 @@ import { DataSourcesPage } from './features/data/sources'
 import { QuantExperimentsPage } from './features/quant/experiments'
 import { ResearchHome } from './features/quant/home'
 import { QuantModelsPage } from './features/quant/models'
+import { QuantArchivesPage } from './features/quant/archives'
 import { ScreeningRulesPage } from './features/screening/rules'
 import { SettingsAuditPage } from './features/settings/audit'
 import { SettingsMembersPage } from './features/settings/members'
@@ -89,6 +90,7 @@ export const formalRoutes: FormalRoute[] = [
   { path: '/quant/factors', element: <QuantFactorsPage /> },
   { path: '/quant/experiments', element: <QuantExperimentsPage /> },
   { path: '/quant/models', element: <QuantModelsPage /> },
+  { path: '/quant/archives', element: <QuantArchivesPage /> },
   // 6 策略中心
   { path: '/strategies', element: <StrategiesListPage /> },
   { path: '/strategies/:strategyId', element: <StrategyDetailPage /> },

@@ -191,7 +191,8 @@ def _parquet(rows):
     return out.getvalue().to_pybytes()
 
 
-def build(bars, fundamentals, universe_rows, start, end, factors, requests_used, valuation_rows=None, cache_hits=0):
+def build(bars, fundamentals, universe_rows, start, end, factors, requests_used, valuation_rows=None, cache_hits=0,
+          captured_at=None):
     """Produce bars/fundamentals/valuations parquet + manifest.json bytes."""
     bar_data = _parquet(bars)
     fund_data = _parquet(fundamentals)
@@ -205,9 +206,30 @@ def build(bars, fundamentals, universe_rows, start, end, factors, requests_used,
         files["valuations"] = dict(sha256=sha256(val_data).hexdigest(), size_bytes=len(val_data))
         restrictions.append(VALUATION_RESTRICTION)
 
-    capture = dict(requests_used=requests_used)
+    bars_digest = sha256(json.dumps(
+        [dict(instrument=b.get("instrument"), date=str(b.get("date"))[:10],
+              open=b.get("open"), high=b.get("high"), low=b.get("low"), close=b.get("close"),
+              volume_shares=b.get("volume_shares")) for b in bars],
+        sort_keys=True, separators=(",", ":"), default=str,
+    ).encode()).hexdigest()
+    capture = dict(
+        requests_used=requests_used,
+        provider="tencent_public_scraped",
+        captured_at=captured_at or datetime.now().astimezone().isoformat(timespec="seconds"),
+        original_ids=sorted(row["instrument_id"] for row in universe_rows),
+        content_sha256=files["bars"]["sha256"],
+        bars_sha256=bars_digest,
+        adjust_basis="sina_qfq_hfq",
+        date_range=dict(start=start.isoformat(), end=end.isoformat()),
+        request_counts_are_not_proof=True,
+    )
     if cache_hits:
         capture["cache_hits"] = cache_hits
+        capture["cache_lineage"] = dict(
+            original_capture_sha256=files["bars"]["sha256"],
+            captured_at=capture["captured_at"],
+            note="cache hits reuse locally stored original capture bytes",
+        )
 
     manifest = dict(
         schema_version=2 if val_data is not None else 1, source_id=SOURCE_ID, currency="CNY",

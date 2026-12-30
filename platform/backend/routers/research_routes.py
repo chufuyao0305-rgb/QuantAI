@@ -366,6 +366,8 @@ def save_research_tracking(req: Request, instrument_id: UUID, body: ResearchTrac
                       review_date=date.fromisoformat(body.date) if body.date else None, note=body.note)
         if body.expected_version:
             query = """UPDATE research_tracking SET review_date=:review_date, note=:note,
+                       signal=CASE WHEN review_date IS DISTINCT FROM :review_date THEN NULL ELSE signal END,
+                       next_scan=now(),
                        updated_at=greatest(clock_timestamp(), updated_at + interval '1 microsecond')
                        WHERE workspace_id=:space AND user_id=:user AND instrument_id=:instrument
                          AND updated_at=CAST(:version AS timestamptz)"""
@@ -462,7 +464,7 @@ def research_archive(req: Request, latest: bool = False, page: int | None = Quer
         order_prefix = "a.inputs->>'instrument_id'," if latest else ''
         statement = f"""SELECT {distinct} t.id AS task_id, t.status, t.created_at,
                    a.inputs->>'instrument_id' AS instrument_id, i.local_symbol, i.name,
-                   a.inputs->>'as_of' AS as_of, a.inputs->>'focus' AS focus,
+                   a.inputs->>'as_of' AS as_of, CASE WHEN a.inputs->'comparison' IS NOT NULL THEN 'comparison' ELSE a.inputs->>'focus' END AS focus,
                    a.inputs->>'mode' AS mode, a.inputs->>'execution_mode' AS execution_mode,
                    CASE WHEN EXISTS (SELECT 1 FROM memberships m JOIN role_permissions p ON m.role=p.role
                        WHERE m.workspace_id=:space AND m.user_id=:owner AND p.permission='models.read')
@@ -529,3 +531,44 @@ def research_review(req: Request, instrument_id: UUID):
             return reply(req, status=404, code='missing')
         return reply(req, result)
     return authenticated(req, 'research_review', task_handler=lookup, permission='analyses.submit')
+
+
+@router.get('/api/v1/research-industries')
+def research_industries(req: Request, as_of: date, industry: str | None = Query(None, max_length=100),
+                        basis: Literal['sw_history','catalog'] = 'sw_history'):
+    import research_comparison as comparison
+
+    def lookup(db, space, user):
+        if as_of > comparison.now_cn().date():
+            return reply(req, status=422, code='invalid')
+        if not db.scalar(text("""SELECT 1 FROM memberships m JOIN role_permissions p ON p.role=m.role
+                WHERE m.workspace_id=:space AND m.user_id=:owner AND p.permission='market.read'"""),
+                dict(space=space, owner=user)):
+            return reply(req, status=403, code='forbidden')
+        return reply(req, comparison.industry_catalog(db, space, as_of, industry, basis))
+    return authenticated(req, 'research_industries', task_handler=lookup, permission='analyses.submit')
+
+
+@router.get('/api/v1/research-reminders')
+def research_reminders(req: Request):
+    def lookup(db, space, user):
+        rows = db.execute(text("""SELECT w.instrument_id, i.local_symbol, i.name, w.signal
+            FROM research_tracking w JOIN instruments i ON i.workspace_id=w.workspace_id AND i.id=w.instrument_id
+            WHERE w.workspace_id=:space AND w.user_id=:owner AND w.signal IS NOT NULL
+            AND w.seen_key IS DISTINCT FROM w.signal->>'key'
+            ORDER BY w.review_date NULLS LAST, i.local_symbol"""), dict(space=space, owner=user))
+        return reply(req, dict(items=[dict(instrument_id=str(r.instrument_id), code=r.local_symbol,
+                                          name=r.name, **r.signal) for r in rows]))
+    return authenticated(req, 'research_reminders', task_handler=lookup, permission='analyses.submit')
+
+
+@router.post('/api/v1/research-reminders/{instrument_id}/read')
+def read_research_reminder(req: Request, instrument_id: UUID, key: str = Query(pattern='^[0-9a-f]{64}$')):
+    def mark(db, space, user):
+        result = db.execute(text("""UPDATE research_tracking SET seen_key=:key
+            WHERE workspace_id=:space AND user_id=:owner AND instrument_id=:instrument
+            AND signal->>'key'=:key"""), dict(space=space, owner=user, instrument=instrument_id, key=key))
+        if not result.rowcount:
+            return reply(req, status=409, code='TRACKING_CONFLICT')
+        return reply(req, dict(read=True))
+    return authenticated(req, 'research_reminder_read', task_handler=mark, permission='analyses.submit')

@@ -370,6 +370,7 @@ test('M2 candidate evidence report strategy Qlib browser closure', async ({page,
     return (await r.json()).data.items[0]?.manifest.rows
   }, {timeout: 60000}).toBe(48)
   await open(page, '/screening/rules')
+  await page.getByText(/开发 \/ 回归测试：旧单快照与合成宇宙规则选股|Dev \/ regression/).click()
   const screening = panel(page, 'screen-run-panel')
   await pick(page, '筛选证据快照', /SYNTH_01/)
   await screening.getByLabel('最低动量', {exact: true}).fill('-1')

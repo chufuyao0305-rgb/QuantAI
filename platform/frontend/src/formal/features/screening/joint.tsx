@@ -51,7 +51,13 @@ export function JointScreensPage() {
             { value: 'replay', label: c.language === 'zh' ? '回放实网录制（0 费用）' : 'Replay recordings (0 cost)' },
           ]}
         />
-        {c.error && <Alert type="error" showIcon message={term(t, c.error)} />}
+        {c.error && (
+          <Alert
+            type="error"
+            showIcon
+            message={c.error === 'JOINT_SCREEN_SOURCE_MISSING' ? tf('screen.jointSourceMissing') : term(t, c.error)}
+          />
+        )}
         <KpiRow>
           <KpiCard label="5年湖研究源" value={c.lakeSources.filter((s) => s.available).length} testId="joint-lake-sources-kpi" />
           <KpiCard label={t('jointPrediction')} value={c.predictions.length} testId="joint-predictions-kpi" />

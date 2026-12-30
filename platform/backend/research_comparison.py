@@ -179,3 +179,75 @@ def validate_leaders(report, horizon):
     return dict(status='ok', start=start, end=end, items=values,
                 leader_return=leader_return, sample_return=sample_return,
                 spread=leader_return - sample_return)
+
+
+def industry_catalog(db, space, day, industry=None, basis='sw_history'):
+    """Local workspace membership. Never backfill a historical SW group with current labels."""
+    lookup = official_market_data.build_sw_lookup(official_market_data.load_sw_history())
+    groups = {}
+    members = []
+    for row in db.execute(text("""SELECT id, exchange, local_symbol, name, industry
+            FROM instruments WHERE workspace_id=:space AND asset_type='stock' AND currency='CNY'
+            ORDER BY local_symbol, exchange, id"""), dict(space=space)):
+        symbol = market_reference.lake_instrument_id(row.exchange, row.local_symbol)
+        if not symbol:
+            continue
+        historical = lookup(row.local_symbol, day.isoformat())
+        classification = 'sw_history' if historical else 'catalog'
+        name = historical or row.industry
+        if not name or not name.strip():
+            continue
+        key = (classification, name)
+        groups[key] = groups.get(key, 0) + 1
+        if industry == name and basis == classification:
+            members.append(dict(instrument_id=str(row.id), local_symbol=row.local_symbol,
+                                name=row.name, market=symbol.split(':')[1]))
+    return dict(as_of=day.isoformat(), members=members,
+                groups=[dict(basis=b, industry=n, count=count)
+                        for (b, n), count in sorted(groups.items(), key=lambda x: (-x[1], x[0]))])
+
+
+def freeze_comparison(db, space, body):
+    """Bind every comparison to the previewed price sample, never its forward validation."""
+    import pyarrow.parquet as pq
+    from analysis_prechecks import AdmissionError
+    request = body.comparison
+    ids = request.instruments
+    if (body.instrument_id not in ids or len(ids) != len(set(ids)) or body.as_of > now_cn().date()
+            or body.workflow_version_id != 'offline-evidence-v2' or body.dataset_version_id
+            or body.focus != 'general'):
+        raise AdmissionError('ANALYSIS_PRECHECK_MISMATCH')
+    report = compare(db, space, ids, body.as_of, request.periods)
+    if (not report or not report['dates'] or fingerprint(report) != request.fingerprint
+            or any(not item['metrics'] for item in report['items'])):
+        raise AdmissionError('ANALYSIS_SOURCE_CHANGED')
+    primary = next(item for item in report['items'] if item['id'] == str(body.instrument_id))
+    code, market = primary['code'].split('.')
+    symbol = f'CN:{market}:{code}'
+    cutoff = min(now_cn(), datetime.combine(body.as_of, datetime.max.time(), SHANGHAI))
+    bars = []
+    dates = set(report['dates'])
+    for row in pq.read_table(pit_lake.bars_path(symbol)).to_pylist():
+        day = str(row.get('date'))[:10]
+        if day not in dates or not eligible_prices([row], cutoff, symbol):
+            continue
+        bar = dict(date=day, instrument_id=symbol, close=float(row['close']))
+        for key in ('open', 'high', 'low'):
+            value = row.get(key)
+            if not isinstance(value, (float, int)) or not math.isfinite(value) or value <= 0:
+                raise AdmissionError('ANALYSIS_INPUT_MISSING')
+            bar[key] = float(value)
+        volume = row.get('volume_shares', row.get('volume'))
+        if isinstance(volume, (int, float)) and math.isfinite(volume):
+            bar['volume'] = volume
+        bars.append(bar)
+    bars.sort(key=lambda bar: bar['date'])
+    closes = [dict(date=b['date'], close=b['close']) for b in bars]
+    if hashlib.sha256(json.dumps(closes, sort_keys=True).encode()).hexdigest() != primary['sha256']:
+        raise AdmissionError('ANALYSIS_SOURCE_CHANGED')
+    peers = dict(primary=primary['code'], start=report['dates'][0], end=report['dates'][-1],
+                 periods=request.periods, price_basis='raw', summary=report['summary'],
+                 items=[dict(code=item['code'], **item['metrics']) for item in report['items']])
+    return dict(kind='single_stock', instrument=symbol, as_of=peers['end'], price_basis='raw',
+                bars=bars, quantitative_summary=research_evidence.quantitative_summary(bars),
+                peer_comparison=peers, language=body.language)
